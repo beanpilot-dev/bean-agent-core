@@ -241,6 +241,26 @@ def _render_units(value: object, path: str = "units") -> str:
     return f"{number} {currency}"
 
 
+def _render_cost(value: object, path: str) -> str:
+    if not isinstance(value, dict):
+        raise _invalid_argument("cost must be an object", path)
+    _argument_keys(value, {"number", "currency", "date"}, path=path)
+    number = value.get("number")
+    if not isinstance(number, str) or not re.fullmatch(r"\+?[0-9]+(?:\.[0-9]+)?", number):
+        raise _invalid_argument("cost.number must be a non-negative decimal string", f"{path}.number")
+    currency = value.get("currency")
+    if not isinstance(currency, str) or not re.fullmatch(r"[A-Z][A-Z0-9\-]{0,14}", currency):
+        raise _invalid_argument("cost.currency is invalid", f"{path}.currency")
+    rendered = f"{number} {currency}"
+    if "date" in value:
+        try:
+            lot_date = _iso_date(value["date"], f"{path}.date")
+        except RuntimeProtocolError as exc:
+            raise _invalid_argument("cost.date must be an ISO date", f"{path}.date") from exc
+        rendered += f", {lot_date}"
+    return "{" + rendered + "}"
+
+
 def _render_transaction(value: object, path: str = "transaction") -> str:
     if not isinstance(value, dict):
         raise _invalid_argument("transaction must be an object", path)
@@ -279,7 +299,7 @@ def _render_transaction(value: object, path: str = "transaction") -> str:
         posting_path = f"{path}.postings[{posting_index}]"
         if not isinstance(posting, dict):
             raise _invalid_argument("posting must be an object", posting_path)
-        _argument_keys(posting, {"account", "units"}, path=posting_path)
+        _argument_keys(posting, {"account", "units", "cost"}, path=posting_path)
         account = posting.get("account")
         if not isinstance(account, str) or not re.fullmatch(
             r"(?:Assets|Liabilities|Equity|Income|Expenses)(?::[A-Za-z][A-Za-z0-9\-]+)+", account
@@ -292,7 +312,8 @@ def _render_transaction(value: object, path: str = "transaction") -> str:
         )
         if posting.get("units") is None:
             raise _invalid_argument("posting.units is required", f"{posting_path}.units")
-        lines.append(f"  {account}  {units}")
+        cost = f" {_render_cost(posting['cost'], f'{posting_path}.cost')}" if "cost" in posting else ""
+        lines.append(f"  {account}  {units}{cost}")
     tags = value.get("tags", [])
     links = value.get("links", [])
     if (

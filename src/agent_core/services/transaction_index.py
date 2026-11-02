@@ -83,6 +83,21 @@ def _posting_facts(posting: object, include_metadata: bool) -> dict[str, object]
     return facts
 
 
+def _posting_cost_basis(posting: object) -> dict[str, str] | None:
+    """Describe a booked cost without changing canonical transaction facts."""
+    cost = getattr(posting, "cost", None)
+    result = _units(cost)
+    if result is None:
+        return None
+    lot_date = getattr(cost, "date", None)
+    if isinstance(lot_date, date):
+        result["date"] = lot_date.isoformat()
+    label = getattr(cost, "label", None)
+    if label is not None:
+        result["label"] = str(label)
+    return result
+
+
 def _directive_facts(entry: object, include_metadata: bool = True) -> dict[str, object]:
     return {
         "date": getattr(entry, "date").isoformat(),
@@ -207,6 +222,7 @@ class IndexedTransaction:
     revision_fingerprint: str
     facts: dict[str, object]
     directive_identity: str
+    posting_cost_basis: tuple[dict[str, str] | None, ...] = ()
 
     def summary(self) -> dict[str, object]:
         return {
@@ -226,6 +242,12 @@ class IndexedTransaction:
         }
 
     def detail(self) -> dict[str, object]:
+        postings = []
+        for index, posting in enumerate(self.facts["postings"]):
+            detail = dict(posting)
+            if index < len(self.posting_cost_basis) and self.posting_cost_basis[index] is not None:
+                detail["cost_basis"] = dict(self.posting_cost_basis[index])
+            postings.append(detail)
         return {
             "transaction_ref": self.transaction_ref,
             "directive": self.directive,
@@ -237,7 +259,7 @@ class IndexedTransaction:
             "tags": self.facts["tags"],
             "links": self.facts["links"],
             "metadata": self.facts["metadata"],
-            "postings": self.facts["postings"],
+            "postings": postings,
             "revision_fingerprint": self.revision_fingerprint,
         }
 
@@ -295,6 +317,9 @@ class TransactionIndex:
                     revision_fingerprint="sha256:" + hashlib.sha256(directive_bytes).hexdigest(),
                     facts=facts,
                     directive_identity=directive_identity,
+                    posting_cost_basis=tuple(
+                        _posting_cost_basis(posting) for posting in entry.postings
+                    ),
                 )
             )
         return cls(transactions)
