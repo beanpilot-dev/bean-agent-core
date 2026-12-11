@@ -289,7 +289,7 @@ class ActivityCallbackHandler(BaseCallbackHandler):
             actor=actor,
             visibility="details",
             display_key=f"agent.tool.{name}.started",
-            fallback_text="Tool started",
+            fallback_text=_tool_fallback_text(name, "started"),
             task_id=f"tool_{name}",
             event_key=f"tool.{name}.started",
         ))
@@ -313,7 +313,7 @@ class ActivityCallbackHandler(BaseCallbackHandler):
             actor=context["actor"],
             visibility="details",
             display_key=f"agent.tool.{name}.completed",
-            fallback_text="Tool completed",
+            fallback_text=_tool_fallback_text(name, "completed"),
             task_id=f"tool_{name}",
             event_key=f"tool.{name}.completed",
         ))
@@ -337,7 +337,7 @@ class ActivityCallbackHandler(BaseCallbackHandler):
             actor=context["actor"],
             visibility="timeline",
             display_key=f"agent.tool.{name}.failed",
-            fallback_text="Tool failed",
+            fallback_text=_tool_fallback_text(name, "failed"),
             safe_detail_summary=type(error).__name__,
             task_id=f"tool_{name}",
             event_key=f"tool.{name}.failed",
@@ -359,12 +359,32 @@ class ActivityCallbackHandler(BaseCallbackHandler):
         return _safe_token(str(candidate or "unknown"))
 
 
+def _tool_fallback_text(name: str, state: str) -> str:
+    if name == "attachment_read":
+        return {
+            "started": "Reading attachment",
+            "completed": "Finished reading attachment",
+            "failed": "Failed to read attachment",
+        }.get(state, "Tool updated")
+    if name == "attachment_search":
+        return {
+            "started": "Searching attachment",
+            "completed": "Finished searching attachment",
+            "failed": "Failed to search attachment",
+        }.get(state, "Tool updated")
+    return {
+        "started": "Tool started",
+        "completed": "Tool completed",
+        "failed": "Tool failed",
+    }.get(state, "Tool updated")
+
+
 def _actor_for_tool(name: str) -> str:
     if name.startswith("ledger_commit") or name.startswith("ledger_open"):
         return "bookkeeper"
     if name.startswith("ledger_query") or "balance" in name or "price" in name:
         return "analyst"
-    if "ingest" in name or "bulk" in name or "file" in name:
+    if "ingest" in name or "bulk" in name or "file" in name or name.startswith("attachment_"):
         return "importer"
     if "preflight" in name or "check" in name:
         return "validator"

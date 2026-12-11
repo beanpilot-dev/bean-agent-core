@@ -53,8 +53,8 @@ from agent_core.services.runtime import (
 from agent_core.services.tool_ports import create_workflow_tool_dependencies
 from agent_core.services.types import LedgerConfig
 from agent_core.services.uploaded_files import (
+    AttachmentStore,
     UploadedFile,
-    attachment_blocks,
     decode_uploaded_files,
 )
 from agent_core.services.workspace import CachedWorkspaceManager, GitService
@@ -464,8 +464,10 @@ async def agent_chat(req: ChatRequest):
         terminal_code = "OK"
         terminal_status = "completed"
         history_snapshot_seen = False
+        attachment_store: AttachmentStore | None = None
 
         try:
+            attachment_store = AttachmentStore(uploaded_files)
             async for chunk in _orchestrator.run(
                 workspace_path=workspace_path,
                 repo_url=req.repo.url,
@@ -481,7 +483,8 @@ async def agent_chat(req: ChatRequest):
                     "name": "agent-chat",
                     "tag": req.conversation.tag,
                     "account_whitelist": req.conversation.account_whitelist,
-                    "attachment_blocks": attachment_blocks(uploaded_files),
+                    "attachment_blocks": attachment_store.manifest_blocks(),
+                    "attachment_store": attachment_store,
                 },
                 messages=req.messages,
                 ledger_config=ledger_config,
@@ -509,6 +512,8 @@ async def agent_chat(req: ChatRequest):
             yield f"data: {json.dumps(fatal)}\n\n"
             yield "data: [DONE]\n\n"
         finally:
+            if attachment_store is not None:
+                attachment_store.cleanup()
             logger.info(
                 "agent-chat completed user_id=%s request_id=%s conv_id=%s "
                 "status=%s code=%s chunk_count=%s history_snapshot=%s duration_ms=%s",

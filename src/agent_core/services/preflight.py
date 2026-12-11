@@ -67,7 +67,7 @@ class PreflightService:
             for dirpath, dirnames, filenames in os.walk(data_dir):
                 dirnames[:] = [d for d in dirnames if d not in {".git", ".venv"}]
                 for fname in sorted(filenames):
-                    if not fname.endswith(".beancount"):
+                    if not fname.endswith((".beancount", ".bean")):
                         continue
                     try:
                         with open(os.path.join(dirpath, fname)) as f:

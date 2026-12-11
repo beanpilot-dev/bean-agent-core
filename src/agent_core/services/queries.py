@@ -102,7 +102,7 @@ class LedgerQueryService:
             for dirpath, dirnames, filenames in os.walk(workspace):
                 dirnames[:] = [d for d in dirnames if d not in {".git", ".venv"}]
                 for fname in filenames:
-                    if not fname.endswith(".beancount"):
+                    if not fname.endswith((".beancount", ".bean")):
                         continue
                     with open(os.path.join(dirpath, fname), encoding="utf-8") as f:
                         accounts.update(_OPEN_ACCOUNT_RE.findall(f.read()))

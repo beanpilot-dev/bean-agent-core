@@ -119,3 +119,29 @@ def test_activity_emitter_allows_only_safe_numeric_display_args() -> None:
         "duration_ms": 1.234,
         "nested": {"count": 1},
     }
+
+
+def test_activity_callback_emits_safe_metadata_only_events_for_attachment_tools() -> None:
+    emitter = ActivityEmitter(run_id="run_att")
+    queue: asyncio.Queue[dict] = asyncio.Queue()
+    callback = ActivityCallbackHandler(emitter, queue)
+
+    for tool_name, expected_start, expected_done in [
+        ("attachment_read", "Reading attachment", "Finished reading attachment"),
+        ("attachment_search", "Searching attachment", "Finished searching attachment"),
+    ]:
+        run_id = uuid4()
+        callback.on_tool_start(
+            {"name": tool_name},
+            '{"attachment_id":"att_0","query":"secret-bank-statement.csv"}',
+            run_id=run_id,
+        )
+        callback.on_tool_end('{"content":"sensitive row 1234.56 USD"}', run_id=run_id)
+        started = queue.get_nowait()
+        completed = queue.get_nowait()
+
+        assert started["actor"] == "importer"
+        assert started["fallback_text"] == expected_start
+        assert completed["fallback_text"] == expected_done
+        assert "secret-bank-statement" not in str(started)
+        assert "sensitive row" not in str(completed)

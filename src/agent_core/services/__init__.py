@@ -23,7 +23,9 @@ from .preflight import PreflightService
 from .prices import PriceService
 from .queries import LedgerQueryService
 from .tool_ports import (
+    AttachmentToolPort,
     MutationToolPort,
+    NullAttachmentToolAdapter,
     PriceToolPort,
     QueryToolPort,
     WorkflowToolDependencies,
@@ -74,7 +76,9 @@ __all__ = [
     "PreflightService",
     "PriceService",
     "ToolExecutionGateway",
+    "AttachmentToolPort",
     "MutationToolPort",
+    "NullAttachmentToolAdapter",
     "PriceToolPort",
     "QueryToolPort",
     "WorkflowToolDependencies",

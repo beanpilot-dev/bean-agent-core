@@ -253,7 +253,7 @@ class Beancount:
             for dirpath, dirnames, filenames in os.walk(workspace):
                 dirnames[:] = [d for d in dirnames if d not in {".git", ".venv"}]
                 for filename in filenames:
-                    if not filename.endswith((".beancount", ".py")):
+                    if not filename.endswith((".beancount", ".bean", ".py")):
                         continue
                     path = os.path.join(dirpath, filename)
                     try:

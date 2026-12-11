@@ -12,6 +12,8 @@ from agent_core.services.types import (
 from agent_core.workflow.tools import (
     MODEL_TOOLS,
     tool_account_balance,
+    tool_attachment_read,
+    tool_attachment_search,
     tool_find_accounts,
     tool_find_transactions,
     tool_get_transaction,
@@ -334,8 +336,40 @@ def test_every_migrated_tool_is_wired_to_its_port() -> None:
 
 
 def test_injected_dependencies_are_hidden_from_model_schemas() -> None:
-    for workflow_tool in [tool_market_fetch_price, tool_ledger_import_transactions]:
+    for workflow_tool in [
+        tool_market_fetch_price,
+        tool_ledger_import_transactions,
+        tool_attachment_read,
+        tool_attachment_search,
+    ]:
         assert "config" not in workflow_tool.args_schema.model_json_schema()["properties"]
+
+
+def test_attachment_tools_use_default_null_adapter_and_configurable_store() -> None:
+    from agent_core.services.uploaded_files import AttachmentStore, UploadedFile
+
+    config = _config()
+    missing = json.loads(tool_attachment_read.func("att_0", config=config))
+    assert missing["status"] == "ERROR"
+    assert missing["error_code"] == "ATTACHMENT_NOT_FOUND"
+
+    uploaded = UploadedFile("statement.csv", b"date,payee\n2026-03-01,Cafe\n")
+    with AttachmentStore([uploaded]) as store:
+        store_config = {
+            "configurable": {
+                **config["configurable"],
+                "attachment_store": store,
+            }
+        }
+        read_res = json.loads(tool_attachment_read.func("att_0", 1, 10, config=store_config))
+        search_res = json.loads(
+            tool_attachment_search.func("att_0", "cafe", 5, config=store_config)
+        )
+
+    assert read_res["status"] == "SUCCESS"
+    assert "2026-03-01,Cafe" in read_res["content"]
+    assert search_res["status"] == "SUCCESS"
+    assert search_res["matches"] == [{"line": 2, "text": "2026-03-01,Cafe"}]
 
 
 def test_market_price_manifest_has_no_legacy_ledger_name() -> None:
@@ -344,6 +378,8 @@ def test_market_price_manifest_has_no_legacy_ledger_name() -> None:
     assert "ledger_find_accounts" in names
     assert "ledger_get_transaction" in names
     assert "market_fetch_price" in names
+    assert "attachment_read" in names
+    assert "attachment_search" in names
     assert "ledger_fetch_price" not in names
     assert "tool_market_fetch_price".endswith("market_fetch_price")
 

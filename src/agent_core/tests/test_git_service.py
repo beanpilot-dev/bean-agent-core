@@ -139,3 +139,46 @@ def test_push_failure_is_dependency_unavailable() -> None:
 def test_git_error_codes_use_exception_types() -> None:
     assert _git_error_code(RepoAuthFailedError("missing URL")) == "REPO_AUTH_FAILED"
     assert _git_error_code(RepoUnreachableError("network down")) == "REPO_UNREACHABLE"
+
+
+def test_push_sets_upstream_for_unborn_branch_then_uses_bare_push(tmp_path) -> None:
+    remote = tmp_path / "empty-remote.git"
+    workspace = tmp_path / "workspace"
+    remote.mkdir()
+    _run(["git", "init", "--bare"], str(remote))
+
+    service = LocalGitService(str(remote))
+    service.clone(str(workspace), "ignored", None)
+
+    (workspace / "data").mkdir()
+    (workspace / "data" / "main.beancount").write_text('option "title" "Initial"\n')
+    _run(["git", "add", "data/main.beancount"], str(workspace))
+    _run(["git", "commit", "-m", "initial commit"], str(workspace))
+
+    recorded_commands: list[list[str]] = []
+    original_run_git = service._run_git
+
+    def spying_run_git(args: list[str], cwd: str, askpass=None):
+        recorded_commands.append(list(args))
+        return original_run_git(args, cwd, askpass=askpass)
+
+    service._run_git = spying_run_git  # type: ignore[method-assign]
+
+    first_push = service.push(str(workspace), "ignored", None)
+    assert first_push.startswith("PUSHED:")
+    assert ["git", "push", "-u", "origin", "HEAD"] in recorded_commands
+
+    # Upstream tracking branch is now configured, so the next push uses bare `git push`.
+    recorded_commands.clear()
+    (workspace / "data" / "main.beancount").write_text('option "title" "Second"\n')
+    _run(["git", "add", "data/main.beancount"], str(workspace))
+    _run(["git", "commit", "-m", "second commit"], str(workspace))
+
+    second_push = service.push(str(workspace), "ignored", None)
+    assert second_push.startswith("PUSHED:")
+    assert ["git", "push"] in recorded_commands
+    assert ["git", "push", "-u", "origin", "HEAD"] not in recorded_commands
+
+    verify = tmp_path / "verify"
+    _run(["git", "clone", str(remote), str(verify)], str(tmp_path))
+    assert (verify / "data" / "main.beancount").read_text() == 'option "title" "Second"\n'

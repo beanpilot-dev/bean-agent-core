@@ -237,3 +237,37 @@ def test_get_accounts_raises_on_bql_error(
 
     with pytest.raises(LedgerServiceError, match="broken"):
         LedgerQueryService.get_accounts(str(ledger_workspace))
+
+
+def test_dot_bean_files_update_workspace_fingerprint_and_account_scan(tmp_path: Path) -> None:
+    from agent_core.services.preflight import PreflightService
+
+    books = tmp_path / "books"
+    sidecar = books / "agent_inc"
+    sidecar.mkdir(parents=True)
+    entry = books / "main.bean"
+    entry.write_text(
+        'option "title" "Dot Bean"\n'
+        "2020-01-01 open Assets:Cash USD\n"
+        'include "agent_inc/main.beancount"\n'
+    )
+    (sidecar / "main.beancount").write_text("")
+    config = LedgerConfig(
+        entry_path="books/main.bean",
+        sidecar_main_path="books/agent_inc/main.beancount",
+        sidecar_write_dir="books/agent_inc",
+    )
+
+    fp_before = Beancount._workspace_fingerprint(str(tmp_path))
+    assert any(rel.endswith("main.bean") for rel, _mtime, _size in fp_before)
+
+    entry.write_text(entry.read_text() + "2020-01-02 open Expenses:Coffee USD\n")
+    fp_after = Beancount._workspace_fingerprint(str(tmp_path))
+    assert fp_after != fp_before
+
+    accounts = LedgerQueryService.get_accounts(str(tmp_path), config)
+    assert "Assets:Cash" in accounts
+    assert "Expenses:Coffee" in accounts
+
+    raw_directives = PreflightService.get_raw_open_directives(str(tmp_path), config)
+    assert any("Expenses:Coffee" in line for line in raw_directives)

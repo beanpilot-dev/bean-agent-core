@@ -35,10 +35,14 @@ async def test_chat_attachments_are_request_scoped_and_cleanup_after_stream(
     class CapturingOrchestrator:
         async def run(self, **kwargs):
             blocks = kwargs["conversation_meta"]["attachment_blocks"]
+            store = kwargs["conversation_meta"]["attachment_store"]
             assert blocks[0]["type"] == "text"
             assert "date,amount\n2026-09-01,10.00\n" in blocks[0]["text"]
+            assert store._root_dir is not None and store._root_dir.is_dir()
+            assert kwargs["workspace_path"] not in str(store._root_dir)
             assert kwargs["query"] == "Read the attached synthetic text."
             captured["alias"] = "attachment-0.txt"
+            captured["root_dir"] = str(store._root_dir)
             yield {
                 "type": "history_snapshot",
                 "messages": [{"role": "assistant", "content": "Done"}],
@@ -70,7 +74,51 @@ async def test_chat_attachments_are_request_scoped_and_cleanup_after_stream(
 
     assert response.status_code == 200
     assert captured["alias"] == "attachment-0.txt"
+    assert not Path(captured["root_dir"]).exists()
     assert "date,amount" not in body
+
+
+@pytest.mark.asyncio
+async def test_chat_attachment_store_cleans_up_on_stream_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core import main
+
+    captured: dict[str, Path] = {}
+
+    class FailingOrchestrator:
+        async def run(self, **kwargs):
+            store = kwargs["conversation_meta"]["attachment_store"]
+            assert store._root_dir is not None and store._root_dir.is_dir()
+            captured["root_dir"] = store._root_dir
+            raise RuntimeError("boom during stream")
+            yield {}
+
+    monkeypatch.setattr(main, "_orchestrator", FailingOrchestrator())
+    response = await main.agent_chat(
+        main.ChatRequest(
+            repo=main.RepoInfo(url="ignored", token="ignored"),
+            user_id="user",
+            request_id="request",
+            api_key="key",
+            model="scripted",
+            query="Read the CSV.",
+            conversation=main.ChatConversationMeta(),
+            uploaded_files=[{
+                "filename": "statement.csv",
+                "content_base64": base64.b64encode(b"date,amount\n2026-09-01,10.00\n").decode(),
+            }],
+        )
+    )
+    chunks = [
+        chunk.decode() if isinstance(chunk, bytes) else chunk
+        async for chunk in response.body_iterator
+    ]
+    body = "".join(chunks)
+
+    assert response.status_code == 200
+    assert '"code": "INTERNAL_ERROR"' in body
+    assert not captured["root_dir"].exists()
 
 
 @pytest.mark.asyncio

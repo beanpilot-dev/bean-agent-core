@@ -25,7 +25,14 @@ class OnboardingDiscoveryService:
 
     DEFAULT_ENTRY_PATH = "data/main.beancount"
     MAX_DISCOVERY_VALIDATIONS = 8
-    ROOT_NAME_HINTS = {"main.beancount", "root.beancount", "ledger.beancount"}
+    ROOT_NAME_HINTS = {
+        "main.beancount",
+        "root.beancount",
+        "ledger.beancount",
+        "main.bean",
+        "root.bean",
+        "ledger.bean",
+    }
 
     @classmethod
     def discover(
@@ -207,9 +214,12 @@ class OnboardingDiscoveryService:
     def _beancount_files(workspace: str) -> list[str]:
         root = Path(workspace)
         return sorted(
-            path.relative_to(root).as_posix()
-            for path in root.rglob("*.beancount")
-            if ".git" not in path.parts
+            {
+                path.relative_to(root).as_posix()
+                for pattern in ("*.beancount", "*.bean")
+                for path in root.rglob(pattern)
+                if ".git" not in path.parts and path.is_file()
+            }
         )
 
     @classmethod
@@ -217,7 +227,7 @@ class OnboardingDiscoveryService:
         pattern = r'option\s+"|^\s*include\s+"|^\d{4}-\d{2}-\d{2}\s+open\s+'
         try:
             result = subprocess.run(
-                ["rg", "-l", "--glob", "*.beancount", pattern, "."],
+                ["rg", "-l", "--glob", "*.beancount", "--glob", "*.bean", pattern, "."],
                 cwd=workspace,
                 capture_output=True,
                 text=True,

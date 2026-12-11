@@ -5,7 +5,7 @@ from typing import Annotated
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import InjectedToolArg, tool
 
-from agent_core.services import WorkflowToolDependencies
+from agent_core.services import AttachmentToolPort, WorkflowToolDependencies
 
 
 def _dependencies(config: RunnableConfig) -> WorkflowToolDependencies:
@@ -13,6 +13,14 @@ def _dependencies(config: RunnableConfig) -> WorkflowToolDependencies:
     if not isinstance(dependencies, WorkflowToolDependencies):
         raise RuntimeError("Workflow tool dependencies were not configured for this request")
     return dependencies
+
+
+def _attachments(config: RunnableConfig) -> AttachmentToolPort:
+    configurable = config.get("configurable", {})
+    attachment_store = configurable.get("attachment_store")
+    if attachment_store is not None:
+        return attachment_store
+    return _dependencies(config).attachments
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +165,50 @@ def tool_market_fetch_price(
     """
     result = _dependencies(config).prices.fetch_market_price(instrument)
     return _json_mod.dumps(dataclasses.asdict(result))
+
+
+@tool("attachment_read")
+def tool_attachment_read(
+    attachment_id: str,
+    offset_line: int = 1,
+    limit_lines: int = 100,
+    config: Annotated[RunnableConfig, InjectedToolArg] = None,  # pyright: ignore[reportArgumentType]
+) -> str:
+    """Read a bounded line range from a current-turn text attachment.
+
+    Args:
+        attachment_id: Opaque ID from the attachment manifest (e.g. att_0).
+        offset_line: 1-based starting line number.
+        limit_lines: Lines to read; capped at 200.
+    """
+    result = _attachments(config).read_lines(
+        attachment_id,
+        offset_line=offset_line,
+        limit_lines=limit_lines,
+    )
+    return _json_mod.dumps(result, ensure_ascii=False)
+
+
+@tool("attachment_search")
+def tool_attachment_search(
+    attachment_id: str,
+    query: str,
+    max_matches: int = 20,
+    config: Annotated[RunnableConfig, InjectedToolArg] = None,  # pyright: ignore[reportArgumentType]
+) -> str:
+    """Search a current-turn text attachment for a literal substring.
+
+    Args:
+        attachment_id: Opaque ID from the attachment manifest (e.g. att_0).
+        query: Case-insensitive literal text to find.
+        max_matches: Maximum matches; capped at 50.
+    """
+    result = _attachments(config).search(
+        attachment_id,
+        query,
+        max_matches=max_matches,
+    )
+    return _json_mod.dumps(result, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
@@ -468,9 +520,15 @@ INGESTION_TOOLS = [
     tool_ledger_import_transactions,
 ]
 
+ATTACHMENT_TOOLS = [
+    tool_attachment_read,
+    tool_attachment_search,
+]
+
 CHITCHAT_TOOLS = []
 
 MODEL_TOOLS = [
     *ANALYTICS_TOOLS,
+    *ATTACHMENT_TOOLS,
     *TRANSACTION_TOOLS,
 ]

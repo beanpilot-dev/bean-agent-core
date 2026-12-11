@@ -960,3 +960,10 @@ def test_default_graph_has_no_planner_nodes():
     assert ("tools", "agent") in edges
     assert "planner" not in node_names
     assert "synthesizer" not in node_names
+
+
+def test_system_prompt_documents_reference_based_attachments() -> None:
+    assert "## Attachments" in SYSTEM_PROMPT
+    assert "attachment_read" in SYSTEM_PROMPT
+    assert "attachment_search" in SYSTEM_PROMPT
+    assert "unread sections" in SYSTEM_PROMPT

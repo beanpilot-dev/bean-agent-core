@@ -5,7 +5,7 @@ network, and approval implementations are composed per request behind these
 protocols and injected through ``RunnableConfig``.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from .approvals.gateway import ToolExecutionGateway
@@ -185,6 +185,53 @@ class MutationToolPort(Protocol):
     ) -> ServiceResult: ...
 
 
+class AttachmentToolPort(Protocol):
+    """Bounded read-only inspection of current-turn text attachments."""
+
+    def read_lines(
+        self,
+        attachment_id: str,
+        offset_line: int = 1,
+        limit_lines: int = 100,
+    ) -> dict[str, Any]: ...
+
+    def search(
+        self,
+        attachment_id: str,
+        query: str,
+        max_matches: int = 20,
+    ) -> dict[str, Any]: ...
+
+
+class NullAttachmentToolAdapter:
+    """Safe default attachment adapter when a turn has no materialized attachments."""
+
+    @staticmethod
+    def _not_found(attachment_id: str) -> dict[str, Any]:
+        return {
+            "status": "ERROR",
+            "error_code": "ATTACHMENT_NOT_FOUND",
+            "error": "Attachment was not found for this turn",
+            "attachment_id": attachment_id if isinstance(attachment_id, str) else "",
+        }
+
+    def read_lines(
+        self,
+        attachment_id: str,
+        offset_line: int = 1,
+        limit_lines: int = 100,
+    ) -> dict[str, Any]:
+        return self._not_found(attachment_id)
+
+    def search(
+        self,
+        attachment_id: str,
+        query: str,
+        max_matches: int = 20,
+    ) -> dict[str, Any]:
+        return self._not_found(attachment_id)
+
+
 @dataclass(frozen=True)
 class WorkflowToolDependencies:
     """Request-scoped workflow dependency bundle."""
@@ -192,6 +239,7 @@ class WorkflowToolDependencies:
     queries: QueryToolPort
     prices: PriceToolPort
     mutations: MutationToolPort
+    attachments: AttachmentToolPort = field(default_factory=NullAttachmentToolAdapter)
 
 
 WorkflowToolDependenciesFactory = Callable[[], WorkflowToolDependencies]

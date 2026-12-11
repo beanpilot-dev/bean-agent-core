@@ -1,6 +1,7 @@
 """PersonalFinanceAgent — single-loop LangGraph runtime and SSE streaming."""
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ from langgraph.prebuilt import ToolNode
 from agent_core.services.activity import ActivityCallbackHandler, ActivityEmitter
 from agent_core.services.mutations.batches import coordinate_prepared_actions
 from agent_core.services.tool_ports import (
+    WorkflowToolDependencies,
     WorkflowToolDependenciesFactory,
     create_workflow_tool_dependencies,
 )
@@ -46,7 +48,12 @@ def _serialize_history(
     visible_query: str = "",
 ) -> list[dict]:
     role_map = {"human": "user", "ai": "assistant", "system": "system"}
-    omitted_tools = {"ledger_ingest_file", "ledger_run_python"}
+    omitted_tools = {
+        "ledger_ingest_file",
+        "ledger_run_python",
+        "attachment_read",
+        "attachment_search",
+    }
     return [
         {
             "role": role_map.get(getattr(m, "type", "user"), "user"),
@@ -479,6 +486,22 @@ class PersonalFinanceAgent:
                 )
             )
             blocks = conversation_meta.get("attachment_blocks", []) if conversation_meta else []
+            attachment_store = (
+                conversation_meta.get("attachment_store") if conversation_meta else None
+            )
+            has_uploaded_files = bool(
+                blocks
+                or (
+                    attachment_store is not None
+                    and getattr(attachment_store, "has_attachments", False)
+                )
+            )
+            if attachment_store is not None and isinstance(
+                tool_dependencies, WorkflowToolDependencies
+            ):
+                tool_dependencies = dataclasses.replace(
+                    tool_dependencies, attachments=attachment_store
+                )
             user_message = HumanMessage(
                 content=[{"type": "text", "text": query}, *blocks] if blocks else query,
                 id="current-attachment-input",
@@ -497,16 +520,15 @@ class PersonalFinanceAgent:
                 )
 
             with tracing.trace(
-                task="agent-turn", input=None if blocks else query, **trace_metadata
+                task="agent-turn",
+                input=None if has_uploaded_files else query,
+                **trace_metadata,
             ) as handler:
                 activity_queue: asyncio.Queue[dict[str, Any]] | None = (
                     asyncio.Queue() if activity_emitter else None
                 )
                 content_stream_queue: asyncio.Queue[str] = asyncio.Queue()
                 callbacks = []
-                has_uploaded_files = bool(
-                    conversation_meta and conversation_meta.get("attachment_blocks")
-                )
                 if tracing.enabled and not has_uploaded_files:
                     callbacks.append(handler)
                 if activity_emitter and activity_queue:
@@ -525,6 +547,7 @@ class PersonalFinanceAgent:
                         "ledger_config": ledger_config,
                         "ledger_context": ledger_context,
                         "tool_dependencies": tool_dependencies,
+                        "attachment_store": attachment_store,
                         "content_stream_queue": content_stream_queue,
                     },
                 }
@@ -699,7 +722,15 @@ class PersonalFinanceAgent:
                     else _serialize_history(
                         prior,
                         omit_attachment_tool_output=bool(
-                            conversation_meta and conversation_meta.get("attachment_blocks")
+                            conversation_meta
+                            and (
+                                conversation_meta.get("attachment_blocks")
+                                or getattr(
+                                    conversation_meta.get("attachment_store"),
+                                    "has_attachments",
+                                    False,
+                                )
+                            )
                         ),
                     )
                 ),

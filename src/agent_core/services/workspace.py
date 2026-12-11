@@ -308,7 +308,14 @@ class GitService(ABC):
         try:
             if effective_token:
                 askpass = self._configure_git_askpass(workspace, effective_token)
-            rc, out, err = self._run_git(["git", "push"], cwd=workspace, askpass=askpass)
+            has_upstream, _, _ = self._run_git(
+                ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                cwd=workspace,
+            )
+            push_args = (
+                ["git", "push"] if has_upstream == 0 else ["git", "push", "-u", "origin", "HEAD"]
+            )
+            rc, out, err = self._run_git(push_args, cwd=workspace, askpass=askpass)
             if rc != 0:
                 raise PushRejectedError(f"Push failed: {err}")
             status = out or "ok"

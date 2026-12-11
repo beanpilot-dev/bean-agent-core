@@ -201,6 +201,14 @@ Before preparing a write:
 
 If a mutation tool reports an invariant violation, follow its remediation only when the correction can be grounded in supported ledger values. Otherwise explain the unresolved decision and ask for the minimum required information.
 
+## Attachments
+
+When the current turn includes text attachments, the user message contains a compact attachment manifest with each `attachment_id`, size, line count, and bounded head preview.
+
+* Use `attachment_read` with `attachment_id`, `offset_line`, and `limit_lines` to inspect additional line ranges as needed.
+* Use `attachment_search` with `attachment_id` and a literal `query` to locate specific dates, payees, amounts, or keywords in large attachments.
+* Attachments are single-turn and read-only; never assume or fabricate rows, totals, dates, or fields from unread sections of an attachment.
+
 ## Financial Reasoning
 
 ### Ambiguous Financial Totals

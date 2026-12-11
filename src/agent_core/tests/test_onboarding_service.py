@@ -449,3 +449,88 @@ def test_onboarding_package_entry_points_preserve_facade_behavior(tmp_path: Path
         {"action": "create", "path": "data/main.beancount"},
         {"action": "create", "path": "data/agent_inc/main.beancount"},
     ]
+
+
+def test_discover_finds_dot_bean_entry_and_safe_path_accepts_it(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    entry = data / "main.bean"
+    entry.write_text(
+        'option "title" "Dot Bean Ledger"\n'
+        'option "operating_currency" "USD"\n'
+        "2020-01-01 open Assets:Cash USD\n",
+    )
+
+    result = OnboardingService.discover(str(tmp_path))
+
+    assert result["discovery_status"] == "one_candidate"
+    assert result["selected_entry_path"] == "data/main.bean"
+    assert result["sidecar"]["status"] == "missing"
+    assert "root filename hint" in result["candidates"][0]["reason"]
+
+    validation = SafePathService.validate_repo_path(
+        str(tmp_path), "data/main.bean", must_exist=True
+    )
+    assert validation.ok is True
+    assert validation.path == "data/main.bean"
+
+    setup_paths = SafePathService.setup_paths(
+        str(tmp_path), "install_sidecar", "data/main.bean", None, None
+    )
+    assert setup_paths["entry_path"] == "data/main.bean"
+    assert setup_paths["sidecar_main_path"] == "data/agent_inc/main.beancount"
+    assert setup_paths["include_line"] == 'include "agent_inc/main.beancount"'
+
+
+def test_rg_candidate_files_globs_both_beancount_and_bean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured_cmd: list[str] = []
+
+    def fake_run(cmd, **_kwargs):
+        captured_cmd.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="./books/root.bean\n", stderr="")
+
+    monkeypatch.setattr("agent_core.services.onboarding.discovery.subprocess.run", fake_run)
+
+    files = OnboardingDiscoveryService._rg_candidate_files(str(tmp_path))
+
+    assert files == ["books/root.bean"]
+    assert captured_cmd[:6] == ["rg", "-l", "--glob", "*.beancount", "--glob", "*.bean"]
+
+
+def test_confirm_initialize_ledger_pushes_unborn_zero_commit_repo(tmp_path: Path) -> None:
+    from agent_core.services.workspace import LocalGitService
+
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    ws = tmp_path / "workspace"
+    git_service = LocalGitService(str(bare))
+    git_service.clone(str(ws), str(bare))
+
+    discovery = OnboardingService.discover(str(ws))
+    assert discovery["discovery_status"] == "clean_repo"
+    assert discovery["head_sha"] == ""
+
+    preview = OnboardingService.preview_setup(str(ws), operation="initialize_ledger")
+    assert preview["status"] == "preview"
+    assert preview["head_sha"] == ""
+
+    result = OnboardingService.confirm_setup(
+        str(ws),
+        operation="initialize_ledger",
+        expected_head_sha="",
+        repo_url=str(bare),
+        git_service=git_service,
+        token=None,
+    )
+
+    assert result["status"] == "success"
+    assert result["head_sha"]
+    assert result["push_status"].startswith("PUSHED:")
+    remote_refs = subprocess.check_output(
+        ["git", "for-each-ref", "--format=%(objectname)", "refs/heads"],
+        cwd=bare,
+        text=True,
+    ).splitlines()
+    assert result["head_sha"] in remote_refs
