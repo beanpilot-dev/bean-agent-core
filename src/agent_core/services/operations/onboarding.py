@@ -26,8 +26,25 @@ class OnboardingOperationHandler:
         self._lifecycle = lifecycle
         self._git_service = git_service
 
-    async def run_discovery(self, **kwargs) -> dict:
-        return await run_blocking(self._run_discovery_sync, **kwargs)
+    async def run_discovery(
+        self,
+        *,
+        repo_url: str,
+        token: str | None,
+        user_id: str,
+        request_id: str | None,
+        entry_path: str | None,
+        expected_head_sha: str | None,
+    ) -> dict:
+        return await run_blocking(
+            self._run_discovery_sync,
+            repo_url=repo_url,
+            token=token,
+            user_id=user_id,
+            request_id=request_id,
+            entry_path=entry_path,
+            expected_head_sha=expected_head_sha,
+        )
 
     def _run_discovery_sync(
         self,
@@ -80,8 +97,33 @@ class OnboardingOperationHandler:
                 },
             }
 
-    async def run_setup_preview(self, **kwargs) -> dict:
-        return await run_blocking(self._run_setup_preview_sync, **kwargs)
+    async def run_setup_preview(
+        self,
+        *,
+        repo_url: str,
+        token: str | None,
+        user_id: str,
+        request_id: str | None,
+        operation: SetupOperation,
+        entry_path: str | None,
+        sidecar_main_path: str | None,
+        sidecar_write_dir: str | None,
+        ledger_title: str | None = None,
+        operating_currency: str | None = None,
+    ) -> dict:
+        return await run_blocking(
+            self._run_setup_preview_sync,
+            repo_url=repo_url,
+            token=token,
+            user_id=user_id,
+            request_id=request_id,
+            operation=operation,
+            entry_path=entry_path,
+            sidecar_main_path=sidecar_main_path,
+            sidecar_write_dir=sidecar_write_dir,
+            ledger_title=ledger_title,
+            operating_currency=operating_currency,
+        )
 
     def _run_setup_preview_sync(
         self,
@@ -120,8 +162,35 @@ class OnboardingOperationHandler:
                 "message": safe_git_message(error.code),
             }
 
-    async def run_setup_confirm(self, **kwargs) -> dict:
-        return await run_blocking(self._run_setup_confirm_sync, **kwargs)
+    async def run_setup_confirm(
+        self,
+        *,
+        repo_url: str,
+        token: str | None,
+        user_id: str,
+        request_id: str | None,
+        operation: SetupOperation,
+        expected_head_sha: str,
+        entry_path: str | None,
+        sidecar_main_path: str | None,
+        sidecar_write_dir: str | None,
+        ledger_title: str | None = None,
+        operating_currency: str | None = None,
+    ) -> dict:
+        return await run_blocking(
+            self._run_setup_confirm_sync,
+            repo_url=repo_url,
+            token=token,
+            user_id=user_id,
+            request_id=request_id,
+            operation=operation,
+            expected_head_sha=expected_head_sha,
+            entry_path=entry_path,
+            sidecar_main_path=sidecar_main_path,
+            sidecar_write_dir=sidecar_write_dir,
+            ledger_title=ledger_title,
+            operating_currency=operating_currency,
+        )
 
     def _run_setup_confirm_sync(
         self,

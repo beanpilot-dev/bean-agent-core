@@ -11,6 +11,7 @@ import pytest
 
 from agent_core.agent import PersonalFinanceAgent
 from agent_core.services.orchestrator import AgentOrchestrator
+from agent_core.services.preflight import PreflightService
 from agent_core.services.types import PreflightResult
 from agent_core.services.workspace import (
     CachedWorkspaceManager,
@@ -235,19 +236,12 @@ async def test_full_api_service_workflow_tool_response_flow(
 async def test_stats_and_accounts_run_through_services(
     tmp_path: Path, bare_ledger_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from agent_core.services import orchestrator as orchestrator_module
-    from agent_core.services.workspace import CachedWorkspaceManager
-
     git = LocalGitService(str(bare_ledger_repo))
     cache = CachedWorkspaceManager(git, ttl_seconds=-1)
     monkeypatch.setattr(cache, "CACHE_ROOT", str(tmp_path / "cache"))
-    snapshots = iter([tmp_path / "bean_stats_test", tmp_path / "bean_accounts_test"])
-    monkeypatch.setattr(
-        orchestrator_module.tempfile,
-        "mkdtemp",
-        lambda **_kwargs: str(next(snapshots)),
+    orchestrator = AgentOrchestrator(
+        Mock(), cache, git, workspace_factory=lambda prefix: str(tmp_path / f"{prefix}test")
     )
-    orchestrator = AgentOrchestrator(Mock(), cache, git)
 
     stats = await orchestrator.run_stats(
         repo_url="ignored",
@@ -275,18 +269,13 @@ async def test_stats_and_accounts_run_through_services(
 async def test_cache_warmup_copies_preflights_and_cleans_temp_workspace(
     tmp_path: Path, bare_ledger_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from agent_core.services import orchestrator as orchestrator_module
-
     git = LocalGitService(str(bare_ledger_repo))
     cache = CachedWorkspaceManager(git, ttl_seconds=-1)
     monkeypatch.setattr(cache, "CACHE_ROOT", str(tmp_path / "cache"))
     snapshot = tmp_path / "bean_warmup_test"
-    monkeypatch.setattr(
-        orchestrator_module.tempfile,
-        "mkdtemp",
-        lambda **_kwargs: str(snapshot),
+    orchestrator = AgentOrchestrator(
+        Mock(), cache, git, workspace_factory=lambda _prefix: str(snapshot)
     )
-    orchestrator = AgentOrchestrator(Mock(), cache, git)
 
     result = await orchestrator.run_cache_warmup(
         repo_url="ignored",
@@ -305,8 +294,6 @@ async def test_cache_warmup_copies_preflights_and_cleans_temp_workspace(
 async def test_cache_warmup_setup_required_is_safe_and_cleans_temp_workspace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from agent_core.services import orchestrator as orchestrator_module
-
     workspace = tmp_path / "repo"
     data = workspace / "data"
     data.mkdir(parents=True)
@@ -335,12 +322,9 @@ async def test_cache_warmup_setup_required_is_safe_and_cleans_temp_workspace(
     cache = CachedWorkspaceManager(git, ttl_seconds=-1)
     monkeypatch.setattr(cache, "CACHE_ROOT", str(tmp_path / "cache"))
     snapshot = tmp_path / "bean_warmup_setup_required"
-    monkeypatch.setattr(
-        orchestrator_module.tempfile,
-        "mkdtemp",
-        lambda **_kwargs: str(snapshot),
+    orchestrator = AgentOrchestrator(
+        Mock(), cache, git, workspace_factory=lambda _prefix: str(snapshot)
     )
-    orchestrator = AgentOrchestrator(Mock(), cache, git)
 
     result = await orchestrator.run_cache_warmup(
         repo_url="ignored",
@@ -360,13 +344,11 @@ async def test_cache_warmup_setup_required_is_safe_and_cleans_temp_workspace(
 async def test_cache_warmup_maps_preflight_error_without_raw_output(
     tmp_path: Path, bare_ledger_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from agent_core.services import orchestrator as orchestrator_module
-
     git = LocalGitService(str(bare_ledger_repo))
     cache = CachedWorkspaceManager(git, ttl_seconds=-1)
     monkeypatch.setattr(cache, "CACHE_ROOT", str(tmp_path / "cache"))
     monkeypatch.setattr(
-        orchestrator_module.PreflightService,
+        PreflightService,
         "validate",
         Mock(return_value=PreflightResult(status="ERROR", errors="secret bean output")),
     )

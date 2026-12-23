@@ -1,10 +1,12 @@
 """Parity tests for focused operation orchestration."""
 
+from inspect import Parameter, iscoroutinefunction, signature
 from pathlib import Path
 from unittest.mock import Mock, call
 
 import pytest
 
+from agent_core.services.onboarding import SetupOperation
 from agent_core.services.operations.cache import CacheWarmupOperationHandler
 from agent_core.services.operations.chat import ChatOperationHandler
 from agent_core.services.operations.ledger_reads import LedgerReadOperationHandler
@@ -16,7 +18,8 @@ from agent_core.services.operations.lifecycle import (
     WorkspaceSetupRequiredError,
 )
 from agent_core.services.operations.onboarding import OnboardingOperationHandler
-from agent_core.services.types import PreflightResult
+from agent_core.services.orchestrator import AgentOrchestrator
+from agent_core.services.types import LedgerConfig, PreflightResult
 from agent_core.services.workspace import (
     CacheLockTimeoutError,
     RepoAuthFailedError,
@@ -288,20 +291,69 @@ async def test_onboarding_invalidates_only_when_confirmed(
 
     lifecycle, cache, git, _ = _lifecycle(tmp_path)
     handler = OnboardingOperationHandler(lifecycle, git)
-    parameters = {
-        "repo_url": "repo",
-        "token": "token",
-        "user_id": "user",
-        "request_id": "request",
-        "operation": "initialize_ledger",
-        "entry_path": None,
-        "sidecar_main_path": None,
-        "sidecar_write_dir": None,
-    }
     monkeypatch.setattr(onboarding_module.OnboardingService, "preview_setup", Mock())
     monkeypatch.setattr(onboarding_module.OnboardingService, "confirm_setup", Mock())
 
-    await handler.run_setup_preview(**parameters)
+    await handler.run_setup_preview(
+        repo_url="repo",
+        token="token",
+        user_id="user",
+        request_id="request",
+        operation="initialize_ledger",
+        entry_path=None,
+        sidecar_main_path=None,
+        sidecar_write_dir=None,
+    )
     cache.invalidate.assert_not_called()
-    await handler.run_setup_confirm(expected_head_sha="base", **parameters)
+    await handler.run_setup_confirm(
+        expected_head_sha="base",
+        repo_url="repo",
+        token="token",
+        user_id="user",
+        request_id="request",
+        operation="initialize_ledger",
+        entry_path=None,
+        sidecar_main_path=None,
+        sidecar_write_dir=None,
+    )
     assert cache.invalidate.call_args_list == [call("user", "repo", "token", None)] * 2
+
+
+def test_non_chat_entry_points_keep_keyword_only_contracts() -> None:
+    host = AgentOrchestrator(Mock(), Mock(), Mock())
+    common = {"repo_url": str, "token": str | None, "user_id": str, "request_id": str | None}
+    config = {"ledger_config": LedgerConfig | None}
+    paths = {
+        "entry_path": str | None,
+        "sidecar_main_path": str | None,
+        "sidecar_write_dir": str | None,
+    }
+    settings = {"ledger_title": str | None, "operating_currency": str | None}
+    optional = {*config, *settings, "approval_proof"}
+    for method, specific in (
+        (host.run_accounts, config),
+        (host.run_cache_warmup, config),
+        (host.run_stats, {"tag": str, **config}),
+        (
+            host.run_apply_pending_action,
+            {"pending_action": dict, **config, "approval_proof": dict | None},
+        ),
+        (
+            host.run_onboarding_discovery,
+            {"entry_path": str | None, "expected_head_sha": str | None},
+        ),
+        (host.run_onboarding_setup_preview, {"operation": SetupOperation, **paths, **settings}),
+        (
+            host.run_onboarding_setup_confirm,
+            {"operation": SetupOperation, "expected_head_sha": str, **paths, **settings},
+        ),
+    ):
+        assert iscoroutinefunction(method)
+        public = signature(method)
+        assert public.return_annotation is dict
+        expected = {**common, **specific}
+        assert list(public.parameters) == list(expected)
+        for name, parameter in public.parameters.items():
+            assert parameter.kind is Parameter.KEYWORD_ONLY
+            assert parameter.annotation == expected[name]
+            assert parameter.default is (None if name in optional else Parameter.empty)

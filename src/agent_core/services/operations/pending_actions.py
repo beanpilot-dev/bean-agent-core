@@ -28,10 +28,29 @@ class PendingActionOperationHandler:
         self._lifecycle = lifecycle
         self._git_service = git_service
 
-    async def run(self, **kwargs) -> dict:
-        rid_token = agent_request_id.set(kwargs.get("request_id"))
+    async def run(
+        self,
+        *,
+        repo_url: str,
+        token: str | None,
+        user_id: str,
+        request_id: str | None,
+        pending_action: dict,
+        ledger_config: LedgerConfig | None = None,
+        approval_proof: dict | None = None,
+    ) -> dict:
+        rid_token = agent_request_id.set(request_id)
         try:
-            return await run_blocking(self._run_sync, **kwargs)
+            return await run_blocking(
+                self._run_sync,
+                repo_url=repo_url,
+                token=token,
+                user_id=user_id,
+                request_id=request_id,
+                pending_action=pending_action,
+                ledger_config=ledger_config,
+                approval_proof=approval_proof,
+            )
         finally:
             agent_request_id.reset(rid_token)
 

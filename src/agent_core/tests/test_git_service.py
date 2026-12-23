@@ -5,7 +5,7 @@ import subprocess
 import pytest
 
 from agent_core.services.ledger import _git_dependency_error
-from agent_core.services.orchestrator import _git_error_code
+from agent_core.services.operations.lifecycle import git_error_code
 from agent_core.services.types import DependencyUnavailable
 from agent_core.services.workspace import (
     CloudGitService,
@@ -137,8 +137,8 @@ def test_push_failure_is_dependency_unavailable() -> None:
 
 
 def test_git_error_codes_use_exception_types() -> None:
-    assert _git_error_code(RepoAuthFailedError("missing URL")) == "REPO_AUTH_FAILED"
-    assert _git_error_code(RepoUnreachableError("network down")) == "REPO_UNREACHABLE"
+    assert git_error_code(RepoAuthFailedError("missing URL")) == "REPO_AUTH_FAILED"
+    assert git_error_code(RepoUnreachableError("network down")) == "REPO_UNREACHABLE"
 
 
 def test_push_sets_upstream_for_unborn_branch_then_uses_bare_push(tmp_path) -> None:

@@ -30,8 +30,24 @@ class CacheWarmupOperationHandler:
     def __init__(self, lifecycle: RequestWorkspaceLifecycle) -> None:
         self._lifecycle = lifecycle
 
-    async def run(self, **kwargs) -> dict:
-        return await run_blocking(self._run_sync, admitted_at=time.time(), **kwargs)
+    async def run(
+        self,
+        *,
+        repo_url: str,
+        token: str | None,
+        user_id: str,
+        request_id: str | None,
+        ledger_config: LedgerConfig | None = None,
+    ) -> dict:
+        return await run_blocking(
+            self._run_sync,
+            admitted_at=time.time(),
+            repo_url=repo_url,
+            token=token,
+            user_id=user_id,
+            request_id=request_id,
+            ledger_config=ledger_config,
+        )
 
     def _run_sync(
         self,

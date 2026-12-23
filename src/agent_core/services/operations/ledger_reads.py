@@ -23,8 +23,26 @@ class LedgerReadOperationHandler:
     def __init__(self, lifecycle: RequestWorkspaceLifecycle) -> None:
         self._lifecycle = lifecycle
 
-    async def run_stats(self, **kwargs) -> dict:
-        return await run_blocking(self._run_stats_sync, admitted_at=time.time(), **kwargs)
+    async def run_stats(
+        self,
+        *,
+        repo_url: str,
+        token: str | None,
+        user_id: str,
+        request_id: str | None,
+        tag: str,
+        ledger_config: LedgerConfig | None = None,
+    ) -> dict:
+        return await run_blocking(
+            self._run_stats_sync,
+            admitted_at=time.time(),
+            repo_url=repo_url,
+            token=token,
+            user_id=user_id,
+            request_id=request_id,
+            tag=tag,
+            ledger_config=ledger_config,
+        )
 
     def _run_stats_sync(
         self,
@@ -99,8 +117,24 @@ class LedgerReadOperationHandler:
                 "error": {"code": error.code, "message": str(error)},
             }
 
-    async def run_accounts(self, **kwargs) -> dict:
-        return await run_blocking(self._run_accounts_sync, admitted_at=time.time(), **kwargs)
+    async def run_accounts(
+        self,
+        *,
+        repo_url: str,
+        token: str | None,
+        user_id: str,
+        request_id: str | None,
+        ledger_config: LedgerConfig | None = None,
+    ) -> dict:
+        return await run_blocking(
+            self._run_accounts_sync,
+            admitted_at=time.time(),
+            repo_url=repo_url,
+            token=token,
+            user_id=user_id,
+            request_id=request_id,
+            ledger_config=ledger_config,
+        )
 
     def _run_accounts_sync(
         self,
