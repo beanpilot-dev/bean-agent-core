@@ -168,7 +168,11 @@ async def send_chat_request(
         result["request_ms"] = round((time.monotonic() - start) * 1000)
     try:
         evidence = observe()
-        result["metrics"] = evidence["metrics"]
+        # Count independent observations at the point they are compared with
+        # the stream, so lost evidence is distinguishable from preparation failure.
+        result["metrics"] = dict(evidence["metrics"])
+        if isinstance(evidence.get("approvals"), list):
+            result["metrics"]["host_actions"] = len(evidence["approvals"])
         if result["metrics"].get("provider_limit"):
             result["error"] = "provider_attempt_limit"
         if (

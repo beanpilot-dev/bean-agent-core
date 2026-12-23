@@ -119,7 +119,10 @@ async def ledger_import_transactions(
     commit_message: str = "",
     adjustment_request: str = "",
 ) -> dict[str, Any]:
-    """Validate and prepare a batch import from inline transaction text.
+    """Preview one or more new transactions without saving them.
+
+    Use for a concrete preview once all facts are known, including details
+    supplied on earlier turns. Skip educational examples and requests for text only.
 
     For a historical adjustment, require an explicit request for that new
     entry. Never call this tool in response to confirmation of an existing

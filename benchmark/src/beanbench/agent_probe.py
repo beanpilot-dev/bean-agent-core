@@ -58,6 +58,12 @@ def install_observer(channel: socket.socket) -> None:
     def observe_normalize(self, tool_name: str, result: Any):
         outcome = normalize(self, tool_name, result)
         work = current_work.get()
+        if work is not None and (
+            tool_name in {"ledger_open_account", "ledger_import_transactions"}
+            or tool_name.startswith("ledger_prepare_")
+        ):
+            with work.lock:
+                work.preparation_results = getattr(work, "preparation_results", 0) + 1
         if work is not None and isinstance(outcome, ToolApprovalRequired):
             action = outcome.pending_action
             with work.lock:
@@ -100,6 +106,8 @@ def install_observer(channel: socket.socket) -> None:
                         "model_rounds": self.model_rounds,
                         "repeated_read_rounds": getattr(self, "repeated_read_rounds", None),
                         "tool_results": self.tool_results,
+                        "preparation_results": getattr(self, "preparation_results", 0),
+                        "prepared_actions": len(prepared),
                         "tool_result_bytes": self.tool_result_bytes,
                         "parse_count": self.parse_count,
                         "model_ms": self.model_ns // 1_000_000,
