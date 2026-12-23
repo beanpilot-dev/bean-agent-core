@@ -6,7 +6,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from ..ledger import Beancount
+from ..beancount import Beancount
+from ..ledger_paths import has_direct_include
 from .paths import SafePathService
 
 DiscoveryStatus = Literal[
@@ -132,7 +133,8 @@ class OnboardingDiscoveryService:
         sidecar_main_path = str(Path(sidecar_write_dir) / "main.beancount")
         include_line = SafePathService.include_line_for_entry(entry_path, sidecar_main_path)
         try:
-            configured = include_line in Path(workspace, entry_path).read_text(encoding="utf-8")
+            content = Path(workspace, entry_path).read_text(encoding="utf-8")
+            configured = has_direct_include(content, include_line)
         except OSError:
             configured = False
         return {

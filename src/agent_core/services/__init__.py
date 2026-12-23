@@ -1,18 +1,7 @@
-"""Service Layer — deterministic infrastructure and business logic.
+"""Deterministic ledger services and request orchestration.
 
-The service layer contains all operations that do not require an LLM:
-  - Git clone/pull/push (GitService)
-  - Beancount read/write business logic (LedgerService)
-  - Preflight validation (PreflightService)
-  - External price fetching (PriceService)
-  - LLM orchestration and streaming (AgentOrchestrator)
-  - Typed return values (Preview, CommitResult, InvariantViolation, etc.)
-
-Services accept explicit parameters (workspace path, token, etc.) — they do
-NOT depend on ContextVars. Write operations use a preview→confirm split
-where confirm_* re-runs preview validation internally.
-
-The tool layer (agent.py) wraps services for LLM consumption.
+Workflow tools prepare approval-gated changes. Host approval replays the
+sealed plan through the application service without a second model turn.
 """
 
 from .approvals.contracts import PendingActionService, digest_payload

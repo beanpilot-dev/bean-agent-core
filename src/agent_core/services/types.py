@@ -282,6 +282,7 @@ class PreflightResult(ServiceResult):
     recent_activity: dict[str, Any] | None = None
     recent_ledger_text: dict[str, Any] | None = None
     timings_ms: dict[str, float] = field(default_factory=dict)
+    balance_errors_only: bool = False
 
 
 # ── Ledger config ─────────────────────────────────────────────────────────────

@@ -144,6 +144,7 @@ class OnboardingOperationHandler:
                 token=token,
                 user_id=user_id,
                 prefix="bean_onboarding_confirm_",
+                publish=True,
             ) as prepared:
                 return OnboardingService.confirm_setup(
                     prepared.path,

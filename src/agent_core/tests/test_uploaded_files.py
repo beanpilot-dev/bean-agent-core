@@ -249,7 +249,7 @@ def test_history_omits_attachment_read_and_search_tool_outputs() -> None:
         AIMessage(content="Summarized your statement."),
     ]
 
-    serialized = _serialize_history(messages, omit_attachment_tool_output=True)
+    serialized = _serialize_history(messages)
     persisted = json.dumps(serialized)
 
     assert len(serialized) == 2

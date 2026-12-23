@@ -6,6 +6,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import InjectedToolArg, tool
 
 from agent_core.services import AttachmentToolPort, WorkflowToolDependencies
+from agent_core.workflow.approvals import ToolResponse, mutation_response
 
 
 def _dependencies(config: RunnableConfig) -> WorkflowToolDependencies:
@@ -216,14 +217,14 @@ def tool_attachment_search(
 # ---------------------------------------------------------------------------
 
 
-@tool("ledger_prepare_transaction_update")
+@tool("ledger_prepare_transaction_update", response_format="content_and_artifact")
 def tool_ledger_prepare_transaction_update(
     transaction_ref: str,
     revision_fingerprint: str,
     new_transaction_text: str,
     commit_message: str,
     config: Annotated[RunnableConfig, InjectedToolArg] = None,  # pyright: ignore[reportArgumentType]
-) -> str:
+) -> ToolResponse:
     """Validate and prepare replacement of one authoritative transaction.
 
     Args:
@@ -247,16 +248,16 @@ def tool_ledger_prepare_transaction_update(
         whitelist,
         ledger_config,
     )
-    return _json_mod.dumps(dataclasses.asdict(result))
+    return mutation_response(result)
 
 
-@tool("ledger_prepare_transaction_delete")
+@tool("ledger_prepare_transaction_delete", response_format="content_and_artifact")
 def tool_ledger_prepare_transaction_delete(
     transaction_ref: str,
     revision_fingerprint: str,
     commit_message: str,
     config: Annotated[RunnableConfig, InjectedToolArg] = None,  # pyright: ignore[reportArgumentType]
-) -> str:
+) -> ToolResponse:
     """Prepare high-risk deletion of one exact sidecar transaction.
 
     Use only the unchanged reference and revision fingerprint returned by the
@@ -270,10 +271,10 @@ def tool_ledger_prepare_transaction_delete(
         commit_message,
         c.get("ledger_config"),
     )
-    return _json_mod.dumps(dataclasses.asdict(result))
+    return mutation_response(result)
 
 
-@tool("ledger_prepare_price")
+@tool("ledger_prepare_price", response_format="content_and_artifact")
 def tool_ledger_prepare_price(
     price_date: str,
     base_commodity: str,
@@ -283,7 +284,7 @@ def tool_ledger_prepare_price(
     effective_at: str,
     commit_message: str,
     config: Annotated[RunnableConfig, InjectedToolArg] = None,  # pyright: ignore[reportArgumentType]
-) -> str:
+) -> ToolResponse:
     """Prepare one reviewed native price directive; never fetch a quote."""
     c = config.get("configurable", {})
     result = _dependencies(config).mutations.prepare_price(
@@ -297,15 +298,15 @@ def tool_ledger_prepare_price(
         commit_message,
         c.get("ledger_config"),
     )
-    return _json_mod.dumps(dataclasses.asdict(result), ensure_ascii=False)
+    return mutation_response(result)
 
 
-@tool("ledger_import_transactions")
+@tool("ledger_import_transactions", response_format="content_and_artifact")
 def tool_ledger_import_transactions(
     transactions_text: str = "",
     commit_message: str = "",
     config: Annotated[RunnableConfig, InjectedToolArg] = None,  # pyright: ignore[reportArgumentType]
-) -> str:
+) -> ToolResponse:
     """Validate and prepare a batch import from inline transaction text.
 
     Args:
@@ -324,17 +325,17 @@ def tool_ledger_import_transactions(
         whitelist,
         ledger_config,
     )
-    return _json_mod.dumps(dataclasses.asdict(result))
+    return mutation_response(result)
 
 
-@tool("ledger_open_account")
+@tool("ledger_open_account", response_format="content_and_artifact")
 def tool_ledger_open_account(
     account_name: str,
     currency: str = "",
     open_date: str = "",
     display_name: str = "",
     config: Annotated[RunnableConfig, InjectedToolArg] = None,  # pyright: ignore[reportArgumentType]
-) -> str:
+) -> ToolResponse:
     """Validate and prepare opening a Beancount account for approval.
 
     Args:
@@ -354,16 +355,16 @@ def tool_ledger_open_account(
         display_name or None,
         ledger_config,
     )
-    return _json_mod.dumps(dataclasses.asdict(result))
+    return mutation_response(result)
 
 
-@tool("ledger_prepare_account_close")
+@tool("ledger_prepare_account_close", response_format="content_and_artifact")
 def tool_ledger_prepare_account_close(
     account_name: str,
     close_date: str,
     commit_message: str = "",
     config: Annotated[RunnableConfig, InjectedToolArg] = None,  # pyright: ignore[reportArgumentType]
-) -> str:
+) -> ToolResponse:
     """Prepare one exact open-account close after lifecycle and balance checks."""
     c = config.get("configurable", {})
     result = _dependencies(config).mutations.prepare_account_close(
@@ -373,15 +374,15 @@ def tool_ledger_prepare_account_close(
         commit_message,
         c.get("ledger_config"),
     )
-    return _json_mod.dumps(dataclasses.asdict(result), ensure_ascii=False)
+    return mutation_response(result)
 
 
-@tool("ledger_prepare_change_set")
+@tool("ledger_prepare_change_set", response_format="content_and_artifact")
 def tool_ledger_prepare_change_set(
     operations: list[dict],
     commit_message: str,
     config: Annotated[RunnableConfig, InjectedToolArg] = None,  # pyright: ignore[reportArgumentType]
-) -> str:
+) -> ToolResponse:
     """Validate and prepare ordered, dependent mutations as one change set.
 
     Supported operations:
@@ -404,7 +405,7 @@ def tool_ledger_prepare_change_set(
         whitelist,
         ledger_config,
     )
-    return _json_mod.dumps(dataclasses.asdict(result))
+    return mutation_response(result)
 
 
 @tool("ledger_calculate_balance_adjustment")
@@ -434,7 +435,7 @@ def tool_ledger_calculate_balance_adjustment(
     return _json_mod.dumps(dataclasses.asdict(result))
 
 
-@tool("ledger_prepare_balance_reconciliation")
+@tool("ledger_prepare_balance_reconciliation", response_format="content_and_artifact")
 def tool_ledger_prepare_balance_reconciliation(
     observed_date: str,
     account: str,
@@ -444,7 +445,7 @@ def tool_ledger_prepare_balance_reconciliation(
     cutoff: str = "end_of_day",
     commit_message: str = "",
     config: Annotated[RunnableConfig, InjectedToolArg] = None,  # pyright: ignore[reportArgumentType]
-) -> str:
+) -> ToolResponse:
     """Validate and prepare an explicit balance adjustment and assertion.
 
     adjustment_account must already exist and is never inferred.
@@ -461,10 +462,10 @@ def tool_ledger_prepare_balance_reconciliation(
         commit_message,
         c.get("ledger_config"),
     )
-    return _json_mod.dumps(dataclasses.asdict(result))
+    return mutation_response(result)
 
 
-@tool("ledger_prepare_balance_update")
+@tool("ledger_prepare_balance_update", response_format="content_and_artifact")
 def tool_ledger_prepare_balance_update(
     assertion_date: str,
     account: str,
@@ -472,7 +473,7 @@ def tool_ledger_prepare_balance_update(
     adjustment_account: str,
     commit_message: str = "",
     config: Annotated[RunnableConfig, InjectedToolArg] = None,  # pyright: ignore[reportArgumentType]
-) -> str:
+) -> ToolResponse:
     """Validate and prepare an adjustment for a failed balance checkpoint.
 
     The original transaction and assertion remain unchanged.
@@ -487,7 +488,7 @@ def tool_ledger_prepare_balance_update(
         commit_message,
         c.get("ledger_config"),
     )
-    return _json_mod.dumps(dataclasses.asdict(result))
+    return mutation_response(result)
 
 
 # ---------------------------------------------------------------------------
@@ -516,16 +517,10 @@ ANALYTICS_TOOLS = [
     tool_market_fetch_price,
 ]
 
-INGESTION_TOOLS = [
-    tool_ledger_import_transactions,
-]
-
 ATTACHMENT_TOOLS = [
     tool_attachment_read,
     tool_attachment_search,
 ]
-
-CHITCHAT_TOOLS = []
 
 MODEL_TOOLS = [
     *ANALYTICS_TOOLS,

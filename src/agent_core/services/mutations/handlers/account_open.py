@@ -1,17 +1,13 @@
 """Account-open preparation policy and plan construction."""
 
-import re
 from typing import Any
 
+from ...beancount import is_valid_account_name
 from ...queries import LedgerQueryService
 from ...types import InvariantViolation, LedgerConfig
 from ..facts import capture_account_state_fact
 from ..planners import MutationPlanner
 from .contracts import PreparedMutation
-
-_ACCOUNT_NAME_RE = re.compile(
-    r"^(Assets|Liabilities|Equity|Income|Expenses)(:[A-Z][A-Za-z0-9\-]+)+$"
-)
 
 
 class AccountOpenPreparationHandler:
@@ -27,7 +23,7 @@ class AccountOpenPreparationHandler:
         currency = kwargs.get("currency")
         open_date = str(kwargs["open_date"])
         display_name = kwargs.get("display_name")
-        if not _ACCOUNT_NAME_RE.match(account_name):
+        if not is_valid_account_name(account_name):
             return InvariantViolation(
                 invariant="ACCOUNT_NAME_FORMAT",
                 severity="HARD",

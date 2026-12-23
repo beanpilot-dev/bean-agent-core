@@ -51,7 +51,12 @@ def test_preflight_is_read_only_when_the_monthly_sidecar_is_absent(
     monthly_files = list(sidecar.glob("20??-??.beancount"))
     for path in monthly_files:
         path.unlink()
-    before = (sidecar / "main.beancount").read_text()
+    # At month rollover the new file has not been included yet.
+    main = sidecar / "main.beancount"
+    before = "".join(
+        line for line in main.read_text().splitlines(True) if not line.startswith("include ")
+    )
+    main.write_text(before)
 
     result = PreflightService.validate(str(ledger_workspace))
 

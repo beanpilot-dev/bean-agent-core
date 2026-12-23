@@ -1,8 +1,8 @@
 """Transaction-commit preparation policy and plan construction."""
 
-import re
 from typing import Any
 
+from ...beancount import is_valid_account_name
 from ...queries import LedgerQueryService
 from ...types import InvariantViolation, LedgerConfig
 from ..facts import capture_account_state_fact
@@ -10,17 +10,20 @@ from ..planners import MutationPlanner
 from ..plans import MutationOperation
 from .contracts import PreparedMutation
 
-_POSTING_ACCOUNT_RE = re.compile(
-    r"^\s+(Assets|Liabilities|Equity|Income|Expenses)(?::[A-Za-z][A-Za-z0-9\-]+)+",
-    re.MULTILINE,
-)
-
 
 def extract_posting_accounts(transaction_text: str) -> list[str]:
-    """Return the account read-set used by transaction mutation policy."""
-    return sorted(
-        {match.group(0).strip() for match in _POSTING_ACCOUNT_RE.finditer(transaction_text)}
-    )
+    """Read complete posting tokens, including numeric leaves and flagged postings."""
+    accounts: set[str] = set()
+    for line in transaction_text.splitlines():
+        if not line or not line[0].isspace():
+            continue
+        fields = line.partition(";")[0].split(maxsplit=2)
+        if not fields:
+            continue
+        name = fields[1] if len(fields[0]) == 1 and len(fields) > 1 else fields[0]
+        if is_valid_account_name(name):
+            accounts.add(name)
+    return sorted(accounts)
 
 
 def validate_posting_accounts(

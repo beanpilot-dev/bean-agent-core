@@ -230,12 +230,10 @@ def test_queries_use_configured_entry_path(tmp_path: Path) -> None:
     assert "1000 CNY" in (balance.balance or "")
 
 
-def test_get_accounts_raises_on_bql_error(
-    ledger_workspace: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(Beancount, "run_bql_rows", lambda *_args: ([], "broken"))
+def test_get_accounts_rejects_unreadable_ledger(ledger_workspace: Path) -> None:
+    (ledger_workspace / "data/main.beancount").write_text("invalid syntax")
 
-    with pytest.raises(LedgerServiceError, match="broken"):
+    with pytest.raises(LedgerServiceError, match="Ledger could not be parsed"):
         LedgerQueryService.get_accounts(str(ledger_workspace))
 
 
@@ -259,7 +257,7 @@ def test_dot_bean_files_update_workspace_fingerprint_and_account_scan(tmp_path: 
     )
 
     fp_before = Beancount._workspace_fingerprint(str(tmp_path))
-    assert any(rel.endswith("main.bean") for rel, _mtime, _size in fp_before)
+    assert any(rel.endswith("main.bean") for rel, *_metadata in fp_before)
 
     entry.write_text(entry.read_text() + "2020-01-02 open Expenses:Coffee USD\n")
     fp_after = Beancount._workspace_fingerprint(str(tmp_path))

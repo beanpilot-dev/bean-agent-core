@@ -1,7 +1,7 @@
 """Parity tests for focused operation orchestration."""
 
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -31,7 +31,6 @@ def _lifecycle(
 ) -> tuple[RequestWorkspaceLifecycle, Mock, Mock, Path]:
     cache = cache or Mock()
     git = git or Mock()
-    cache.acquire.return_value = str(tmp_path / "cache")
     workspace = tmp_path / "request"
     lifecycle = RequestWorkspaceLifecycle(
         cache,
@@ -53,8 +52,9 @@ def test_request_workspace_lifecycle_cleans_successful_workspace(tmp_path: Path)
         assert prepared.path == str(workspace)
 
     git.validate_request_credentials.assert_called_once_with("repo", "token")
-    cache.acquire.assert_called_once_with("user", "repo", "token")
-    git.copy.assert_called_once_with(str(tmp_path / "cache"), str(workspace))
+    cache.acquire_and_copy.assert_called_once_with(
+        "user", "repo", "token", str(workspace), None, read_recent=False, admitted_at=None
+    )
     git.destroy.assert_called_once_with(str(workspace))
 
 
@@ -100,7 +100,7 @@ def test_request_workspace_lifecycle_maps_auth_and_cache_failures(tmp_path: Path
     assert auth_error.value.code == "REPO_AUTH_FAILED"
 
     busy_cache = Mock()
-    busy_cache.acquire.side_effect = CacheLockTimeoutError("cache busy")
+    busy_cache.acquire_and_copy.side_effect = CacheLockTimeoutError("cache busy")
     busy_lifecycle, _, _, _ = _lifecycle(tmp_path, cache=busy_cache)
     with pytest.raises(WorkspaceCacheBusyError, match="cache busy"):
         with busy_lifecycle.open(
@@ -192,7 +192,7 @@ async def test_read_and_warmup_handlers_preserve_failure_envelopes(tmp_path: Pat
     }
 
     busy_cache = Mock()
-    busy_cache.acquire.side_effect = CacheLockTimeoutError("secret cache path")
+    busy_cache.acquire_and_copy.side_effect = CacheLockTimeoutError("secret cache path")
     busy_lifecycle, _, _, _ = _lifecycle(tmp_path, cache=busy_cache)
     warmup = await CacheWarmupOperationHandler(busy_lifecycle).run(
         repo_url="repo",
@@ -231,3 +231,77 @@ async def test_onboarding_discovery_skips_runtime_preflight(
 
     assert result == {"status": "ok", "discovery_status": "clean_repo"}
     discover.assert_called_once()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_publication_invalidates_before_and_after_even_with_renamed_prefix(
+    tmp_path: Path, fail: bool
+) -> None:
+    lifecycle, cache, git, workspace = _lifecycle(tmp_path)
+    invalidation = call("user", "repo", "token", "topic")
+
+    def run() -> None:
+        with lifecycle.open(
+            repo_url="repo", token="token", user_id="user",
+            prefix="renamed_", branch="topic", publish=True,
+        ):
+            assert cache.invalidate.call_args_list == [invalidation]
+            assert cache.acquire_and_copy.call_args.kwargs["read_recent"] is False
+            if fail:
+                raise RuntimeError("publish failed")
+
+    if fail:
+        with pytest.raises(RuntimeError, match="publish failed"):
+            run()
+    else:
+        run()
+    assert cache.invalidate.call_args_list == [invalidation, invalidation]
+    git.destroy.assert_called_once_with(str(workspace))
+
+
+def test_read_freshness_is_independent_of_workspace_prefix(tmp_path: Path) -> None:
+    lifecycle, cache, _, _ = _lifecycle(tmp_path)
+    with lifecycle.open(
+        repo_url="repo", token="token", user_id="user",
+        prefix="bean_apply_read_", read_recent=True, admitted_at=10.0,
+    ):
+        assert cache.acquire_and_copy.call_args.kwargs == {"read_recent": True, "admitted_at": 10.0}
+    cache.invalidate.assert_not_called()
+
+
+def test_publication_rejects_recent_read_mode(tmp_path: Path) -> None:
+    lifecycle, cache, _, _ = _lifecycle(tmp_path)
+    with pytest.raises(ValueError, match="fresh workspace"):
+        with lifecycle.open(
+            repo_url="repo", token="token", user_id="user",
+            prefix="any_", publish=True, read_recent=True,
+        ):
+            pytest.fail("a publication must never be served a cached read")
+    cache.acquire_and_copy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_onboarding_invalidates_only_when_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.services.operations import onboarding as onboarding_module
+
+    lifecycle, cache, git, _ = _lifecycle(tmp_path)
+    handler = OnboardingOperationHandler(lifecycle, git)
+    parameters = {
+        "repo_url": "repo",
+        "token": "token",
+        "user_id": "user",
+        "request_id": "request",
+        "operation": "initialize_ledger",
+        "entry_path": None,
+        "sidecar_main_path": None,
+        "sidecar_write_dir": None,
+    }
+    monkeypatch.setattr(onboarding_module.OnboardingService, "preview_setup", Mock())
+    monkeypatch.setattr(onboarding_module.OnboardingService, "confirm_setup", Mock())
+
+    await handler.run_setup_preview(**parameters)
+    cache.invalidate.assert_not_called()
+    await handler.run_setup_confirm(expected_head_sha="base", **parameters)
+    assert cache.invalidate.call_args_list == [call("user", "repo", "token", None)] * 2

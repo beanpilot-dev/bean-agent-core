@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..context import agent_request_id
 from .approvals.contracts import PendingActionService, digest_payload
-from .beancount import Beancount
+from .beancount import Beancount, is_valid_account_name
 from .ledger_paths import sidecar_target_file
 from .mutations.applier import MutationApplier
 from .mutations.coordinator import MutationCoordinator
@@ -301,9 +301,7 @@ def _render_transaction(value: object, path: str = "transaction") -> str:
             raise _invalid_argument("posting must be an object", posting_path)
         _argument_keys(posting, {"account", "units", "cost"}, path=posting_path)
         account = posting.get("account")
-        if not isinstance(account, str) or not re.fullmatch(
-            r"(?:Assets|Liabilities|Equity|Income|Expenses)(?::[A-Za-z][A-Za-z0-9\-]+)+", account
-        ):
+        if not isinstance(account, str) or not is_valid_account_name(account):
             raise _invalid_argument("posting.account is invalid", f"{posting_path}.account")
         units = (
             _render_units(posting.get("units"), f"{posting_path}.units")
@@ -574,6 +572,7 @@ class PrivateLedgerRuntime:
             user_id=request.user_id,
             branch=branch,
             prefix="bean_apply_",
+            publish=True,
             preflight_mode=PreflightMode.VALIDATE,
             ledger_config=config,
         ) as prepared:
@@ -584,6 +583,8 @@ class PrivateLedgerRuntime:
                     "repository branch changed since approval",
                     retryable=False,
                 )
+            if prepared.preflight is None or prepared.preflight.status != "CLEAN":
+                return _runtime_error("LEDGER_INVALID", "ledger preflight did not pass")
             touched, publication, validation_error = MutationExecutor().apply_and_publish(
                 prepared.path,
                 plan,

@@ -13,10 +13,20 @@ and can be tested in isolation.
 import io
 import logging
 import os
-from dataclasses import dataclass
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import PurePosixPath
+from threading import Lock
+from types import MappingProxyType
 from typing import Any
+
+from beancount import loader
+from beancount.core import account as bean_account
+from beancount.core import data
+from beancount.ops.balance import BalanceError
+from beancount.parser import printer
 
 from .types import DEFAULT_LEDGER_CONFIG, LedgerConfig
 
@@ -26,6 +36,10 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Shared error type (also used by LedgerService)
 # ---------------------------------------------------------------------------
+
+class LedgerFormatError(Exception):
+    """A formatter failed before publication."""
+
 
 class LedgerServiceError(Exception):
     """Unrecoverable ledger operation failure."""
@@ -51,7 +65,7 @@ def _repo_path(workspace: str, rel_path: str) -> str:
 # Cache dataclass
 # ---------------------------------------------------------------------------
 
-@dataclass
+@dataclass(frozen=True)
 class ParsedLedgerAccount:
     """Lifecycle facts for one native account from the included ledger."""
 
@@ -63,16 +77,72 @@ class ParsedLedgerAccount:
     display_name: str | None = None
 
 
-@dataclass
+_Fingerprint = tuple[tuple[str, int, int, int], ...]
+_Lifecycle = data.Open | data.Close
+
+
+@dataclass(frozen=True)
 class _ParsedLedger:
-    fingerprint: tuple[tuple[str, int, int], ...]
-    entries: list[object]
-    errors: list[object]
+    fingerprint: _Fingerprint
+    entries: tuple[data.Directive, ...]
+    errors: tuple[object, ...]
     error_output: str
-    account_index: tuple[ParsedLedgerAccount, ...] = ()
+    account_index: tuple[ParsedLedgerAccount, ...]
+    account_directives: Mapping[str, tuple[_Lifecycle, ...]]
+
+    @property
+    def balance_errors_only(self) -> bool:
+        # BalanceError also covers invalid currencies and unknown accounts.
+        # A failed checkpoint has exactly one error and one recorded difference.
+        if not self.errors or not all(isinstance(e, BalanceError) for e in self.errors):
+            return False
+        return len(self.errors) == sum(
+            isinstance(entry, data.Balance) and entry.diff_amount is not None
+            for entry in self.entries
+        )
+
+
+@dataclass
+class _CacheEntry:
+    lock: Lock = field(default_factory=Lock)
+    snapshot: _ParsedLedger | None = None
+
+
+def _parse_snapshot(main: str, fingerprint: _Fingerprint) -> _ParsedLedger:
+    """Load without reading, deleting or creating a disk cache in a repository.
+
+    Beancount 3's public load_file uses a disk cache. Even disabling it via
+    initialize() removes existing files, and changes process-wide behavior.
+    Keep this version-specific adapter local and fail closed on incompatible APIs.
+    """
+    try:
+        if not callable(getattr(loader, "_uncached_load_file", None)):
+            raise LedgerServiceError("Unsupported Beancount loader")
+        entries, errors, _ = loader._uncached_load_file(os.path.abspath(main), None, None, None)
+        output = io.StringIO()
+        printer.print_errors(errors, file=output)
+        directives: dict[str, list[_Lifecycle]] = defaultdict(list)
+        for entry in entries:
+            if isinstance(entry, (data.Open, data.Close)):
+                directives[entry.account].append(entry)
+        return _ParsedLedger(
+            fingerprint,
+            tuple(entries),
+            tuple(errors),
+            output.getvalue(),
+            _build_account_index(entries),
+            MappingProxyType({k: tuple(v) for k, v in directives.items()}),
+        )
+    except Exception as exc:
+        return _ParsedLedger(fingerprint, (), (exc,), str(exc), (), MappingProxyType({}))
 
 
 _NATIVE_ACCOUNT_ROOTS = {"Assets", "Liabilities", "Equity", "Income", "Expenses"}
+
+
+def is_valid_account_name(value: str) -> bool:
+    """Use Beancount's full account grammar within the supported ledger roots."""
+    return value.partition(":")[0] in _NATIVE_ACCOUNT_ROOTS and bean_account.is_valid(value)
 
 
 def _native_account(value: object) -> str | None:
@@ -91,7 +161,7 @@ def _safe_display_name(meta: object) -> str | None:
     return normalized[:200] or None
 
 
-def _build_account_index(entries: list[object]) -> tuple[ParsedLedgerAccount, ...]:
+def _build_account_index(entries: Sequence[object]) -> tuple[ParsedLedgerAccount, ...]:
     """Build account lifecycle facts from the parsed include graph only."""
     facts: dict[str, dict[str, Any]] = {}
 
@@ -161,7 +231,8 @@ def _build_account_index(entries: list[object]) -> tuple[ParsedLedgerAccount, ..
 # ---------------------------------------------------------------------------
 
 class Beancount:
-    _parsed_cache: dict[tuple[str, str], _ParsedLedger] = {}
+    _parsed_cache: dict[tuple[str, str], _CacheEntry] = {}
+    _cache_lock = Lock()
 
     @staticmethod
     def _bean_bin(workspace: str, name: str) -> str:
@@ -208,36 +279,15 @@ class Beancount:
         workspace: str, ledger_config: LedgerConfig | None = None
     ) -> _ParsedLedger:
         key = Beancount._cache_key(workspace, ledger_config)
-        fingerprint = Beancount._workspace_fingerprint(workspace)
-        cached = Beancount._parsed_cache.get(key)
-        if cached is not None and cached.fingerprint == fingerprint:
-            return cached
-
-        from beancount import loader
-        from beancount.parser import printer
-
-        main = _repo_path(workspace, _cfg(ledger_config).entry_path)
-        try:
-            entries, errors, _options = loader.load_file(main)
-            output = io.StringIO()
-            printer.print_errors(errors, file=output)
-            parsed = _ParsedLedger(
-                fingerprint=fingerprint,
-                entries=list(entries),
-                errors=list(errors),
-                error_output=output.getvalue(),
-            )
-            parsed.account_index = _build_account_index(parsed.entries)
-        except Exception as exc:
-            parsed = _ParsedLedger(
-                fingerprint=fingerprint,
-                entries=[],
-                errors=[exc],
-                error_output=str(exc),
-            )
-
-        Beancount._parsed_cache[key] = parsed
-        return parsed
+        # Coalesce parallel tools on this exact entry point. A concurrent
+        # invalidation drops the slot so a late parse cannot republish it.
+        with Beancount._cache_lock:
+            slot = Beancount._parsed_cache.setdefault(key, _CacheEntry())
+        with slot.lock:
+            fingerprint = Beancount._workspace_fingerprint(workspace)
+            if slot.snapshot is None or slot.snapshot.fingerprint != fingerprint:
+                slot.snapshot = _parse_snapshot(_repo_path(*key), fingerprint)
+            return slot.snapshot
 
     @staticmethod
     def parsed_ledger(
@@ -247,58 +297,62 @@ class Beancount:
         return Beancount._load_ledger(workspace, ledger_config)
 
     @staticmethod
-    def _workspace_fingerprint(workspace: str) -> tuple[tuple[str, int, int], ...]:
-        fingerprint: list[tuple[str, int, int]] = []
-        try:
-            for dirpath, dirnames, filenames in os.walk(workspace):
-                dirnames[:] = [d for d in dirnames if d not in {".git", ".venv"}]
-                for filename in filenames:
-                    if not filename.endswith((".beancount", ".bean", ".py")):
-                        continue
-                    path = os.path.join(dirpath, filename)
-                    try:
-                        stat = os.stat(path)
-                    except OSError:
-                        continue
-                    rel_path = os.path.relpath(path, workspace)
-                    fingerprint.append((rel_path, stat.st_mtime_ns, stat.st_size))
-        except OSError:
-            pass
+    def _workspace_fingerprint(workspace: str) -> _Fingerprint:
+        # Includes can use arbitrary extensions and glob patterns. Detect new
+        # matches as well as replacements preserving both size and mtime.
+        fingerprint: list[tuple[str, int, int, int]] = []
+        for dirpath, dirnames, filenames in os.walk(workspace):
+            dirnames[:] = [d for d in dirnames if d not in {".git", ".venv"}]
+            for filename in filenames:
+                path = os.path.join(dirpath, filename)
+                try:
+                    stat = os.stat(path)
+                except FileNotFoundError:
+                    continue
+                rel_path = os.path.relpath(path, workspace)
+                fingerprint.append((rel_path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
         return tuple(sorted(fingerprint))
 
     @staticmethod
     def invalidate_cache(
         workspace: str, ledger_config: LedgerConfig | None = None
     ) -> None:
-        Beancount._parsed_cache.pop(Beancount._cache_key(workspace, ledger_config), None)
+        with Beancount._cache_lock:
+            Beancount._parsed_cache.pop(Beancount._cache_key(workspace, ledger_config), None)
 
     @staticmethod
     def invalidate_workspace(workspace: str) -> None:
         workspace_abs = os.path.abspath(workspace)
-        for key in list(Beancount._parsed_cache):
-            if key[0] == workspace_abs:
-                Beancount._parsed_cache.pop(key, None)
+        with Beancount._cache_lock:
+            for key in list(Beancount._parsed_cache):
+                if key[0] == workspace_abs:
+                    Beancount._parsed_cache.pop(key, None)
 
     @staticmethod
     def bean_format(workspace: str, file_path: str) -> None:
         import subprocess
-        result = subprocess.run(
-            [Beancount._bean_bin(workspace, "bean-format"), file_path],
-            cwd=workspace, capture_output=True, text=True,
-        )
-        if result.returncode == 0 and result.stdout:
-            with open(file_path, "w") as f:
-                f.write(result.stdout)
-            Beancount.invalidate_workspace(workspace)
-        elif result.returncode != 0:
-            logger.warning(
-                "bean-format failed on %s: %s", file_path, result.stderr.strip()
+        try:
+            result = subprocess.run(
+                [Beancount._bean_bin(workspace, "bean-format"), file_path],
+                cwd=workspace, capture_output=True, text=True, timeout=30,
             )
+            if result.returncode != 0:
+                raise LedgerFormatError("Ledger formatting failed")
+            with open(file_path, encoding="utf-8") as source:
+                original = source.read()
+            if not result.stdout.strip() and original.strip():
+                raise LedgerFormatError("Ledger formatter returned empty output")
+            if original != result.stdout:
+                with open(file_path, "w", encoding="utf-8") as target:
+                    target.write(result.stdout)
+                Beancount.invalidate_workspace(workspace)
+        except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+            raise LedgerFormatError("Ledger formatting unavailable") from exc
 
     @staticmethod
     def run_bql_rows(
         workspace: str, bql: str, ledger_config: LedgerConfig | None = None
-    ) -> tuple[list[dict], str | None]:
+    ) -> tuple[list[dict[str, str]], str | None]:
         import csv
         import io
         import subprocess

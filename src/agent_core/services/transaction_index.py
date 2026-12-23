@@ -18,6 +18,8 @@ from datetime import date
 from decimal import Decimal
 from pathlib import PurePosixPath
 
+from beancount.core.data import Transaction
+
 from .beancount import Beancount, LedgerServiceError
 from .types import LedgerConfig
 
@@ -284,7 +286,7 @@ class TransactionIndex:
         occurrences: dict[str, int] = {}
         transactions: list[IndexedTransaction] = []
         for entry in parsed.entries:
-            if entry.__class__.__name__ != "Transaction":
+            if not isinstance(entry, Transaction):
                 continue
             meta = getattr(entry, "meta", {})
             relative_path = _normalize_source_path(workspace, meta.get("filename"))

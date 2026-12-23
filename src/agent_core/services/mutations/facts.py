@@ -7,10 +7,10 @@ import re
 from dataclasses import dataclass
 from datetime import date
 
-from beancount import loader
+from beancount.core import data
 
 from ..account_lifecycle import account_close_state_payload, inspect_account_close
-from ..beancount import _cfg, _repo_path
+from ..beancount import Beancount, _cfg, _repo_path, is_valid_account_name
 from ..price_directives import (
     PriceIdentity,
     price_fact_subject,
@@ -23,9 +23,6 @@ from ..transaction_index import TransactionIndex, parse_transaction_ref
 from ..types import LedgerConfig
 
 _INCLUDE_RE = re.compile(r'^\s*include\s+"([^"]+)"\s*$')
-_ACCOUNT_RE = re.compile(
-    r"^(Assets|Liabilities|Equity|Income|Expenses)(:[A-Za-z][A-Za-z0-9\-]+)+$"
-)
 _CURRENCY_RE = re.compile(r"^[A-Z][A-Z0-9\-]*$")
 _LEGACY_ACCOUNT_PRESENT_DIGEST = hashlib.sha256(b"present").hexdigest()
 _LEGACY_ACCOUNT_ABSENT_DIGEST = hashlib.sha256(b"absent").hexdigest()
@@ -111,14 +108,10 @@ def capture_account_state_fact(
     workspace: str, account_name: str, ledger_config: LedgerConfig | None = None
 ) -> SemanticFact:
     """Hash the active open/close lifecycle directives for one account."""
-    config = _cfg(ledger_config)
-    entries, _errors, _options = loader.load_file(_repo_path(workspace, config.entry_path))
+    parsed = Beancount.parsed_ledger(workspace, ledger_config)
     lifecycle: list[dict[str, object]] = []
-    for entry in entries:
-        if getattr(entry, "account", None) != account_name:
-            continue
-        entry_type = entry.__class__.__name__
-        if entry_type == "Open":
+    for entry in parsed.account_directives.get(account_name, ()):
+        if isinstance(entry, data.Open):
             lifecycle.append(
                 {
                     "type": "open",
@@ -127,7 +120,7 @@ def capture_account_state_fact(
                     "booking": str(entry.booking) if entry.booking is not None else None,
                 }
             )
-        elif entry_type == "Close":
+        else:
             lifecycle.append({"type": "close", "date": entry.date.isoformat()})
     serialized = json.dumps(lifecycle, sort_keys=True, separators=(",", ":"))
     return SemanticFact("account_state", account_name, _file_digest(serialized))
@@ -261,14 +254,14 @@ def _current_fact(
             content = None
         return SemanticFact(fact.kind, fact.subject, _file_digest(content))
     if fact.kind == "account_state":
-        if not _ACCOUNT_RE.fullmatch(fact.subject):
+        if not is_valid_account_name(fact.subject):
             return None
         if fact.digest in _LEGACY_ACCOUNT_DIGESTS:
             return _legacy_account_state_fact(workspace, fact.subject, ledger_config)
         return capture_account_state_fact(workspace, fact.subject, ledger_config)
     if fact.kind == "account_close_state":
         fields = _decode_subject(fact.subject, frozenset({"account", "close_date"}))
-        if fields is None or not _ACCOUNT_RE.fullmatch(fields["account"]):
+        if fields is None or not is_valid_account_name(fields["account"]):
             return None
         try:
             date.fromisoformat(fields["close_date"])
@@ -279,7 +272,7 @@ def _current_fact(
         )
     if fact.kind == "balance_state":
         fields = _decode_subject(fact.subject, frozenset({"account", "as_of"}))
-        if fields is None or not _ACCOUNT_RE.fullmatch(fields["account"]):
+        if fields is None or not is_valid_account_name(fields["account"]):
             return None
         try:
             date.fromisoformat(fields["as_of"])
@@ -294,7 +287,7 @@ def _current_fact(
         )
         if (
             fields is None
-            or not _ACCOUNT_RE.fullmatch(fields["account"])
+            or not is_valid_account_name(fields["account"])
             or not _CURRENCY_RE.fullmatch(fields["currency"])
         ):
             return None

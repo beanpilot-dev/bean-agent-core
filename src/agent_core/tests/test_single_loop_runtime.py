@@ -78,18 +78,19 @@ def test_one_transaction_change_set_returns_approval_required_without_write(
     target = ledger_workspace / "data" / "agent_inc" / f"{date.today():%Y-%m}.beancount"
     original = target.read_text()
 
-    raw = tool_ledger_prepare_change_set.func(
+    raw, action = tool_ledger_prepare_change_set.func(
         [{"type": "commit_transaction", "transaction_text": TXN}],
         "record dinner",
         config=_tool_config(ledger_workspace),
     )
     payload = json.loads(raw)
 
+    assert action is not None
     assert payload["status"] == "approval_required"
     assert payload["action_type"] == "commit_transaction"
-    assert payload["policy"]["requires_approval"] is True
-    assert payload["pending_action"]["status"] == "PENDING_ACTION"
-    assert payload["pending_action"]["execution_spec"]["transaction_text"] == TXN
+    assert action["policy"]["requires_approval"] is True
+    assert action["status"] == "PENDING_ACTION"
+    assert action["execution_spec"]["transaction_text"] == TXN
     assert target.read_text() == original
 
 
@@ -99,7 +100,7 @@ def test_ledger_open_account_returns_approval_required_without_write(
     target = ledger_workspace / "data" / "agent_inc" / "main.beancount"
     original = target.read_text()
 
-    raw = tool_ledger_open_account.func(
+    raw, action = tool_ledger_open_account.func(
         "Assets:Bank:Savings",
         "CNY",
         "2026-06-15",
@@ -108,12 +109,13 @@ def test_ledger_open_account_returns_approval_required_without_write(
     )
     payload = json.loads(raw)
 
+    assert action is not None
     assert payload["status"] == "approval_required"
-    assert payload["tool_name"] == "ledger_open_account"
+    assert "execution_spec" not in raw and "diff" not in raw
     assert payload["action_type"] == "open_account"
-    assert payload["pending_action"]["status"] == "PENDING_ACTION"
-    assert payload["pending_action"]["execution_spec"]["account_name"] == "Assets:Bank:Savings"
-    assert payload["display"]["diff"].startswith("2026-06-15 open Assets:Bank:Savings")
+    assert action["status"] == "PENDING_ACTION"
+    assert action["execution_spec"]["account_name"] == "Assets:Bank:Savings"
+    assert action["display"]["diff"].startswith("2026-06-15 open Assets:Bank:Savings")
     assert target.read_text() == original
 
 
@@ -125,7 +127,7 @@ def test_ledger_prepare_change_set_returns_approval_required_without_write(
     original_main = sidecar_main.read_text()
     original_month = month_file.read_text()
 
-    raw = tool_ledger_prepare_change_set.func(
+    raw, action = tool_ledger_prepare_change_set.func(
         [
             {
                 "type": "open_account",
@@ -143,14 +145,15 @@ def test_ledger_prepare_change_set_returns_approval_required_without_write(
     )
     payload = json.loads(raw)
 
+    assert action is not None
     assert payload["status"] == "approval_required"
-    assert payload["tool_name"] == "ledger_prepare_change_set"
+    assert "execution_spec" not in raw and "diff" not in raw
     assert payload["action_type"] == "change_set"
-    assert payload["pending_action"]["status"] == "PENDING_ACTION"
+    assert action["status"] == "PENDING_ACTION"
     assert (
-        payload["pending_action"]["execution_spec"]["commit_message"] == "record savings transfer"
+        action["execution_spec"]["commit_message"] == "record savings transfer"
     )
-    assert len(payload["display"]["items"]) == 2
+    assert len(action["display"]["items"]) == 2
     assert sidecar_main.read_text() == original_main
     assert month_file.read_text() == original_month
 
@@ -161,7 +164,7 @@ def test_ledger_prepare_balance_reconciliation_returns_approval_required_without
     target = ledger_workspace / "data" / "agent_inc" / f"{date.today():%Y-%m}.beancount"
     original = target.read_text()
 
-    raw = tool_ledger_prepare_balance_reconciliation.func(
+    raw, action = tool_ledger_prepare_balance_reconciliation.func(
         "2026-05-31",
         "Assets:Bank:Checking",
         "5120",
@@ -171,10 +174,11 @@ def test_ledger_prepare_balance_reconciliation_returns_approval_required_without
     )
     payload = json.loads(raw)
 
+    assert action is not None
     assert payload["status"] == "approval_required"
-    assert payload["tool_name"] == "ledger_prepare_balance_reconciliation"
+    assert "execution_spec" not in raw and "diff" not in raw
     assert payload["action_type"] == "balance_reconciliation"
-    assert payload["display"]["kind"] == "balance_reconciliation_preview"
+    assert action["display"]["kind"] == "balance_reconciliation_preview"
     assert target.read_text() == original
 
 
@@ -184,7 +188,7 @@ def test_one_transaction_change_set_returns_repairable_validation_failure(
     target = ledger_workspace / "data" / "agent_inc" / f"{date.today():%Y-%m}.beancount"
     original = target.read_text()
 
-    raw = tool_ledger_prepare_change_set.func(
+    raw, action = tool_ledger_prepare_change_set.func(
         [{
             "type": "commit_transaction",
             "transaction_text": '2026-06-15 * "Bad"\n  Expenses:Food:Dining  100 CNY',
@@ -194,6 +198,7 @@ def test_one_transaction_change_set_returns_repairable_validation_failure(
     )
     payload = json.loads(raw)
 
+    assert action is None
     assert payload["status"] == "repairable_error"
     assert payload["error_type"] == "VALIDATION_FAILED"
     assert payload["result"]["error"] == "transaction_not_balanced"

@@ -4,9 +4,8 @@ from datetime import date
 from typing import Any
 
 from ...account_lifecycle import account_close_state_payload, inspect_account_close
-from ...beancount import Beancount
+from ...beancount import Beancount, is_valid_account_name
 from ...ledger_paths import sidecar_target_file
-from ...reconciliation import is_valid_account_name
 from ...types import InvariantViolation, LedgerConfig
 from ..facts import capture_account_close_state_fact
 from ..planners import MutationPlanner

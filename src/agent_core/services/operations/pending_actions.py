@@ -3,11 +3,18 @@
 import time
 
 from ...context import agent_request_id
-from ..ledger import LedgerService
+from ..mutations.application import PendingActionApplicationService
 from ..types import IntegrityFailed, InvariantViolation, LedgerConfig, ValidationFailed
 from ..workspace import GitService
 from .blocking import run_blocking
-from .lifecycle import PreflightMode, RequestWorkspaceLifecycle, WorkspaceGitError
+from .lifecycle import (
+    PreflightMode,
+    RequestWorkspaceLifecycle,
+    WorkspaceCacheBusyError,
+    WorkspaceGitError,
+    WorkspacePluginError,
+    WorkspaceSetupRequiredError,
+)
 
 
 class PendingActionOperationHandler:
@@ -46,10 +53,32 @@ class PendingActionOperationHandler:
                 token=token,
                 user_id=user_id,
                 prefix="bean_apply_",
+                publish=True,
                 preflight_mode=PreflightMode.VALIDATE,
                 ledger_config=ledger_config,
             ) as prepared:
-                result = LedgerService().apply_pending_action(
+                preflight = prepared.preflight
+                spec = pending_action.get("execution_spec")
+                # Only an explicitly prepared checkpoint repair may start from a
+                # failed assertion. The application service still verifies the
+                # signed action, approval and complete replay before publication.
+                repair = (
+                    preflight is not None
+                    and preflight.balance_errors_only
+                    and pending_action.get("action_type") == "balance_reconciliation"
+                    and isinstance(spec, dict)
+                    and spec.get("is_checkpoint_update") is True
+                )
+                if preflight is None or (preflight.status != "CLEAN" and not repair):
+                    return {
+                        "status": "error",
+                        "publication_outcome": "not_published",
+                        "error": {
+                            "code": "PREFLIGHT_FAILED",
+                            "message": "Ledger validation failed. Nothing was published.",
+                        },
+                    }
+                result = PendingActionApplicationService().apply_pending_action(
                     prepared.path,
                     pending_action,
                     repo_url,
@@ -82,9 +111,20 @@ class PendingActionOperationHandler:
                         ),
                     },
                 }
-        except WorkspaceGitError as error:
+        except (WorkspaceSetupRequiredError, WorkspacePluginError,
+                WorkspaceCacheBusyError, WorkspaceGitError) as error:
+            # These lifecycle exceptions are raised before entering the workspace.
+            if isinstance(error, WorkspaceSetupRequiredError):
+                code = "SETUP_REQUIRED"
+            elif isinstance(error, WorkspaceGitError):
+                code = error.code
+            elif isinstance(error, WorkspaceCacheBusyError):
+                code = "DEPENDENCY_UNAVAILABLE"
+            else:
+                code = "PREFLIGHT_FAILED"
             return {
                 "status": "error",
-                "error": {"code": error.code, "message": str(error)},
+                "publication_outcome": "not_published",
+                "error": {"code": code, "message": "Could not prepare the ledger workspace."},
                 "usage": {"duration_ms": int((time.monotonic() - start_time) * 1000)},
             }

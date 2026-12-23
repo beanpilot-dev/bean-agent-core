@@ -5,7 +5,6 @@ validation. It never creates sidecar files, validates mutations, or performs
 Git operations.
 """
 
-import os
 import re
 from datetime import date
 from typing import Any
@@ -14,11 +13,6 @@ from .beancount import Beancount, LedgerServiceError, ParsedLedgerAccount
 from .transaction_index import TransactionIndex, parse_transaction_ref
 from .types import AccountSearchResult, LedgerConfig, QueryResult
 
-_OPEN_ACCOUNT_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}\s+open\s+"
-    r"((?:Assets|Liabilities|Equity|Income|Expenses)(?::[A-Za-z][A-Za-z0-9\-]+)+)",
-    re.MULTILINE,
-)
 _ACCOUNT_TYPES = {"Assets", "Liabilities", "Equity", "Income", "Expenses"}
 _ACCOUNT_SEARCH_MAX_RESULTS = 100
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
@@ -92,23 +86,11 @@ class LedgerQueryService:
 
     @staticmethod
     def get_accounts(workspace: str, ledger_config: LedgerConfig | None = None) -> list[str]:
-        rows, err = Beancount.run_bql_rows(
-            workspace, "SELECT DISTINCT account ORDER BY account", ledger_config
-        )
-        if err:
-            raise LedgerServiceError(f"Failed to list accounts: {err}")
-        accounts = {r["account"] for r in rows if r.get("account")}
-        try:
-            for dirpath, dirnames, filenames in os.walk(workspace):
-                dirnames[:] = [d for d in dirnames if d not in {".git", ".venv"}]
-                for fname in filenames:
-                    if not fname.endswith((".beancount", ".bean")):
-                        continue
-                    with open(os.path.join(dirpath, fname), encoding="utf-8") as f:
-                        accounts.update(_OPEN_ACCOUNT_RE.findall(f.read()))
-        except OSError:
-            pass
-        return sorted(accounts)
+        """List included accounts, including those with no postings yet."""
+        parsed = Beancount.parsed_ledger(workspace, ledger_config)
+        if parsed.errors and not parsed.balance_errors_only:
+            raise LedgerServiceError("Ledger could not be parsed")
+        return [account.account_name for account in parsed.account_index]
 
     @staticmethod
     def find_accounts(

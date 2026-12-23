@@ -242,7 +242,7 @@ def test_workflow_tools_use_injected_fake_ports() -> None:
             [{"type": "commit_transaction", "transaction_text": "txn"}],
             "message",
             config=config,
-        )
+        )[0]
     )
     prepared_price = json.loads(
         tool_ledger_prepare_price.func(
@@ -254,7 +254,7 @@ def test_workflow_tools_use_injected_fake_ports() -> None:
             "2026-07-17T09:30:00+08:00",
             "record price",
             config=config,
-        )
+        )[0]
     )
 
     assert balance["balance"] == "42 CNY"
@@ -273,7 +273,7 @@ def test_every_migrated_tool_is_wired_to_its_port() -> None:
         json.loads(
             tool_ledger_prepare_transaction_update.func(
                 "txn_v1_ref", "sha256:fingerprint", "txn", "update", config=config
-            )
+            )[0]
         ),
         json.loads(
             tool_ledger_prepare_price.func(
@@ -285,22 +285,22 @@ def test_every_migrated_tool_is_wired_to_its_port() -> None:
                 "2026-07-17T09:30:00+08:00",
                 "record price",
                 config=config,
-            )
+            )[0]
         ),
         json.loads(
             tool_ledger_import_transactions.func(
                 "inline transactions", "bulk", config=config
-            )
+            )[0]
         ),
         json.loads(
             tool_ledger_open_account.func(
                 "Assets:Bank", "CNY", "2026-07-01", "Bank", config=config
-            )
+            )[0]
         ),
         json.loads(
             tool_ledger_prepare_change_set.func(
                 [{"type": "commit_transaction"}], "change set", config=config
-            )
+            )[0]
         ),
         json.loads(
             tool_ledger_calculate_balance_adjustment.func(
@@ -315,7 +315,7 @@ def test_every_migrated_tool_is_wired_to_its_port() -> None:
                 "CNY",
                 "Equity:Opening-Balances",
                 config=config,
-            )
+            )[0]
         ),
         json.loads(
             tool_ledger_prepare_balance_update.func(
@@ -324,7 +324,7 @@ def test_every_migrated_tool_is_wired_to_its_port() -> None:
                 "CNY",
                 "Equity:Opening-Balances",
                 config=config,
-            )
+            )[0]
         ),
     ]
 

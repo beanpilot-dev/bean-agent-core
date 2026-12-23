@@ -119,6 +119,12 @@ class PendingActionApplicationService:
             )
         except OSError as exc:
             raise LedgerServiceError("Ledger mutation apply workspace unavailable") from exc
+        if output == "LEDGER_FORMAT_FAILED":
+            return InvariantViolation(
+                invariant="LEDGER_FORMAT_FAILED",
+                severity="HARD",
+                remediation="Ledger formatting failed. Nothing was published.",
+            )
         if output == "MUTATION_PRECONDITION_FAILED":
             return InvariantViolation(
                 invariant="MUTATION_PRECONDITION_FAILED",

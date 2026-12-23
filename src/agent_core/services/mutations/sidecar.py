@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 from typing import Sequence
 
 from ..beancount import Beancount, _cfg, _repo_path
-from ..ledger_paths import is_sidecar_path, sidecar_target_file
+from ..ledger_paths import has_direct_include, is_sidecar_path, sidecar_target_file
 from ..types import LedgerConfig
 from .persistence import SidecarSnapshot
 
@@ -45,7 +45,8 @@ def ensure_sidecar(workspace: str, ledger_config: LedgerConfig | None = None) ->
     target = sidecar_target_file(config)
     target_path = _repo_path(workspace, target)
     os.makedirs(os.path.dirname(target_path), exist_ok=True)
-    if not os.path.exists(target_path):
+    target_existed = os.path.exists(target_path)
+    if not target_existed:
         with open(target_path, "w") as handle:
             handle.write(f"; Agent-generated transactions — {date.today():%Y-%m}\n")
     main_path = _repo_path(workspace, config.sidecar_main_path)
@@ -57,7 +58,9 @@ def ensure_sidecar(workspace: str, ledger_config: LedgerConfig | None = None) ->
             existing = handle.read()
     except FileNotFoundError:
         pass
-    if f"{date.today():%Y-%m}.beancount" not in existing:
+    if not has_direct_include(existing, include_line, allow_glob=True):
+        if target_existed and os.path.getsize(target_path):
+            raise ValueError("Existing monthly sidecar is outside the active ledger")
         with open(main_path, "w") as handle:
             if existing:
                 handle.write(existing)
@@ -177,7 +180,7 @@ def snapshot(workspace: str, rel_paths: list[str]) -> dict[str, str | None]:
     for rel_path in rel_paths:
         path = _repo_path(workspace, rel_path)
         try:
-            with open(path, encoding="utf-8") as handle:
+            with open(path, encoding="utf-8", newline="") as handle:
                 result[rel_path] = handle.read()
         except FileNotFoundError:
             result[rel_path] = None
@@ -196,7 +199,7 @@ def restore(workspace: str, originals: dict[str, str | None]) -> None:
             created_parents.add(os.path.dirname(path))
             continue
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as handle:
+        with open(path, "w", encoding="utf-8", newline="") as handle:
             handle.write(content)
     workspace_abs = os.path.abspath(workspace)
     for parent in sorted(created_parents, key=len, reverse=True):

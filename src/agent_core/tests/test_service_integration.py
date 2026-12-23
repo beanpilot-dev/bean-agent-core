@@ -463,7 +463,7 @@ async def test_cache_warmup_maps_cache_lock_timeout() -> None:
     git = Mock()
     git.validate_request_credentials.return_value = None
     cache = Mock()
-    cache.acquire.side_effect = CacheLockTimeoutError("secret cache path")
+    cache.acquire_and_copy.side_effect = CacheLockTimeoutError("secret cache path")
     orchestrator = AgentOrchestrator(Mock(), cache, git)
 
     result = await orchestrator.run_cache_warmup(
@@ -486,7 +486,7 @@ async def test_cache_warmup_maps_git_failure_without_raw_error() -> None:
     git = Mock()
     git.validate_request_credentials.return_value = None
     cache = Mock()
-    cache.acquire.side_effect = GitServiceError("secret git stderr")
+    cache.acquire_and_copy.side_effect = GitServiceError("secret git stderr")
     orchestrator = AgentOrchestrator(Mock(), cache, git)
 
     result = await orchestrator.run_cache_warmup(

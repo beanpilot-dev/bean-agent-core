@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from ..beancount import Beancount, LedgerFormatError
+from ..ledger_paths import has_direct_include
 from ..workspace import GitService
 from .discovery import OnboardingDiscoveryService
 from .paths import SafePathService
@@ -136,9 +138,21 @@ class OnboardingSetupService:
                 cls.apply_initialize(workspace, paths)
             else:
                 cls.apply_install_sidecar(workspace, paths)
-            ok, _ = (bean_check or OnboardingDiscoveryService.bean_check)(
-                workspace, paths["entry_path"]
-            )
+            formatter = bean_format or cls.bean_format
+            try:
+                for change in preview["changes"]:
+                    formatter(workspace, change["path"])
+                ok, _ = (bean_check or OnboardingDiscoveryService.bean_check)(
+                    workspace, paths["entry_path"]
+                )
+            except LedgerFormatError:
+                cls.restore_workspace(workspace, backup)
+                return {
+                    "status": "validation_failed",
+                    "code": "LEDGER_FORMAT_FAILED",
+                    "reverted": True,
+                    "message": "Setup formatting failed",
+                }
             if not ok:
                 cls.restore_workspace(workspace, backup)
                 return {
@@ -147,10 +161,6 @@ class OnboardingSetupService:
                     "reverted": True,
                     "message": "Setup validation failed",
                 }
-            formatter = bean_format or cls.bean_format
-            formatter(workspace, paths["entry_path"])
-            if Path(workspace, paths["sidecar_main_path"]).exists():
-                formatter(workspace, paths["sidecar_main_path"])
             commit = cls.commit_and_push_setup(
                 workspace,
                 f"chore(onboarding): {operation.replace('_', ' ')}",
@@ -224,7 +234,10 @@ class OnboardingSetupService:
         if not sidecar.exists():
             sidecar.write_text("; Agent sidecar - auto-managed\n", encoding="utf-8")
         content = entry.read_text(encoding="utf-8")
-        if paths["include_line"] not in content:
+        directive = paths["include_line"]
+        if not directive:
+            raise ValueError("Missing sidecar include directive")
+        if not has_direct_include(content, directive):
             entry.write_text(content.rstrip() + f"\n\n{paths['include_line']}\n", encoding="utf-8")
 
     @staticmethod
@@ -268,17 +281,7 @@ class OnboardingSetupService:
 
     @staticmethod
     def bean_format(workspace: str, entry_path: str) -> None:
-        from ..ledger import Beancount
-
-        entry = Path(workspace, entry_path)
-        result = subprocess.run(
-            [Beancount._bean_bin(workspace, "bean-format"), str(entry)],
-            cwd=workspace,
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode == 0 and result.stdout:
-            entry.write_text(result.stdout, encoding="utf-8")
+        Beancount.bean_format(workspace, str(Path(workspace, entry_path)))
 
     @staticmethod
     def commit_and_push_setup(

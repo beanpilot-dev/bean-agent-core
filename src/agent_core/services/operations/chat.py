@@ -154,16 +154,36 @@ class ChatOperationHandler:
                     ledger_config=ledger_config,
                 )
                 preflight = prepared.preflight
-                if preflight is None:
-                    raise RuntimeError("validated workspace is missing preflight context")
+                if preflight is None or (
+                    preflight.status != "CLEAN" and not preflight.balance_errors_only
+                ):
+                    yield emitter.emit(
+                        category="validation", state="failed", phase="preflight",
+                        actor="validator", visibility="timeline",
+                        display_key="agent.preflight.failed",
+                        fallback_text="Ledger validation failed",
+                    )
+                    yield processing_state(
+                        state="failed", run_id=run_id, label="Ledger validation failed",
+                        outcome_summary="No changes were made.", is_task_complete=True,
+                    )
+                    yield {
+                        "type": "fatal", "code": "PREFLIGHT_FAILED",
+                        "message": "Ledger validation failed.",
+                    }
+                    return
+                repair = preflight.balance_errors_only
                 yield emitter.emit(
                     category="validation",
-                    state="completed",
+                    state="failed" if repair else "completed",
                     phase="preflight",
                     actor="validator",
                     visibility="timeline",
-                    display_key="agent.preflight.completed",
-                    fallback_text="Ledger setup passed validation",
+                    display_key="agent.preflight.failed" if repair else "agent.preflight.completed",
+                    fallback_text=(
+                        "Balance checkpoint failed. Only checkpoint repair is available."
+                        if repair else "Ledger setup passed validation"
+                    ),
                 )
 
                 if conversation_meta is None:
@@ -178,6 +198,8 @@ class ChatOperationHandler:
                     label="Working on your request",
                     ledger_mutation_state="read_only",
                 )
+                ledger_context = asdict(preflight)
+                ledger_context.pop("errors", None)
                 async for chunk in self._agent.stream(
                     query=query,
                     prior=messages,
@@ -190,11 +212,14 @@ class ChatOperationHandler:
                     git_service=self._git_service,
                     whitelist=whitelist,
                     ledger_config=ledger_config,
-                    ledger_context=asdict(preflight),
+                    ledger_context=ledger_context,
                     activity_emitter=emitter,
                 ):
+                    if chunk.get("type") == "fatal":
+                        yield chunk
+                        return
                     if chunk.get("type") == "history_snapshot":
-                        pending_history_snapshot = chunk
+                        pending_history_snapshot = {**chunk, "run_id": run_id}
                         continue
                     if chunk.get("require_user_input"):
                         last_requires_user_input = True
@@ -220,8 +245,8 @@ class ChatOperationHandler:
                 if pending_history_snapshot:
                     yield pending_history_snapshot
 
-        except WorkspaceSetupRequiredError as error:
-            logger.error("Preflight validation failed: SETUP_REQUIRED — %s", error)
+        except WorkspaceSetupRequiredError:
+            logger.error("Preflight validation failed: SETUP_REQUIRED")
             yield emitter.emit(
                 category="validation",
                 state="failed",
@@ -240,9 +265,10 @@ class ChatOperationHandler:
                 outcome_summary="No changes were made.",
                 is_task_complete=True,
             )
-            yield {"type": "fatal", "code": "SETUP_REQUIRED", "message": str(error)}
+            yield {"type": "fatal", "code": "SETUP_REQUIRED",
+                   "message": "Could not prepare the ledger workspace."}
 
-        except WorkspaceCacheBusyError as error:
+        except WorkspaceCacheBusyError:
             logger.error(
                 "Cache lock timeout in run() user_id=%s request_id=%s",
                 user_id,
@@ -266,7 +292,8 @@ class ChatOperationHandler:
                 outcome_summary="No changes were made.",
                 is_task_complete=True,
             )
-            yield {"type": "fatal", "code": "INTERNAL_ERROR", "message": str(error)}
+            yield {"type": "fatal", "code": "INTERNAL_ERROR",
+                   "message": "Could not prepare the ledger workspace."}
 
         except WorkspaceGitError as error:
             logger.error(
@@ -292,11 +319,11 @@ class ChatOperationHandler:
                 outcome_summary="No changes were made.",
                 is_task_complete=True,
             )
-            yield {"type": "fatal", "code": error.code, "message": str(error)}
+            yield {"type": "fatal", "code": error.code,
+                   "message": "Could not prepare the ledger workspace."}
 
         except Exception as error:
             logger.error("Orchestrator error error_type=%s", type(error).__name__)
-            duration_ms = int((time.monotonic() - start_time) * 1000)
             yield emitter.emit(
                 category="run",
                 state="failed",
@@ -311,23 +338,8 @@ class ChatOperationHandler:
                 state="failed",
                 run_id=run_id,
                 label="Could not complete your request",
-                ledger_mutation_state=(
-                    "reverted_or_failed_safely"
-                    if query.strip().lower() == "commit confirmed"
-                    else "read_only"
-                ),
-                outcome_summary=(
-                    "The request failed safely."
-                    if query.strip().lower() == "commit confirmed"
-                    else "No changes were made."
-                ),
+                ledger_mutation_state="read_only",
+                outcome_summary="No changes were made.",
                 is_task_complete=True,
             )
-            yield {"type": "fatal", "code": "INTERNAL_ERROR", "message": str(error)}
-            yield {
-                "type": "history_snapshot",
-                "messages": messages,
-                "trace_id": None,
-                "trace_url": None,
-                "usage": {"tokens": 0, "duration_ms": duration_ms},
-            }
+            yield {"type": "fatal", "code": "INTERNAL_ERROR", "message": "Agent request failed."}

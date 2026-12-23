@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
-from beancount import loader
+from beancount.core import data
 
-from .beancount import _cfg, _repo_path
+from .beancount import Beancount
 from .types import LedgerConfig
 
 _COMMODITY_RE = re.compile(r"^[A-Z][A-Z0-9'._-]*$")
@@ -77,11 +77,10 @@ def normalize_effective_at(effective_at: str) -> tuple[str | None, str | None]:
 
 
 def _price_entries(workspace: str, config: LedgerConfig | None = None) -> list[PriceIdentity]:
-    cfg = _cfg(config)
-    entries, _errors, _options = loader.load_file(_repo_path(workspace, cfg.entry_path))
+    entries = Beancount.parsed_ledger(workspace, config).entries
     prices: list[PriceIdentity] = []
     for entry in entries:
-        if entry.__class__.__name__ != "Price":
+        if not isinstance(entry, data.Price):
             continue
         amount = getattr(entry, "amount", None)
         base = getattr(entry, "currency", None)

@@ -70,7 +70,7 @@ Do not merge an unrelated new request into an active proposal unless the user co
 
 When a mutation tool returns an approval-gated proposal:
 
-* treat its payload and prepared diff as the executable contract
+* use the returned status, counts and confirmation effect. The host retains the sealed proposal and renders its diff
 * treat preview text as display-only
 * do not reproduce proposal-card contents in assistant Markdown
 * do not repeat its directives, postings, accounts, amounts, validation output, or diff

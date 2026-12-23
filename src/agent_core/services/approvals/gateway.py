@@ -8,10 +8,13 @@ of the model tool manifest.
 """
 
 from dataclasses import asdict
-from typing import Any, Callable
+from typing import Any
 
 from agent_core.services.approvals.contracts import digest_payload
 from agent_core.services.ledger import LedgerService
+from agent_core.services.mutations.application import PendingActionApplicationService
+from agent_core.services.mutations.preparation import MutationPreparationService
+from agent_core.services.reconciliation import ReconciliationCalculator
 from agent_core.services.types import (
     ApplyReceipt,
     ApprovalProof,
@@ -36,7 +39,9 @@ class ToolExecutionGateway:
     """Normalize service-layer tool calls for SaaS, MCP, and local hosts."""
 
     def __init__(self, ledger_service: LedgerService | None = None) -> None:
-        self._ledger = ledger_service or LedgerService()
+        self._preparation = ledger_service or MutationPreparationService()
+        self._reconciliation = ledger_service or ReconciliationCalculator()
+        self._application = ledger_service or PendingActionApplicationService()
 
     def normalize(self, tool_name: str, result: ServiceResult) -> ServiceResult:
         """Map service-specific results to portable tool outcomes."""
@@ -69,13 +74,6 @@ class ToolExecutionGateway:
 
         return result
 
-    def _prepare(
-        self,
-        tool_name: str,
-        prepare: Callable[[], ServiceResult],
-    ) -> ServiceResult:
-        return self.normalize(tool_name, prepare())
-
     def prepare_transaction_update(
         self,
         workspace: str,
@@ -86,9 +84,9 @@ class ToolExecutionGateway:
         whitelist: list[str] | None = None,
         ledger_config: LedgerConfig | None = None,
     ) -> ServiceResult:
-        return self._prepare(
+        return self.normalize(
             "ledger_prepare_transaction_update",
-            lambda: self._ledger.prepare_transaction_update(
+            self._preparation.prepare_transaction_update(
                 workspace,
                 transaction_ref,
                 revision_fingerprint,
@@ -107,9 +105,9 @@ class ToolExecutionGateway:
         commit_message: str,
         ledger_config: LedgerConfig | None = None,
     ) -> ServiceResult:
-        return self._prepare(
+        return self.normalize(
             "ledger_prepare_transaction_delete",
-            lambda: self._ledger.prepare_transaction_delete(
+            self._preparation.prepare_transaction_delete(
                 workspace,
                 transaction_ref,
                 revision_fingerprint,
@@ -130,9 +128,9 @@ class ToolExecutionGateway:
         commit_message: str,
         ledger_config: LedgerConfig | None = None,
     ) -> ServiceResult:
-        return self._prepare(
+        return self.normalize(
             "ledger_prepare_price",
-            lambda: self._ledger.prepare_price(
+            self._preparation.prepare_price(
                 workspace,
                 price_date,
                 base_commodity,
@@ -154,9 +152,9 @@ class ToolExecutionGateway:
         display_name: str | None = None,
         ledger_config: LedgerConfig | None = None,
     ) -> ServiceResult:
-        return self._prepare(
+        return self.normalize(
             "ledger_open_account",
-            lambda: self._ledger.prepare_open(
+            self._preparation.prepare_open(
                 workspace,
                 account_name,
                 currency,
@@ -174,9 +172,9 @@ class ToolExecutionGateway:
         commit_message: str = "",
         ledger_config: LedgerConfig | None = None,
     ) -> ServiceResult:
-        return self._prepare(
+        return self.normalize(
             "ledger_prepare_account_close",
-            lambda: self._ledger.prepare_account_close(
+            self._preparation.prepare_account_close(
                 workspace, account_name, close_date, commit_message, ledger_config
             ),
         )
@@ -190,9 +188,9 @@ class ToolExecutionGateway:
         whitelist: list[str] | None = None,
         ledger_config: LedgerConfig | None = None,
     ) -> ServiceResult:
-        return self._prepare(
+        return self.normalize(
             "ledger_import_transactions",
-            lambda: self._ledger.prepare_bulk(
+            self._preparation.prepare_bulk(
                 workspace,
                 transactions_text,
                 commit_message,
@@ -210,9 +208,9 @@ class ToolExecutionGateway:
         whitelist: list[str] | None = None,
         ledger_config: LedgerConfig | None = None,
     ) -> ServiceResult:
-        return self._prepare(
+        return self.normalize(
             "ledger_prepare_change_set",
-            lambda: self._ledger.prepare_change_set(
+            self._preparation.prepare_change_set(
                 workspace,
                 operations,
                 commit_message,
@@ -233,7 +231,7 @@ class ToolExecutionGateway:
     ) -> ServiceResult:
         return self.normalize(
             "ledger_calculate_balance_adjustment",
-            self._ledger.calculate_balance_adjustment(
+            self._reconciliation.calculate_balance_adjustment(
                 workspace,
                 observed_date,
                 account,
@@ -256,9 +254,9 @@ class ToolExecutionGateway:
         commit_message: str = "",
         ledger_config: LedgerConfig | None = None,
     ) -> ServiceResult:
-        return self._prepare(
+        return self.normalize(
             "ledger_prepare_balance_reconciliation",
-            lambda: self._ledger.prepare_balance_reconciliation(
+            self._preparation.prepare_balance_reconciliation(
                 workspace,
                 observed_date,
                 account,
@@ -281,9 +279,9 @@ class ToolExecutionGateway:
         commit_message: str = "",
         ledger_config: LedgerConfig | None = None,
     ) -> ServiceResult:
-        return self._prepare(
+        return self.normalize(
             "ledger_prepare_balance_update",
-            lambda: self._ledger.prepare_balance_update(
+            self._preparation.prepare_balance_update(
                 workspace,
                 assertion_date,
                 account,
@@ -343,7 +341,7 @@ class ToolExecutionGateway:
                 error="Approval proof does not match the pending action digest.",
             )
 
-        result = self._ledger.apply_pending_action(
+        result = self._application.apply_pending_action(
             workspace,
             pending_action,
             repo_url,

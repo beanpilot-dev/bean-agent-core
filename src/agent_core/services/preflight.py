@@ -7,9 +7,12 @@ is unreachable.
 """
 
 import logging
-import os
-import re
+from collections import defaultdict
+from pathlib import Path
 
+from beancount.core import data
+
+from .beancount import Beancount
 from .inspection import check_sidecar_include, preflight_report
 from .queries import LedgerQueryService
 from .types import DEFAULT_LEDGER_CONFIG, LedgerConfig, PreflightResult
@@ -60,24 +63,19 @@ class PreflightService:
     def get_raw_open_directives(
         workspace: str, ledger_config: LedgerConfig | None = None
     ) -> list[str]:
-        """Return all open directives from ledger .beancount files."""
+        """Return original Open lines strictly from the parsed include graph."""
+        parsed = Beancount.parsed_ledger(workspace, ledger_config)
+        lines_by_file: dict[Path, set[int]] = defaultdict(set)
+        root = Path(workspace).resolve()
+        for entry in parsed.entries:
+            if isinstance(entry, data.Open):
+                path = Path(entry.meta["filename"]).resolve()
+                if path.is_relative_to(root):
+                    lines_by_file[path].add(entry.meta["lineno"])
         directives: list[str] = []
-        data_dir = workspace
-        try:
-            for dirpath, dirnames, filenames in os.walk(data_dir):
-                dirnames[:] = [d for d in dirnames if d not in {".git", ".venv"}]
-                for fname in sorted(filenames):
-                    if not fname.endswith((".beancount", ".bean")):
-                        continue
-                    try:
-                        with open(os.path.join(dirpath, fname)) as f:
-                            for line in f:
-                                if line.strip().startswith((";", "#", "*")):
-                                    continue
-                                if re.match(r"\d{4}-\d{2}-\d{2}\s+open\s+", line):
-                                    directives.append(line.strip())
-                    except OSError:
-                        pass
-        except OSError:
-            pass
+        for path, lines in sorted(lines_by_file.items()):
+            with path.open(encoding="utf-8") as handle:
+                directives.extend(
+                    line.strip() for number, line in enumerate(handle, 1) if number in lines
+                )
         return directives

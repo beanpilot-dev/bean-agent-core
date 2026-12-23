@@ -50,7 +50,7 @@ def test_uploaded_file_tool_output_is_not_persisted_in_conversation_history() ->
         AIMessage(content="I prepared the requested review."),
     ]
 
-    serialized = _serialize_history(messages, omit_attachment_tool_output=True)
+    serialized = _serialize_history(messages)
     persisted = json.dumps(serialized)
 
     assert len(serialized) == 2

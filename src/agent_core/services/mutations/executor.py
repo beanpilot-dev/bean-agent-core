@@ -3,7 +3,7 @@
 import subprocess
 from typing import Protocol
 
-from ..beancount import Beancount, _cfg, _repo_path
+from ..beancount import Beancount, LedgerFormatError, _cfg, _repo_path
 from ..timing import stage_timer
 from ..types import LedgerConfig
 from .applier import MutationApplier
@@ -73,11 +73,11 @@ class MutationExecutor:
                 return (), {}, "MUTATION_PRECONDITION_FAILED"
             with stage_timer("mutation_replay"):
                 touched = self._applier.apply(workspace, plan, config)
-            with stage_timer("final_validation"):
+            with stage_timer("replay_validation"):
                 clean, output = self._ledger_validator.check(workspace, config)
             if not clean:
                 self._store.restore(workspace, originals, resolved)
-                return touched, {}, output
+                return touched, {}, output or "LEDGER_INVALID"
             applied = self._store.snapshot(workspace, tuple(originals.files), resolved)
             changed_paths = tuple(
                 path
@@ -94,9 +94,22 @@ class MutationExecutor:
                     },
                     "",
                 )
-            with stage_timer("format"):
-                for rel_path in changed_paths:
-                    self._formatter.format(workspace, _repo_path(workspace, rel_path))
+            try:
+                with stage_timer("format"):
+                    for rel_path in changed_paths:
+                        self._formatter.format(workspace, _repo_path(workspace, rel_path))
+            except LedgerFormatError:
+                self._store.restore(workspace, originals, resolved)
+                return touched, {}, "LEDGER_FORMAT_FAILED"
+            # Formatting can rewrite files. Validate any changed bytes before Git sees them.
+            formatted = self._store.snapshot(workspace, tuple(originals.files), resolved)
+            if formatted.files != applied.files:
+                Beancount.invalidate_workspace(workspace)
+                with stage_timer("final_validation"):
+                    clean, output = self._ledger_validator.check(workspace, config)
+                if not clean:
+                    self._store.restore(workspace, originals, resolved)
+                    return touched, {}, output or "LEDGER_INVALID"
             with stage_timer("commit_and_publish"):
                 git = git_service.commit_and_push(
                     workspace, plan.commit_message, repo_url, github_token, changed_paths

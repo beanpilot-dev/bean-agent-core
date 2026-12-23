@@ -17,12 +17,14 @@ from agent_core.services.mutations.batches import (
     check_independent_batch,
     coordinate_prepared_actions,
 )
+from agent_core.services.operations.lifecycle import PreparedWorkspace
 from agent_core.services.operations.pending_actions import PendingActionOperationHandler
 from agent_core.services.types import (
     ApplyReceipt,
     IntegrityFailed,
     InvariantViolation,
     PendingAction,
+    PreflightResult,
 )
 from agent_core.services.workspace import LocalGitService
 
@@ -263,7 +265,7 @@ async def test_operation_distinguishes_no_publication_from_publisher_exception(l
     class Lifecycle:
         @contextmanager
         def open(self, **kwargs):
-            yield type("Workspace", (), {"path": path})()
+            yield PreparedWorkspace(path, preflight=PreflightResult())
 
     class Publisher:
         def commit_and_push(self, *args):

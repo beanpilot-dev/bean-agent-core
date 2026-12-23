@@ -34,6 +34,7 @@ from agent_core.services.tool_ports import (
 from agent_core.services.types import LedgerConfig
 from agent_core.services.workspace import GitService
 from agent_core.tracing import get_tracing_manager
+from agent_core.workflow.approvals import pending_actions as _pending_actions
 from agent_core.workflow.language import detect_preferred_language, response_language_instruction
 from agent_core.workflow.state import AgentState
 from agent_core.workflow.tools import MODEL_TOOLS
@@ -47,17 +48,10 @@ SYSTEM_PROMPT = open(_PROMPT_FILE).read()
 def _serialize_history(
     messages,
     *,
-    omit_attachment_tool_output: bool = False,
     transient_message=None,
     visible_query: str = "",
 ) -> list[dict]:
     role_map = {"human": "user", "ai": "assistant", "system": "system"}
-    omitted_tools = {
-        "ledger_ingest_file",
-        "ledger_run_python",
-        "attachment_read",
-        "attachment_search",
-    }
     return [
         {
             "role": role_map.get(getattr(m, "type", "user"), "user"),
@@ -67,44 +61,8 @@ def _serialize_history(
             else getattr(m, "content", ""),
         }
         for m in messages
-        if not (
-            omit_attachment_tool_output
-            and isinstance(m, ToolMessage)
-            and getattr(m, "name", None) in omitted_tools
-        )
+        if not isinstance(m, ToolMessage) and not getattr(m, "tool_calls", None)
     ]
-
-
-def _decode_tool_payload(payload: Any) -> dict[str, Any] | None:
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except json.JSONDecodeError:
-            return None
-    return payload if isinstance(payload, dict) else None
-
-
-def _tool_payloads(content: Any) -> list[dict[str, Any]]:
-    """Decode JSON tool results across LangChain's supported content shapes."""
-    parts = content if isinstance(content, list) else [content]
-    payloads: list[dict[str, Any]] = []
-    for part in parts:
-        if isinstance(part, dict) and "status" not in part and "text" in part:
-            part = part["text"]
-        payload = _decode_tool_payload(part)
-        if payload is not None:
-            payloads.append(payload)
-    return payloads
-
-
-def _pending_action_from_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
-    if payload.get("status") == "PENDING_ACTION":
-        return payload
-    if payload.get("status") == "approval_required":
-        pending_action = payload.get("pending_action")
-        if isinstance(pending_action, dict) and pending_action.get("status") == "PENDING_ACTION":
-            return pending_action
-    return None
 
 
 def is_deepseek_thinking_model(model: str) -> bool:
@@ -295,7 +253,13 @@ async def _single_agent_node(state: AgentState, config: RunnableConfig) -> dict:
         ledger_context=ledger_context,
         preferred_language=preferred_language,
     )
-    messages = list(state["messages"])
+    # Even model adapters that inspect the full message object must see only
+    # compact content. The original message and its artifact stay in graph state.
+    messages = [
+        msg.model_copy(update={"artifact": None})
+        if isinstance(msg, ToolMessage) and msg.artifact is not None else msg
+        for msg in state["messages"]
+    ]
     if messages and isinstance(messages[0], SystemMessage):
         messages[0] = SystemMessage(content=prompt)
     else:
@@ -303,7 +267,7 @@ async def _single_agent_node(state: AgentState, config: RunnableConfig) -> dict:
     content_stream_queue = cfg.get("content_stream_queue")
     if not hasattr(llm, "astream"):
         response = await llm.ainvoke(messages, config=config)
-        return {"messages": [response], "route": "single_loop"}
+        return {"messages": [response]}
 
     response_chunk = None
     async for chunk in llm.astream(messages, config=config):
@@ -317,7 +281,7 @@ async def _single_agent_node(state: AgentState, config: RunnableConfig) -> dict:
         if response_chunk is not None
         else await llm.ainvoke(messages, config=config)
     )
-    return {"messages": [response], "route": "single_loop"}
+    return {"messages": [response]}
 
 
 def _message_content_to_text(content: Any) -> str:
@@ -386,10 +350,10 @@ class PersonalFinanceAgent:
         self.graph = self._build_graph()
         self.model_tools = MODEL_TOOLS
 
-    def _build_graph(self):
+    def _build_graph(self, tools=None):
         builder = StateGraph(AgentState)
         builder.add_node("agent", _single_agent_node)
-        builder.add_node("tools", ToolNode(MODEL_TOOLS))
+        builder.add_node("tools", ToolNode(MODEL_TOOLS if tools is None else tools))
         builder.add_edge(START, "agent")
         builder.add_conditional_edges(
             "agent",
@@ -404,18 +368,7 @@ class PersonalFinanceAgent:
 
     @staticmethod
     def _requires_user_input(result: dict) -> bool:
-        messages = result.get("messages", [])
-
-        for msg in messages:
-            if not isinstance(msg, ToolMessage):
-                continue
-            if any(
-                _pending_action_from_payload(payload) is not None
-                for payload in _tool_payloads(getattr(msg, "content", ""))
-            ):
-                return True
-
-        return False
+        return bool(_pending_actions(result))
 
     async def stream(
         self,
@@ -481,6 +434,21 @@ class PersonalFinanceAgent:
                 if parts:
                     conv_ctx = "\n".join(parts)
 
+            tools = self.model_tools
+            graph = self.graph
+            if ledger_context and ledger_context.get("balance_errors_only"):
+                # Restrict both model binding and execution, even for a model
+                # that requests a tool outside the supplied schema.
+                tools = [
+                    tool for tool in tools
+                    if tool.name in {"ledger_find_accounts", "ledger_prepare_balance_update"}
+                ]
+                graph = self._build_graph(tools)
+                conv_ctx += (
+                    "\nBalance checkpoint failed. Only prepare an explicit checkpoint "
+                    "repair on request. Otherwise explain the failure and ask for the "
+                    "checkpoint and adjustment details. Do not report ledger totals."
+                )
             preferred_language = detect_preferred_language(query)
             system = SystemMessage(
                 content=_build_single_loop_prompt(
@@ -510,7 +478,6 @@ class PersonalFinanceAgent:
                 content=[{"type": "text", "text": query}, *blocks] if blocks else query,
                 id="current-attachment-input",
             )
-            messages = [system] + prior + [user_message]
 
             if activity_emitter:
                 yield activity_emitter.emit(
@@ -540,8 +507,7 @@ class PersonalFinanceAgent:
                 config: RunnableConfig = {
                     "callbacks": callbacks,
                     "configurable": {
-                        "single_loop_llm": base_llm.bind_tools(MODEL_TOOLS),
-                        "router_system_prompt": SYSTEM_PROMPT,
+                        "single_loop_llm": base_llm.bind_tools(tools),
                         "conversation_context": conv_ctx,
                         "workspace": workspace,
                         "repo_url": repo_url,
@@ -565,18 +531,11 @@ class PersonalFinanceAgent:
                         display_key="workflow.execution.started",
                         fallback_text="Running the agent loop",
                     )
-                graph_input = {  # pyright: ignore[reportAssignmentType]
-                    "messages": messages,
-                    "route": "single_loop",
-                    "sub_task": "",
-                    "task_id": "",
-                    "original_query": query if isinstance(query, str) else "",
-                    "pending_routes": [],
-                    "planned_tasks": [],
-                    "had_multiple_tasks": False,
+                graph_input: AgentState = {
+                    "messages": [system, *prior, user_message],
                     "preferred_language": preferred_language,
                 }
-                graph_task = asyncio.create_task(self.graph.ainvoke(graph_input, config=config))
+                graph_task = asyncio.create_task(graph.ainvoke(graph_input, config=config))
                 while not graph_task.done():
                     yielded = False
                     while not content_stream_queue.empty():
@@ -613,9 +572,9 @@ class PersonalFinanceAgent:
                 if not has_uploaded_files:
                     tracing.update_root_observation(output=response)
 
-            require_input = self._requires_user_input(result)
             tool_names = _tool_names(result)
             pending_actions = _pending_actions(result)
+            require_input = bool(pending_actions)
             try:
                 if len(pending_actions) > 1:
                     pending_actions = await run_blocking(
@@ -674,7 +633,6 @@ class PersonalFinanceAgent:
 
             updated_history = _serialize_history(
                 result["messages"][1:],
-                omit_attachment_tool_output=has_uploaded_files,
                 transient_message=user_message,
                 visible_query=query,
             )
@@ -729,33 +687,11 @@ class PersonalFinanceAgent:
                     safe_detail_summary=type(e).__name__,
                 )
             yield {
+                "type": "fatal",
+                "code": "INTERNAL_ERROR",
+                "message": "Agent request failed.",
                 "is_task_complete": True,
                 "require_user_input": False,
-                "content": "Agent request failed. Please try again.",
-            }
-            yield {
-                "type": "history_snapshot",
-                "messages": (
-                    prior
-                    if prior and all(isinstance(m, dict) for m in prior)
-                    else _serialize_history(
-                        prior,
-                        omit_attachment_tool_output=bool(
-                            conversation_meta
-                            and (
-                                conversation_meta.get("attachment_blocks")
-                                or getattr(
-                                    conversation_meta.get("attachment_store"),
-                                    "has_attachments",
-                                    False,
-                                )
-                            )
-                        ),
-                    )
-                ),
-                "trace_id": tracing.get_trace_id() if tracing else None,
-                "trace_url": tracing.get_trace_url() if tracing else None,
-                "usage": {"tokens": 0, "duration_ms": duration_ms},
             }
 
 
@@ -768,16 +704,3 @@ def _tool_names(result: dict) -> list[str]:
         if isinstance(name, str) and name:
             names.append(name)
     return names
-
-
-def _pending_actions(result: dict) -> list[dict[str, Any]]:
-    actions: list[dict[str, Any]] = []
-    for msg in result.get("messages", []):
-        if not isinstance(msg, ToolMessage):
-            continue
-        content = getattr(msg, "content", "") or ""
-        for payload in _tool_payloads(content):
-            pending_action = _pending_action_from_payload(payload)
-            if pending_action is not None:
-                actions.append(pending_action)
-    return actions

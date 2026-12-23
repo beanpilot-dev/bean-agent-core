@@ -156,7 +156,7 @@ All endpoints except `/health` accept per-request credentials. Agent-core holds 
 | Method | Path | Response | Description |
 |--------|------|----------|-------------|
 | `GET` | `/health` | JSON | Liveness check with version info |
-| `POST` | `/agent/chat` | **SSE** (text/event-stream) | Full agent chat loop: preflight → LLM → tools → commit. Streams `data:` chunks ending with `[DONE]`. |
+| `POST` | `/agent/chat` | **SSE** (text/event-stream) | Chat runs preflight, model and tools. Writes require separate approval and apply. Streams `data:` chunks ending with `[DONE]`. |
 | `POST` | `/agent/stats` | JSON | Per-account spending totals scoped by conversation tag (BQL-backed) |
 | `POST` | `/agent/accounts` | JSON | Valid account prefixes discovered from the ledger |
 | `POST` | `/agent/conversation-title` | JSON | Lightweight LLM title generation for a new conversation |
@@ -167,16 +167,7 @@ All endpoints except `/health` accept per-request credentials. Agent-core holds 
 
 ### SSE chunk format (`/agent/chat`)
 
-Streamed JSON chunks separated by `\n\n`:
-
-```json
-{"type": "status", "content": "Cloning repository..."}
-{"type": "require_user_input", "proposal_id": "abc123", "diff": "+2026-06-20 ..."}
-{"type": "history_snapshot", "messages": [...]}
-{"type": "fatal", "code": "INTERNAL_ERROR", "message": "..."}
-```
-
-The stream ends with `data: [DONE]\n\n`.
+A successful stream ends in a `history_snapshot` containing the run ID, conversation messages and usage, followed by `data: [DONE]`. The host handles `approval_required` events containing canonical pending actions. The model sees only a compact summary. A `fatal` event terminates a failed turn. Never infer success from EOF or an older answer.
 
 ### Request shape (`POST /agent/chat`)
 
@@ -305,12 +296,16 @@ Tool Layer (thin @tool wrappers)
 
 Operations computers handle well (Git, validation, file I/O) execute deterministically before any LLM is invoked. This ensures infrastructure failures are caught early with zero token cost.
 
+### Python API migration
+
+The direct confirmation modules under `agent_core.ledger` have been retired. Use `services.queries.LedgerQueryService` for reads, `services.mutations.preparation.MutationPreparationService` for drafts and `services.mutations.application.PendingActionApplicationService` for approved actions. Import individual tools from `workflow.tools`. The planner state fields and pillar-specific workflow exports have been removed.
+
 ### Key invariants
 
 - Never writes outside `data/agent_inc/` in the ledger repo
 - Two-phase commit: every write has separate `preview` and `confirm` phases
 - `bean-check` after every write; auto-revert on failure
-- `bean-format` before every `git commit`
+- Fail closed on formatter errors and revalidate rewritten files before publication
 - Token never stored to disk; passed through `GIT_ASKPASS` helper script
 - Container destroyed after each request in cloud mode; zero persistent state
 

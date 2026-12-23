@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from .approvals.gateway import ToolExecutionGateway
-from .ledger import LedgerService
 from .prices import PriceService
 from .queries import LedgerQueryService
 from .types import (
@@ -245,78 +244,11 @@ class WorkflowToolDependencies:
 WorkflowToolDependenciesFactory = Callable[[], WorkflowToolDependencies]
 
 
-class ServiceQueryToolAdapter:
-    """Adapt focused query services to the workflow query port."""
-
-    def __init__(self, queries: LedgerQueryService | None = None) -> None:
-        self._queries = queries or LedgerQueryService()
-
-    def find_accounts(
-        self,
-        workspace: str,
-        query: str,
-        account_type: str = "",
-        status: str = "open",
-        limit: int = 20,
-        whitelist: list[str] | None = None,
-        ledger_config: LedgerConfig | None = None,
-    ) -> AccountSearchResult:
-        return self._queries.find_accounts(
-            workspace, query, account_type, status, limit, whitelist, ledger_config
-        )
-
-    def get_balance(
-        self,
-        workspace: str,
-        account: str,
-        as_of_date: str | None = None,
-        ledger_config: LedgerConfig | None = None,
-    ) -> QueryResult:
-        return self._queries.get_balance(workspace, account, as_of_date, ledger_config)
-
-    def find_transactions(
-        self,
-        workspace: str,
-        account: str | None = None,
-        date_from: str | None = None,
-        date_to: str | None = None,
-        narration_contains: str | None = None,
-        limit: int = 20,
-        ledger_config: LedgerConfig | None = None,
-    ) -> QueryResult:
-        return self._queries.find_transactions(
-            workspace,
-            account,
-            date_from,
-            date_to,
-            narration_contains,
-            limit,
-            ledger_config,
-        )
-
-    def get_transaction(
-        self,
-        workspace: str,
-        transaction_ref: str,
-        ledger_config: LedgerConfig | None = None,
-    ) -> QueryResult:
-        return self._queries.get_transaction(workspace, transaction_ref, ledger_config)
-
-    def query_bql(
-        self,
-        workspace: str,
-        bql: str,
-        ledger_config: LedgerConfig | None = None,
-    ) -> QueryResult:
-        return self._queries.query_bql(workspace, bql, ledger_config)
-
-
 def create_workflow_tool_dependencies() -> WorkflowToolDependencies:
     """Compose fresh concrete tool services for one agent request."""
 
-    ledger = LedgerService()
     return WorkflowToolDependencies(
-        queries=ServiceQueryToolAdapter(),
+        queries=LedgerQueryService(),
         prices=PriceService(),
-        mutations=ToolExecutionGateway(ledger),
+        mutations=ToolExecutionGateway(),
     )

@@ -4,24 +4,16 @@ import re
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
-from beancount import loader
+from beancount.core import data
 
-from .beancount import Beancount, _cfg, _repo_path
+from .beancount import Beancount, is_valid_account_name
 from .queries import LedgerQueryService
 from .types import InvariantViolation, LedgerConfig, QueryResult, ValidationFailed
 
-_ACCOUNT_NAME_RE = re.compile(
-    r"^(Assets|Liabilities|Equity|Income|Expenses)(:[A-Z][A-Za-z0-9\-]+)+$"
-)
 _CURRENCY_RE = re.compile(r"^[A-Z][A-Z0-9\-]*$")
 _INVENTORY_AMOUNT_RE = re.compile(
     r"(?P<amount>[-+]?\d[\d,]*(?:\.\d+)?)\s+(?P<currency>[A-Z][A-Z0-9\-]*)"
 )
-
-
-def is_valid_account_name(account: str) -> bool:
-    """Return whether an account uses the supported full Beancount shape."""
-    return _ACCOUNT_NAME_RE.match(account) is not None
 
 
 def format_decimal(amount: Decimal) -> str:
@@ -175,21 +167,14 @@ class ReconciliationCalculator:
         ledger_config: LedgerConfig | None = None,
     ) -> Decimal | None:
         """Find a checkpoint only in the active entry file's include graph."""
-        config = _cfg(ledger_config)
-        try:
-            entries, _errors, _options = loader.load_file(
-                _repo_path(workspace, config.entry_path)
-            )
-        except OSError:
-            return None
-        for entry in entries:
+        for entry in Beancount.parsed_ledger(workspace, ledger_config).entries:
             if (
-                entry.__class__.__name__ == "Balance"
+                isinstance(entry, data.Balance)
                 and entry.date.isoformat() == assertion_date
                 and entry.account == account
                 and entry.amount.currency == currency
             ):
-                return Decimal(entry.amount.number)
+                return entry.amount.number
         return None
 
     @staticmethod

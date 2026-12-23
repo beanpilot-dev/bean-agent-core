@@ -1,9 +1,8 @@
 """Ordered composite-change policy and immutable plan construction."""
 
-import re
 from typing import Any
 
-from ...beancount import _cfg
+from ...beancount import _cfg, is_valid_account_name
 from ...ledger_paths import sidecar_target_file
 from ...queries import LedgerQueryService
 from ...types import InvariantViolation, LedgerConfig
@@ -16,10 +15,6 @@ from .transaction_commit import (
     transaction_account_facts,
     transaction_operation,
     validate_posting_accounts,
-)
-
-_ACCOUNT_NAME_RE = re.compile(
-    r"^(Assets|Liabilities|Equity|Income|Expenses)(:[A-Z][A-Za-z0-9\-]+)+$"
 )
 
 
@@ -124,7 +119,7 @@ class ChangeSetPreparationHandler:
             operation_type = _operation_type(operation)
             if operation_type == "open_account":
                 account_name = str(operation.get("account_name") or "")
-                if not _ACCOUNT_NAME_RE.match(account_name):
+                if not is_valid_account_name(account_name):
                     return _operation_error(
                         operation_index=index,
                         invariant="ACCOUNT_NAME_FORMAT",

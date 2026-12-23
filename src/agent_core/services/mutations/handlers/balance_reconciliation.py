@@ -4,8 +4,9 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
+from ...beancount import is_valid_account_name
 from ...queries import LedgerQueryService
-from ...reconciliation import ReconciliationCalculator, format_decimal, is_valid_account_name
+from ...reconciliation import ReconciliationCalculator, format_decimal
 from ...types import InvariantViolation, LedgerConfig, QueryResult, ValidationFailed
 from ..facts import (
     capture_account_state_fact,

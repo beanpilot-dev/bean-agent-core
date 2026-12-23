@@ -7,7 +7,7 @@ import time
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 NATIVE_ACCOUNT_TYPES = ("Assets", "Liabilities", "Equity", "Income", "Expenses")
 MAX_CONTEXT_ACCOUNTS = 120
@@ -201,7 +201,7 @@ def _flow_summary(transactions: list[object], as_of: date) -> dict[str, Any]:
 
 
 def _ledger_metadata(
-    entries: list[object],
+    entries: Sequence[object],
     transactions: list[object],
     known_accounts: set[str],
     as_of: date,
@@ -498,7 +498,7 @@ def _enforce_context_budget(context: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_ledger_context(
-    entries: list[object],
+    entries: Sequence[object],
     *,
     as_of: date,
     target: str,

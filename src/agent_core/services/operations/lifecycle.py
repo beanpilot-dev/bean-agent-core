@@ -96,50 +96,36 @@ class RequestWorkspaceLifecycle:
         ledger_config: LedgerConfig | None = None,
         workspace_path: str | None = None,
         read_recent: bool = False,
+        publish: bool = False,
         admitted_at: float | None = None,
     ) -> Iterator[PreparedWorkspace]:
         """Yield an isolated copy of the latest cached repository state."""
 
+        if publish and read_recent:
+            raise ValueError("Publication requires a fresh workspace")
+
         active_path = workspace_path
-        writing = prefix.startswith(("bean_apply_", "bean_onboarding_confirm_"))
-        invalidate = getattr(type(self._cache_manager), "invalidate", None)
-        if writing and invalidate is not None:
-            invalidate(self._cache_manager, user_id, repo_url, token, branch)
+        if publish:
+            self._cache_manager.invalidate(user_id, repo_url, token, branch)
         try:
             try:
                 self._git_service.validate_request_credentials(repo_url, token)
                 if active_path is None:
                     active_path = self._workspace_factory(prefix)
-                snapshot = getattr(type(self._cache_manager), "acquire_and_copy", None)
-                if snapshot is not None:
-                    snapshot_options = (
-                        {"read_recent": True, "admitted_at": admitted_at} if read_recent else {}
-                    )
-                    with stage_timer("workspace_acquisition"):
-                        snapshot(
-                            self._cache_manager,
-                            user_id,
-                            repo_url,
-                            token,
-                            active_path,
-                            branch,
-                            **snapshot_options,
-                        )
-                    cache_path = None
-                else:
-                    cache_path = (
-                        self._cache_manager.acquire(user_id, repo_url, token)
-                        if branch is None
-                        else self._cache_manager.acquire(user_id, repo_url, token, branch)
+                with stage_timer("workspace_acquisition"):
+                    self._cache_manager.acquire_and_copy(
+                        user_id,
+                        repo_url,
+                        token,
+                        active_path,
+                        branch,
+                        read_recent=read_recent,
+                        admitted_at=admitted_at,
                     )
             except CacheLockTimeoutError as error:
                 raise WorkspaceCacheBusyError(str(error)) from error
             except GitServiceError as error:
                 raise WorkspaceGitError(git_error_code(error), str(error)) from error
-
-            if cache_path is not None:
-                with stage_timer("workspace_copy"):
-                    self._git_service.copy(cache_path, active_path)
 
             try:
                 enforce_plugin_policy(active_path, ledger_config)
@@ -153,8 +139,8 @@ class RequestWorkspaceLifecycle:
             )
         finally:
             try:
-                if writing and invalidate is not None:
-                    invalidate(self._cache_manager, user_id, repo_url, token, branch)
+                if publish:
+                    self._cache_manager.invalidate(user_id, repo_url, token, branch)
             finally:
                 if active_path:
                     Beancount.invalidate_workspace(active_path)
@@ -216,7 +202,7 @@ class RequestWorkspaceLifecycle:
         )
 
 
-async def _finish_workspace(manager, exc_info: tuple) -> None:
+async def _finish_workspace(manager, exc_info: tuple[object, object, object]) -> None:
     """Run lifecycle exit to completion even when cancellation arrives queued."""
 
     finalizer = asyncio.create_task(run_blocking(manager.__exit__, *exc_info))

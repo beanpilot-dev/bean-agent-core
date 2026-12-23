@@ -1,5 +1,6 @@
 """Pure ledger path calculations shared by read and mutation services."""
 
+import re
 from datetime import date
 from pathlib import PurePosixPath
 
@@ -26,3 +27,24 @@ def is_sidecar_path(
         and path != write_dir
         and write_dir in path.parents
     )
+
+
+_INCLUDE = re.compile(r'\s*include\s+"([^"]+)"\s*(?:;.*)?')
+
+
+def has_direct_include(content: str, directive: str, *, allow_glob: bool = False) -> bool:
+    """Recognize active includes, including equivalent ./ paths and trailing comments."""
+    required = _INCLUDE.fullmatch(directive)
+    if not required:
+        return False
+    target = PurePosixPath(required[1])
+    for line in content.splitlines():
+        match = _INCLUDE.fullmatch(line)
+        if not match:
+            continue
+        path = PurePosixPath(match[1])
+        if path == target:
+            return True
+        if allow_glob and path.parent == target.parent and path.name and target.match(path.name):
+            return True
+    return False

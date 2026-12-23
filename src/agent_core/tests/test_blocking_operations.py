@@ -16,6 +16,7 @@ from agent_core.services.operations.blocking import run_blocking
 from agent_core.services.operations.ledger_reads import LedgerReadOperationHandler
 from agent_core.services.operations.lifecycle import RequestWorkspaceLifecycle
 from agent_core.services.operations.pending_actions import PendingActionOperationHandler
+from agent_core.services.types import PreflightResult
 from agent_core.services.workspace import CachedWorkspaceManager
 
 
@@ -107,20 +108,19 @@ async def test_concurrent_workers_keep_request_context_and_arguments_isolated() 
 @pytest.mark.asyncio
 async def test_cancelled_workspace_waits_for_worker_before_cleanup(tmp_path: Path) -> None:
     cache = Mock()
-    cache.acquire.return_value = str(tmp_path / "cache")
     git = Mock()
     copy_started = threading.Event()
     allow_copy = threading.Event()
     destroyed_after_copy = []
 
-    def copy(_source: str, _target: str) -> None:
+    def copy(*_args, **_kwargs) -> None:
         copy_started.set()
         allow_copy.wait(timeout=2)
 
     def destroy(path: str) -> None:
         destroyed_after_copy.append(allow_copy.is_set())
 
-    git.copy.side_effect = copy
+    cache.acquire_and_copy.side_effect = copy
     git.destroy.side_effect = destroy
     lifecycle = RequestWorkspaceLifecycle(
         cache,
@@ -153,7 +153,6 @@ async def test_cancelled_workspace_waits_for_worker_before_cleanup(tmp_path: Pat
 @pytest.mark.asyncio
 async def test_cancelled_cleanup_waits_for_worker_capacity(tmp_path: Path) -> None:
     cache = Mock()
-    cache.acquire.return_value = str(tmp_path / "cache")
     git = Mock()
     git.destroy.return_value = None
     lifecycle = RequestWorkspaceLifecycle(
@@ -216,7 +215,8 @@ async def test_cancelled_approved_apply_finishes_once_and_releases_capacity(
     def workspace(**_kwargs):
         nonlocal cleanup_calls
         try:
-            yield SimpleNamespace(path="workspace")
+            assert _kwargs["publish"] is True
+            yield SimpleNamespace(path="workspace", preflight=PreflightResult(status="CLEAN"))
         finally:
             cleanup_calls += 1
 
@@ -227,8 +227,10 @@ async def test_cancelled_approved_apply_finishes_once_and_releases_capacity(
         allow_apply.wait(timeout=2)
         return SimpleNamespace(status="APPLIED")
 
-    monkeypatch.setattr(pending_actions.LedgerService, "apply_pending_action", apply)
-    lifecycle = type("Lifecycle", (), {"open": staticmethod(workspace)})()
+    monkeypatch.setattr(
+        pending_actions.PendingActionApplicationService, "apply_pending_action", apply
+    )
+    lifecycle = Mock(spec=RequestWorkspaceLifecycle, open=workspace)
     handler = PendingActionOperationHandler(lifecycle, Mock())
     operation = asyncio.create_task(
         handler.run(
