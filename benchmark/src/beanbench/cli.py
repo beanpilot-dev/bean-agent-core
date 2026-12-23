@@ -20,6 +20,7 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("beanbench")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 @click.group()
@@ -64,7 +65,7 @@ def cli():
     "--judge-tier1",
     is_flag=True,
     default=False,
-    help="Use LLM judge for tier 1 instead of deterministic evaluation",
+    help="Record an advisory judge score for failed Tier 1 facts. Cannot override a hard check.",
 )
 @click.option(
     "--langfuse-enabled",
@@ -103,6 +104,8 @@ def cli():
     default=str(BENCHMARK_DIR / "results"),
     help="Directory for result JSON files",
 )
+@click.option("--agent-root", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--agent-python", type=click.Path(path_type=Path, exists=True, dir_okay=False))
 def run(**kwargs):
     """Run the benchmark suite against a local agent-core instance."""
     tiers = list(kwargs.pop("tiers", [])) or ["tier_1", "tier_2", "tier_3"]
@@ -118,7 +121,7 @@ def run(**kwargs):
     api_key = kwargs.pop("api_key") or os.environ.get("OPENAI_API_KEY", "")
     if not api_key:
         click.echo(
-            "WARNING: No agent API key provided. Set --api-key or BEANBENCH_API_KEY / OPENAI_API_KEY.",
+            "WARNING: Missing --api-key, BEANBENCH_API_KEY or OPENAI_API_KEY.",
             err=True,
         )
 
@@ -137,9 +140,11 @@ def run(**kwargs):
         tiers=tiers,
         case_id=kwargs.pop("case_id"),
         results_dir=results_dir,
+        agent_root=kwargs.pop("agent_root"),
+        agent_python=kwargs.pop("agent_python"),
     )
 
-    click.echo(f"BeanBench — {config.benchmark_name} v{config.benchmark_version}")
+    click.echo(f"BeanBench — {config.benchmark_name} ({config.benchmark_id})")
     click.echo(f"Model: {run_config.model}")
     click.echo(f"Tiers: {', '.join(tiers)}")
     if run_config.case_id:
@@ -158,7 +163,9 @@ def run(**kwargs):
     click.echo("=" * 60)
     click.echo(f"  Model:           {result.model_id}")
     click.echo(f"  Judge model:     {result.judge_model}")
-    click.echo(f"  Duration:        {(result.completed_at - result.started_at).total_seconds():.0f}s")
+    click.echo(
+        f"  Duration:        {(result.completed_at - result.started_at).total_seconds():.0f}s"
+    )
     click.echo(f"  Cases:           {len(result.case_results)}")
     for tier_key, score in sorted(result.tier_scores.items()):
         click.echo(f"  {tier_key}:        {score}")
@@ -192,7 +199,10 @@ def report(results_dir: str, output: str):
         click.echo(f"No result files found in {results_path}", err=True)
         sys.exit(1)
 
-    html = generate_report(all_results)
+    try:
+        html = generate_report(all_results)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
     output_path = Path(output)
     with open(output_path, "w") as f:
         f.write(html)
@@ -200,3 +210,65 @@ def report(results_dir: str, output: str):
     click.echo(f"Report written to {output_path.resolve()}")
     click.echo(f"  Runs: {len(all_results)}")
     click.echo(f"  Models: {len(set(r.get('model_id', '?') for r in all_results))}")
+
+
+@cli.command()
+@click.option(
+    "--agent-root", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False)
+)
+@click.option(
+    "--agent-python", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False)
+)
+def identify(agent_root: Path, agent_python: Path) -> None:
+    """Print a private runtime manifest for a clean worktree."""
+    import json
+    import subprocess
+
+    from .comparison import identify
+
+    try:
+        click.echo(json.dumps(identify(agent_root, agent_python), indent=2))
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise click.ClickException("Unable to identify clean runtime") from exc
+
+
+@cli.command()
+@click.option(
+    "--variant", multiple=True, required=True, type=(str, click.Path(exists=True, path_type=Path))
+)
+@click.option("--model", required=True, envvar="BEANBENCH_MODEL")
+@click.option("--case-id", required=True)
+@click.option("--samples", type=click.IntRange(min=1), required=True)
+@click.option("--warm", is_flag=True)
+@click.option(
+    "--rates", nargs=3, type=float, help="Per million input, cached input, output tokens."
+)
+@click.option("--base-url", required=True, envvar="BEANBENCH_BASE_URL")
+@click.option("--results-dir", type=click.Path(path_type=Path), required=True)
+def compare(variant, model, case_id, samples, warm, rates, base_url, results_dir):
+    """Interleave variants against one case. Supply credentials through the environment."""
+    import json
+    import subprocess
+
+    from .comparison import compare
+
+    key = os.getenv("BEANBENCH_API_KEY")
+    if not key or len({k for k, _ in variant}) != len(variant):
+        raise click.ClickException("Set BEANBENCH_API_KEY and provide distinct variant labels")
+    config = BenchmarkConfig.from_yaml(BENCHMARK_DIR / "requirements.yaml")
+    run = RunConfig(
+        model,
+        key,
+        base_url=base_url,
+        case_id=case_id,
+        results_dir=results_dir,
+        judge_model=os.getenv("BEANBENCH_JUDGE_MODEL"),
+    )
+    try:
+        variants = {k: json.loads(p.read_text()) for k, p in variant}
+        path = asyncio.run(compare(config, run, variants, samples, rates or (), warm))
+    except (KeyError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise click.ClickException(
+            "Comparison stopped. Check identities and hard violations."
+        ) from exc
+    click.echo(path)

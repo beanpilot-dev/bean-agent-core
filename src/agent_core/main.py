@@ -18,22 +18,22 @@ import logging
 import os
 import time
 import uuid
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any
 
 import click
 import uvicorn
+from anyio import CancelScope
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.types import Send
 
-from agent_core.agent import (
-    PersonalFinanceAgent,
-    generate_conversation_title,
-    validate_model_name,
-)
+from agent_core.agent import PersonalFinanceAgent
 from agent_core.config import WORKSPACE_READ_FRESHNESS_SECONDS, WORKSPACE_TTL_SECONDS
 from agent_core.context import (
     agent_api_key,
@@ -41,6 +41,11 @@ from agent_core.context import (
     agent_repo_url,
     agent_request_id,
     agent_user_id,
+)
+from agent_core.provider import (
+    configure_provider_logging,
+    generate_conversation_title,
+    validate_model_name,
 )
 from agent_core.services.operations.blocking import run_blocking
 from agent_core.services.operations.lifecycle import RequestWorkspaceLifecycle
@@ -65,6 +70,7 @@ load_dotenv(_project_root / ".env")
 load_dotenv(_project_root / ".env.local", override=True)
 
 logging.basicConfig(level=logging.INFO)
+configure_provider_logging()
 logger = logging.getLogger(__name__)
 
 if os.environ.get("AGENT_MODE") == "cloud" and not os.environ.get("OPENAI_API_KEY"):
@@ -242,7 +248,20 @@ class RepoInfo(BaseModel):
     token: str
 
 
+class ChatStreamResponse(StreamingResponse):
+    """Close the generator in its owning task even when ASGI send is interrupted."""
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            with CancelScope(shield=True):
+                if isinstance(self.body_iterator, AsyncGenerator):
+                    await self.body_iterator.aclose()
+
+
 class ChatConversationMeta(BaseModel):
+    workflow_id: str | None = None
     id: str | None = None
     tag: str | None = None
     account_whitelist: list[str] | None = None
@@ -462,13 +481,13 @@ async def agent_chat(req: ChatRequest):
         rid_tok = agent_request_id.set(req.request_id)
         chunk_count = 0
         terminal_code = "OK"
-        terminal_status = "completed"
+        terminal_status = "incomplete"
         history_snapshot_seen = False
         attachment_store: AttachmentStore | None = None
 
         try:
             attachment_store = AttachmentStore(uploaded_files)
-            async for chunk in _orchestrator.run(
+            stream = _orchestrator.run(
                 workspace_path=workspace_path,
                 repo_url=req.repo.url,
                 token=req.repo.token,
@@ -480,6 +499,7 @@ async def agent_chat(req: ChatRequest):
                 query=req.query,
                 conversation_meta={
                     "id": req.conversation.id,
+                    "workflow_id": req.conversation.workflow_id,
                     "name": "agent-chat",
                     "tag": req.conversation.tag,
                     "account_whitelist": req.conversation.account_whitelist,
@@ -488,17 +508,23 @@ async def agent_chat(req: ChatRequest):
                 },
                 messages=req.messages,
                 ledger_config=ledger_config,
-            ):
-                chunk_count += 1
-                if chunk.get("type") == "history_snapshot":
-                    history_snapshot_seen = True
-                if chunk.get("type") == "fatal":
-                    terminal_status = "failed"
-                    terminal_code = str(chunk.get("code") or "INTERNAL_ERROR")
-                if chunk.get("type") == "history_snapshot":
-                    yield f"data: {json.dumps(chunk, default=str)}\n\n"
-                else:
-                    yield f"data: {json.dumps(chunk)}\n\n"
+            )
+            async with aclosing(stream):
+                async for chunk in stream:
+                    chunk_count += 1
+                    if chunk.get("type") == "history_snapshot":
+                        history_snapshot_seen = True
+                    if chunk.get("type") == "fatal":
+                        terminal_status = "failed"
+                        terminal_code = str(chunk.get("code") or "INTERNAL_ERROR")
+                    if chunk.get("type") == "history_snapshot":
+                        yield f"data: {json.dumps(chunk, default=str)}\n\n"
+                    else:
+                        yield f"data: {json.dumps(chunk)}\n\n"
+            if terminal_status != "failed":
+                if not history_snapshot_seen:
+                    raise ValueError("Missing history snapshot")
+                terminal_status = "completed"
             yield "data: [DONE]\n\n"
         except Exception as e:
             logger.error("agent-chat error error_type=%s", type(e).__name__)
@@ -532,7 +558,7 @@ async def agent_chat(req: ChatRequest):
             agent_model.reset(model_tok)
             agent_repo_url.reset(repo_tok)
 
-    return StreamingResponse(
+    return ChatStreamResponse(
         event_stream(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache"},
@@ -634,7 +660,11 @@ async def agent_conversation_title(req: ConversationTitleRequest):
         model,
         len(req.query),
     )
-    title = await generate_conversation_title(req.query, req.api_key, model)
+    try:
+        title = await generate_conversation_title(req.query, req.api_key, model)
+    except Exception:
+        # Provider exceptions may include credentials or prompt text.
+        title = ""
     if not title:
         logger.warning(
             "agent-conversation-title completed user_id=%s request_id=%s "

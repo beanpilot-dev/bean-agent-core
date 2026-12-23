@@ -1,7 +1,7 @@
 """PreflightService — deterministic ledger validation before LLM invocation.
 
 Runs fail-fast checks: is the sidecar configured? Does the ledger parse
-cleanly? What accounts exist? These run BEFORE the LangGraph graph is
+cleanly? What accounts exist? These run BEFORE the conversation agent is
 invoked, saving LLM token costs when setup is incomplete or the repo
 is unreachable.
 """

@@ -1,72 +1,110 @@
-"""Structured activity events for the agent-core SSE stream.
-
-Activity chunks are product-semantic status updates. They must stay safe for
-SaaS persistence and optional user display, so callers should pass only stable
-display keys and metadata values that are not ledger content.
-"""
+"""Run-local activity events. The event boundary accepts no model or tool content."""
 
 from __future__ import annotations
 
-import asyncio
+import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Literal
-from uuid import UUID
-
-from langchain_core.callbacks.base import BaseCallbackHandler
 
 ActivityVisibility = Literal["internal", "timeline", "details"]
+StepState = Literal["started", "completed", "failed"]
 
-_VALID_VISIBILITY = {"internal", "timeline", "details"}
-_SENSITIVE_ARG_KEYS = {
-    "api_key",
-    "token",
-    "secret",
-    "password",
-    "repo_url",
-    "url",
-    "path",
-    "command",
-    "stdout",
-    "stderr",
-    "prompt",
-    "ledger",
-    "account",
-    "amount",
-    "balance",
-    "total",
-    "value",
-    "usage",
+# Tool names may be supplied by the model. Only public product names can reach
+# either the timeline or observability. Unknown names get a generic event.
+_TOOL_ACTORS = {
+    "ledger_find_accounts": "agent",
+    "ledger_account_balance": "analyst",
+    "ledger_get_transaction": "agent",
+    "ledger_find_transactions": "agent",
+    "ledger_query": "analyst",
+    "ledger_calculate_balance_adjustment": "analyst",
+    "market_fetch_price": "analyst",
+    "ledger_import_transactions": "agent",
+    "ledger_open_account": "bookkeeper",
+    "ledger_prepare_account_close": "agent",
+    "ledger_prepare_change_set": "agent",
+    "ledger_prepare_transaction_update": "agent",
+    "ledger_prepare_transaction_delete": "agent",
+    "ledger_prepare_price": "analyst",
+    "ledger_prepare_balance_reconciliation": "analyst",
+    "ledger_prepare_balance_update": "analyst",
+    "attachment_read": "importer",
+    "attachment_search": "importer",
+    "run_code": "agent",
 }
-_ALLOWED_NUMERIC_ARG_KEYS = {"duration_ms", "task_count", "tool_count", "sequence", "count"}
-_SENSITIVE_TEXT_PATTERNS = [
-    re.compile(
-        r"\b(?:sk|ghs|ghp|github_pat|bearer|token|password|secret|api[_-]?key)"
-        r"[A-Za-z0-9_:/+=.-]*",
-        re.I,
-    ),
-    re.compile(r"(?:^|\s)(?:/[\w.-]+){2,}"),
-    re.compile(r"(?:^|\s)(?:\.{0,2}/)?(?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]{1,8}"),
-    re.compile(r"[A-Za-z]:\\"),
-    re.compile(r"\b(?:git|bean-check|bean-query|python|curl|npm|docker)\s+[-\w./:=]+", re.I),
-    re.compile(r"\b(?:Assets|Liabilities|Equity|Income|Expenses):[A-Za-z0-9:_-]+"),
-    re.compile(r"\b\d+(?:\.\d+)?\s+[A-Z]{2,6}\b"),
-    re.compile(r"\bTraceback\b|\bFile \""),
-    re.compile(r"https?://|git@"),
-]
-_NODE_ACTORS = {
-    "agent": "agent",
-    "tools": "agent",
+_TEXT = {
+    "node": {
+        "started": "Workflow step started",
+        "completed": "Workflow step completed",
+        "failed": "Workflow step failed",
+    },
+    "tool": {
+        "started": "Tool started",
+        "completed": "Tool completed",
+        "failed": "Tool failed",
+    },
+    "attachment_read": {
+        "started": "Reading attachment",
+        "completed": "Finished reading attachment",
+        "failed": "Failed to read attachment",
+    },
+    "attachment_search": {
+        "started": "Searching attachment",
+        "completed": "Finished searching attachment",
+        "failed": "Failed to search attachment",
+    },
 }
+_NUMERIC_KEYS = {"duration_ms", "task_count", "tool_count", "sequence", "count"}
+_TOKEN = re.compile(r"[a-z][a-z_0-9.-]{0,79}")
+_SAFE_LABELS = {
+    "Starting the agent run",
+    "Preparing the ledger workspace",
+    "Ledger workspace is ready",
+    "Checking ledger setup",
+    "Ledger validation failed",
+    "Balance checkpoint failed. Only checkpoint repair is available.",
+    "Ledger setup passed validation",
+    "Waiting for your confirmation",
+    "Agent run completed",
+    "Ledger setup needs attention",
+    "Agent run failed",
+    "Could not prepare the ledger workspace",
+    "Preparing a response",
+    "Running the agent loop",
+    "Preview ready",
+    "Agent loop completed",
+    "Ledger tools completed",
+    "Agent workflow failed",
+} | {text for states in _TEXT.values() for text in states.values()}
+_SAFE_DETAILS = {"Setup is incomplete", "Workspace cache is busy"}
+
+
+def public_tool_name(name: str) -> str:
+    return name if name in _TOOL_ACTORS else "unknown"
+
+
+def _token(value: str) -> str:
+    return value if _TOKEN.fullmatch(value) else "unknown"
+
+
+def _counts(args: dict[str, Any]) -> dict[str, int | float]:
+    return {
+        key: round(value, 3)
+        for key, value in args.items()
+        if key in _NUMERIC_KEYS
+        and type(value) in (int, float)
+        and 0 <= value < 2**53
+        and math.isfinite(value)
+    }
 
 
 @dataclass
 class ActivityEmitter:
-    """Build ordered activity SSE chunks for one agent run."""
+    """Build ordered activity SSE chunks for a single run."""
 
     run_id: str
     sequence: int = 0
-    _seen_keys: set[str] = field(default_factory=set)
 
     def emit(
         self,
@@ -83,309 +121,52 @@ class ActivityEmitter:
         task_id: str | None = None,
         event_key: str | None = None,
     ) -> dict[str, Any]:
-        """Return the next activity chunk.
-
-        event_key lets callers make semantic event ids readable. Sequence is
-        still included in the id to avoid collisions when a phase repeats.
-        """
-
+        """Emit host-owned labels and counts. Use tool()/node() for SDK events."""
         self.sequence += 1
-        safe_visibility = visibility if visibility in _VALID_VISIBILITY else "internal"
-        default_display_key = f"agent.activity.{_safe_token(phase)}.{_safe_token(state)}"
-        key = event_key or f"{phase}.{category}.{state}"
-        event_id = self._unique_event_id(key)
+        key = _token(event_key or f"{phase}.{category}.{state}").replace(".", "_")
         chunk: dict[str, Any] = {
             "type": "activity",
-            "event_id": event_id,
+            "event_id": f"{key}_{self.sequence}",
             "run_id": self.run_id,
             "sequence": self.sequence,
-            "category": _safe_token(category),
-            "state": _safe_token(state),
-            "phase": _safe_token(phase),
-            "actor": _safe_token(actor),
-            "visibility": safe_visibility,
-            "display_key": display_key or default_display_key,
-            "display_args": _sanitize_args(display_args or {}),
-            "fallback_text": _safe_text(fallback_text),
-            "safe_detail_summary": _safe_text(safe_detail_summary),
+            "category": _token(category),
+            "state": _token(state),
+            "phase": _token(phase),
+            "actor": _token(actor),
+            "visibility": visibility if visibility in {"timeline", "details"} else "internal",
+            "display_key": _token(display_key or f"agent.activity.{phase}.{state}"),
+            "display_args": _counts(display_args or {}),
+            "fallback_text": _label(fallback_text),
+            "safe_detail_summary": (
+                safe_detail_summary if safe_detail_summary in _SAFE_DETAILS else None
+            ),
         }
         if task_id:
-            chunk["task_id"] = _safe_token(task_id)
+            chunk["task_id"] = _token(task_id)
         return chunk
 
-    def _unique_event_id(self, key: str) -> str:
-        base = _safe_token(key).replace(".", "_")
-        event_id = f"{base}_{self.sequence}"
-        while event_id in self._seen_keys:
-            self.sequence += 1
-            event_id = f"{base}_{self.sequence}"
-        self._seen_keys.add(event_id)
-        return event_id
+    def tool(self, name: str, state: StepState) -> dict[str, Any]:
+        return self._step("tool", public_tool_name(name), state)
+
+    def node(self, name: str, state: StepState) -> dict[str, Any]:
+        return self._step("node", name if name in {"agent", "tools"} else "unknown", state)
+
+    def _step(self, kind: str, name: str, state: StepState) -> dict[str, Any]:
+        return self.emit(
+            category=kind,
+            state=state,
+            phase="execution",
+            actor=_TOOL_ACTORS.get(name, "agent"),
+            visibility="timeline" if state == "failed" else "details",
+            display_key=f"agent.{kind}.{name}.{state}",
+            fallback_text=_TEXT.get(name, _TEXT[kind])[state],
+            task_id=f"{kind}_{name}",
+            event_key=f"{kind}.{name}.{state}",
+        )
 
 
-def _safe_token(value: str | None) -> str:
-    if not value:
-        return "unknown"
-    allowed = []
-    for char in str(value).lower():
-        if char.isalnum() or char in ("_", "-", "."):
-            allowed.append(char)
-        else:
-            allowed.append("_")
-    token = "".join(allowed).strip("._-")
-    return (token or "unknown")[:80]
-
-
-def _safe_text(value: str | None) -> str | None:
+def _label(value: str | None) -> str | None:
     if value is None:
         return None
-    text = " ".join(str(value).split())
-    if not text:
-        return None
-    if any(pattern.search(text) for pattern in _SENSITIVE_TEXT_PATTERNS):
-        return None
-    return text[:240]
-
-
-def _sanitize_args(args: dict[str, Any]) -> dict[str, Any]:
-    safe: dict[str, Any] = {}
-    for key, value in args.items():
-        normalized_key = str(key).lower()
-        if any(part in normalized_key for part in _SENSITIVE_ARG_KEYS):
-            continue
-        safe_key = _safe_token(str(key))
-        safe_value = _sanitize_value(safe_key, value)
-        if safe_value is not None:
-            safe[safe_key] = safe_value
-    return safe
-
-
-def _sanitize_value(key: str, value: Any) -> Any:
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value if key in _ALLOWED_NUMERIC_ARG_KEYS else None
-    if isinstance(value, float):
-        if key not in _ALLOWED_NUMERIC_ARG_KEYS:
-            return None
-        return round(value, 3)
-    if isinstance(value, str):
-        return _safe_text(value)
-    if isinstance(value, list):
-        return [
-            item
-            for item in (_sanitize_value(key, item) for item in value[:10])
-            if item is not None
-        ]
-    if isinstance(value, dict):
-        return _sanitize_args(value)
-    return _safe_text(type(value).__name__)
-
-
-class ActivityCallbackHandler(BaseCallbackHandler):
-    """LangChain callback bridge that streams safe node/tool milestones."""
-
-    def __init__(self, emitter: ActivityEmitter, queue: asyncio.Queue[dict[str, Any]]):
-        self._emitter = emitter
-        self._queue = queue
-        self._run_context: dict[UUID, dict[str, str]] = {}
-
-    def on_chain_start(
-        self,
-        serialized: dict[str, Any],
-        inputs: dict[str, Any],
-        *,
-        run_id: UUID,
-        parent_run_id: UUID | None = None,
-        tags: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        name = self._safe_name(serialized, kwargs)
-        if name not in _NODE_ACTORS:
-            return
-        actor = _NODE_ACTORS[name]
-        self._run_context[run_id] = {"name": name, "actor": actor, "kind": "node"}
-        self._put(self._emitter.emit(
-            category="node",
-            state="started",
-            phase="execution",
-            actor=actor,
-            visibility="details",
-            display_key=f"agent.node.{name}.started",
-            fallback_text="Workflow step started",
-            task_id=f"node_{name}",
-            event_key=f"node.{name}.started",
-        ))
-
-    def on_chain_end(
-        self,
-        outputs: dict[str, Any],
-        *,
-        run_id: UUID,
-        parent_run_id: UUID | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        context = self._run_context.pop(run_id, None)
-        if not context or context.get("kind") != "node":
-            return
-        name = context["name"]
-        self._put(self._emitter.emit(
-            category="node",
-            state="completed",
-            phase="execution",
-            actor=context["actor"],
-            visibility="details",
-            display_key=f"agent.node.{name}.completed",
-            fallback_text="Workflow step completed",
-            task_id=f"node_{name}",
-            event_key=f"node.{name}.completed",
-        ))
-
-    def on_chain_error(
-        self,
-        error: BaseException,
-        *,
-        run_id: UUID,
-        parent_run_id: UUID | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        context = self._run_context.pop(run_id, None)
-        if not context or context.get("kind") != "node":
-            return
-        name = context["name"]
-        self._put(self._emitter.emit(
-            category="node",
-            state="failed",
-            phase="execution",
-            actor=context["actor"],
-            visibility="timeline",
-            display_key=f"agent.node.{name}.failed",
-            fallback_text="Workflow step failed",
-            safe_detail_summary=type(error).__name__,
-            task_id=f"node_{name}",
-            event_key=f"node.{name}.failed",
-        ))
-
-    def on_tool_start(
-        self,
-        serialized: dict[str, Any],
-        input_str: str,
-        *,
-        run_id: UUID,
-        parent_run_id: UUID | None = None,
-        tags: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
-        inputs: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        name = self._safe_name(serialized, kwargs)
-        actor = _actor_for_tool(name)
-        self._run_context[run_id] = {"name": name, "actor": actor, "kind": "tool"}
-        self._put(self._emitter.emit(
-            category="tool",
-            state="started",
-            phase="execution",
-            actor=actor,
-            visibility="details",
-            display_key=f"agent.tool.{name}.started",
-            fallback_text=_tool_fallback_text(name, "started"),
-            task_id=f"tool_{name}",
-            event_key=f"tool.{name}.started",
-        ))
-
-    def on_tool_end(
-        self,
-        output: Any,
-        *,
-        run_id: UUID,
-        parent_run_id: UUID | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        context = self._run_context.pop(run_id, None)
-        if not context or context.get("kind") != "tool":
-            return
-        name = context["name"]
-        self._put(self._emitter.emit(
-            category="tool",
-            state="completed",
-            phase="execution",
-            actor=context["actor"],
-            visibility="details",
-            display_key=f"agent.tool.{name}.completed",
-            fallback_text=_tool_fallback_text(name, "completed"),
-            task_id=f"tool_{name}",
-            event_key=f"tool.{name}.completed",
-        ))
-
-    def on_tool_error(
-        self,
-        error: BaseException,
-        *,
-        run_id: UUID,
-        parent_run_id: UUID | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        context = self._run_context.pop(run_id, None)
-        if not context or context.get("kind") != "tool":
-            return
-        name = context["name"]
-        self._put(self._emitter.emit(
-            category="tool",
-            state="failed",
-            phase="execution",
-            actor=context["actor"],
-            visibility="timeline",
-            display_key=f"agent.tool.{name}.failed",
-            fallback_text=_tool_fallback_text(name, "failed"),
-            safe_detail_summary=type(error).__name__,
-            task_id=f"tool_{name}",
-            event_key=f"tool.{name}.failed",
-        ))
-
-    def _put(self, chunk: dict[str, Any]) -> None:
-        self._queue.put_nowait(chunk)
-
-    def _safe_name(self, serialized: dict[str, Any], kwargs: dict[str, Any]) -> str:
-        candidate = None
-        if isinstance(serialized, dict):
-            candidate = serialized.get("name")
-            if not candidate:
-                candidate_id = serialized.get("id")
-                if isinstance(candidate_id, list) and candidate_id:
-                    candidate = candidate_id[-1]
-        if not candidate:
-            candidate = kwargs.get("name")
-        return _safe_token(str(candidate or "unknown"))
-
-
-def _tool_fallback_text(name: str, state: str) -> str:
-    if name == "attachment_read":
-        return {
-            "started": "Reading attachment",
-            "completed": "Finished reading attachment",
-            "failed": "Failed to read attachment",
-        }.get(state, "Tool updated")
-    if name == "attachment_search":
-        return {
-            "started": "Searching attachment",
-            "completed": "Finished searching attachment",
-            "failed": "Failed to search attachment",
-        }.get(state, "Tool updated")
-    return {
-        "started": "Tool started",
-        "completed": "Tool completed",
-        "failed": "Tool failed",
-    }.get(state, "Tool updated")
-
-
-def _actor_for_tool(name: str) -> str:
-    if name.startswith("ledger_commit") or name.startswith("ledger_open"):
-        return "bookkeeper"
-    if name.startswith("ledger_query") or "balance" in name or "price" in name:
-        return "analyst"
-    if "ingest" in name or "bulk" in name or "file" in name or name.startswith("attachment_"):
-        return "importer"
-    if "preflight" in name or "check" in name:
-        return "validator"
-    return "agent"
+    text = " ".join(value.split())
+    return text if text in _SAFE_LABELS else None

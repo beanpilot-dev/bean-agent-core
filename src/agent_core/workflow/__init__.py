@@ -1,6 +1,6 @@
-"""Public entry points for the single-loop runtime."""
+"""Native conversation tools and request-scoped dependencies."""
 
-from .state import AgentState
 from .tools import MODEL_TOOLS
+from .turn import Turn
 
-__all__ = ["AgentState", "MODEL_TOOLS"]
+__all__ = ["MODEL_TOOLS", "Turn"]

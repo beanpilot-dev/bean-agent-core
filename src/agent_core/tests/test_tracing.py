@@ -1,14 +1,15 @@
 """Tests for the tracing module (LangFuse SDK v4, OTEL-native)."""
 
+import asyncio
+import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from agent_core.tracing import (
     TracingManager,
-    _NoopCallback,
     _read_env,
-    _safe_trace_metadata,
     get_tracing_manager,
 )
 
@@ -60,447 +61,242 @@ class TestReadEnv:
         assert _read_env()["base_url"] == "http://new:3000"
 
 
-class TestNoopCallback:
-    def test_is_base_callback_handler(self):
-        assert isinstance(_NoopCallback(), object)
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setenv("LANGFUSE_ENABLED", "true")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "https://tracing.invalid")
+    monkeypatch.setenv("LANGFUSE_PROJECT_ID", "project-1")
+    monkeypatch.setenv("LANGFUSE_TRACE_LEVEL", "full")
+    with patch("langfuse.Langfuse") as constructor:
+        yield constructor.return_value
 
 
-class TestTracingManagerDisabled:
-    @pytest.fixture(autouse=True)
-    def disable_tracing(self, monkeypatch):
-        monkeypatch.setenv("LANGFUSE_ENABLED", "false")
-        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "")
-
-    def test_disabled(self):
-        mgr = TracingManager()
-        assert mgr.enabled is False
-
-    def test_noop_handler_returned(self):
-        mgr = TracingManager()
-        with mgr.trace(task="test") as handler:
-            assert isinstance(handler, _NoopCallback)
-
-    def test_trace_id_and_url_are_none(self):
-        mgr = TracingManager()
-        assert mgr.get_trace_id() is None
-        assert mgr.get_trace_url() is None
+def test_disabled_manager_does_not_retain_turn_state(monkeypatch):
+    monkeypatch.setenv("LANGFUSE_ENABLED", "false")
+    get_tracing_manager.cache_clear()
+    try:
+        manager = get_tracing_manager()
+        assert manager is get_tracing_manager() and not manager.enabled
+        with manager.trace() as trace, trace.tool("attachment_read"):
+            assert trace.trace_id is trace.trace_url is None
+        manager.flush()
+        manager.shutdown()
+    finally:
+        get_tracing_manager.cache_clear()
 
 
-class TestTracingManagerEnabledFullMode:
-    @pytest.fixture(autouse=True)
-    def enable_tracing(self, monkeypatch):
-        monkeypatch.setenv("LANGFUSE_ENABLED", "true")
-        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
-        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
-        monkeypatch.setenv("LANGFUSE_BASE_URL", "http://localhost:9999")
-        monkeypatch.setenv("LANGFUSE_TRACE_LEVEL", "full")
+@pytest.mark.parametrize("level", ["metadata", "full", "unknown"])
+async def test_concurrent_roots_do_not_mix_ids_or_payloads(client, monkeypatch, level, caplog):
+    from agent_core.context import agent_request_id, agent_user_id
 
-    @patch("langfuse.langchain.CallbackHandler")
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_trace_yields_callback_handler(
-        self, mock_langfuse_cls, mock_propagate, mock_cb_handler
-    ):
-        mock_client = MagicMock()
-        mock_root_span = MagicMock()
-        mock_root_span.trace_id = "abcdef1234567890abcdef1234567890"
-        mock_client.start_as_current_observation.return_value.__enter__ = (
-            MagicMock(return_value=mock_root_span)
-        )
-        mock_client.start_as_current_observation.return_value.__exit__ = (
-            MagicMock(return_value=False)
-        )
-        mock_langfuse_cls.return_value = mock_client
+    monkeypatch.setenv("LANGFUSE_TRACE_LEVEL", level)
+    manager = TracingManager()
+    roots = [MagicMock(trace_id=c * 32) for c in "ab"]
+    client.start_observation.side_effect = roots
+    barrier = asyncio.Barrier(2)
 
-        # Ensure propagate_attributes is a no-op context manager
-        mock_propagate.return_value.__enter__ = MagicMock()
-        mock_propagate.return_value.__exit__ = MagicMock(return_value=False)
+    async def run(label, root):
+        user = agent_user_id.set(f"user-{label}")
+        request = agent_request_id.set(f"request-{label}")
+        try:
+            with manager.trace(
+                conversation_id=f"conv-{label}",
+                agent_run_id=f"run-{label}",
+                workflow_id=f"flow-{label}",
+                model="gpt-4o",
+            ) as trace:
+                await barrier.wait()
+                with trace.generation(model="gpt-4o"):
+                    await asyncio.sleep(0)
+                with trace.tool("attachment_read" if label == "a" else "ledger_find_accounts"):
+                    await asyncio.sleep(0)
+                with trace.tool("privatecanary"):
+                    pass
+            assert trace.trace_id == root.trace_id
+            assert (
+                trace.trace_url
+                == f"https://tracing.invalid/project/project-1/traces/{root.trace_id}"
+            )
+            with trace.tool("attachment_read"):
+                pass
+        finally:
+            agent_request_id.reset(request)
+            agent_user_id.reset(user)
 
-        mock_handler_instance = MagicMock()
-        mock_cb_handler.return_value = mock_handler_instance
-
-        mgr = TracingManager()
-        assert mgr.enabled is True
-
-        with mgr.trace(task="agent-turn", conversation_id="conv-1") as handler:
-            assert handler is mock_handler_instance
-            assert mgr.get_trace_id() == "abcdef1234567890abcdef1234567890"
-
-        # Verify root span was created with correct name
-        mock_client.start_as_current_observation.assert_called_once()
-        kwargs = mock_client.start_as_current_observation.call_args.kwargs
-        assert kwargs["name"] == "agent-turn"
-        assert kwargs["as_type"] == "span"
-
-        # Verify attributes propagated
-        mock_propagate.assert_called_once()
-        attr_kwargs = mock_propagate.call_args.kwargs
-        assert attr_kwargs["session_id"] == "conv-1"
-
-        # Verify flush was called
-        mock_client.flush.assert_called_once()
-
-    @patch("langfuse.langchain.CallbackHandler")
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_root_span_input_is_recorded_in_full_mode(
-        self, mock_langfuse_cls, mock_propagate, mock_cb_handler
-    ):
-        mock_client = MagicMock()
-        mock_root_span = MagicMock()
-        mock_root_span.trace_id = "trace-input"
-        mock_client.start_as_current_observation.return_value.__enter__ = (
-            MagicMock(return_value=mock_root_span)
-        )
-        mock_client.start_as_current_observation.return_value.__exit__ = (
-            MagicMock(return_value=False)
-        )
-        mock_langfuse_cls.return_value = mock_client
-
-        mock_propagate.return_value.__enter__ = MagicMock()
-        mock_propagate.return_value.__exit__ = MagicMock(return_value=False)
-
-        mock_handler_instance = MagicMock()
-        mock_cb_handler.return_value = mock_handler_instance
-
-        mgr = TracingManager()
-        with mgr.trace(task="test", input={"query": "hello"}):
-            pass
-
-        call_kwargs = mock_client.start_as_current_observation.call_args.kwargs
-        assert call_kwargs["input"] == {"query": "hello"}
-
-    @patch("langfuse.langchain.CallbackHandler")
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_root_span_output_is_recorded_in_full_mode(
-        self, mock_langfuse_cls, mock_propagate, mock_cb_handler
-    ):
-        mock_client = MagicMock()
-        mock_root_span = MagicMock()
-        mock_root_span.trace_id = "trace-output"
-        mock_client.start_as_current_observation.return_value.__enter__ = (
-            MagicMock(return_value=mock_root_span)
-        )
-        mock_client.start_as_current_observation.return_value.__exit__ = (
-            MagicMock(return_value=False)
-        )
-        mock_langfuse_cls.return_value = mock_client
-
-        mock_propagate.return_value.__enter__ = MagicMock()
-        mock_propagate.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cb_handler.return_value = MagicMock()
-
-        mgr = TracingManager()
-        with mgr.trace(task="test"):
-            mgr.update_root_observation(output={"answer": "hello"})
-
-        mock_client.update_current_span.assert_called_once_with(
-            output={"answer": "hello"}
-        )
-
-    @patch("langfuse.langchain.CallbackHandler")
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_application_exception_propagates_unchanged_and_flushes(
-        self, mock_langfuse_cls, mock_propagate, mock_cb_handler
-    ):
-        mock_client = MagicMock()
-        mock_root_span = MagicMock()
-        mock_root_span.trace_id = "trace-error"
-        mock_client.start_as_current_observation.return_value.__enter__ = (
-            MagicMock(return_value=mock_root_span)
-        )
-        mock_client.start_as_current_observation.return_value.__exit__ = (
-            MagicMock(return_value=False)
-        )
-        mock_langfuse_cls.return_value = mock_client
-
-        mock_propagate.return_value.__enter__ = MagicMock()
-        mock_propagate.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cb_handler.return_value = MagicMock()
-
-        mgr = TracingManager()
-        with pytest.raises(ValueError, match="application failure"):
-            with mgr.trace(task="test"):
-                raise ValueError("application failure")
-
-        mock_client.flush.assert_called_once()
-
-    @patch("langfuse.langchain.CallbackHandler")
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_setup_fallback_flushes_when_application_raises(
-        self, mock_langfuse_cls, mock_propagate, mock_cb_handler
-    ):
-        mock_client = MagicMock()
-        mock_client.start_as_current_observation.return_value.__enter__.side_effect = (
-            RuntimeError("setup failure")
-        )
-        mock_langfuse_cls.return_value = mock_client
-        mock_cb_handler.return_value = MagicMock()
-
-        mgr = TracingManager()
-        with pytest.raises(ValueError, match="application failure"):
-            with mgr.trace(task="test"):
-                raise ValueError("application failure")
-
-        mock_propagate.assert_not_called()
-        mock_client.flush.assert_called_once()
-
-    @patch("langfuse.langchain.CallbackHandler")
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_long_metadata_dropped(
-        self, mock_langfuse_cls, mock_propagate, mock_cb_handler
-    ):
-        mock_client = MagicMock()
-        mock_root_span = MagicMock()
-        mock_root_span.trace_id = "trace-trunc"
-        mock_client.start_as_current_observation.return_value.__enter__ = (
-            MagicMock(return_value=mock_root_span)
-        )
-        mock_client.start_as_current_observation.return_value.__exit__ = (
-            MagicMock(return_value=False)
-        )
-        mock_langfuse_cls.return_value = mock_client
-
-        mock_propagate.return_value.__enter__ = MagicMock()
-        mock_propagate.return_value.__exit__ = MagicMock(return_value=False)
-
-        mock_handler_instance = MagicMock()
-        mock_cb_handler.return_value = mock_handler_instance
-
-        long_value = "x" * 250
-        mgr = TracingManager()
-        with mgr.trace(task="test", model=long_value):
-            pass
-
-        attr_kwargs = mock_propagate.call_args.kwargs
-        assert attr_kwargs["metadata"] is None
-
-    @patch("langfuse.langchain.CallbackHandler")
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_trace_url_uses_client_method(
-        self, mock_langfuse_cls, mock_propagate, mock_cb_handler
-    ):
-        mock_client = MagicMock()
-        mock_client.get_trace_url.return_value = "http://localhost:9999/project/p123/traces/trace123"
-        mock_root_span = MagicMock()
-        mock_root_span.trace_id = "trace123"
-        mock_client.start_as_current_observation.return_value.__enter__ = (
-            MagicMock(return_value=mock_root_span)
-        )
-        mock_client.start_as_current_observation.return_value.__exit__ = (
-            MagicMock(return_value=False)
-        )
-        mock_langfuse_cls.return_value = mock_client
-
-        mock_propagate.return_value.__enter__ = MagicMock()
-        mock_propagate.return_value.__exit__ = MagicMock(return_value=False)
-
-        mock_handler_instance = MagicMock()
-        mock_cb_handler.return_value = mock_handler_instance
-
-        mgr = TracingManager()
-        with mgr.trace(task="test"):
-            pass
-
-        url = mgr.get_trace_url()
-        mock_client.get_trace_url.assert_called_once_with("trace123")
-        assert url == "http://localhost:9999/project/p123/traces/trace123"
-
-    @patch("langfuse.langchain.CallbackHandler")
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_user_id_and_metadata_propagated(
-        self, mock_langfuse_cls, mock_propagate, mock_cb_handler
-    ):
-        mock_client = MagicMock()
-        mock_root_span = MagicMock()
-        mock_root_span.trace_id = "trace-xyz"
-        mock_client.start_as_current_observation.return_value.__enter__ = (
-            MagicMock(return_value=mock_root_span)
-        )
-        mock_client.start_as_current_observation.return_value.__exit__ = (
-            MagicMock(return_value=False)
-        )
-        mock_langfuse_cls.return_value = mock_client
-
-        mock_propagate.return_value.__enter__ = MagicMock()
-        mock_propagate.return_value.__exit__ = MagicMock(return_value=False)
-
-        mock_handler_instance = MagicMock()
-        mock_cb_handler.return_value = mock_handler_instance
-
-        mgr = TracingManager()
-        with mgr.trace(
-            task="agent-turn",
-            user_id="user-42",
-            conversation_id="conv-1",
-            conversation_tag="#test",
-            model="gpt-4o",
-        ):
-            pass
-
-        # Verify propagate_attributes received user_id, session_id, tags, trace_name
-        mock_propagate.assert_called_once()
-        attr_kwargs = mock_propagate.call_args.kwargs
-        assert attr_kwargs["user_id"] == "user-42"
-        assert attr_kwargs["session_id"] == "conv-1"
-        assert attr_kwargs["trace_name"] == "agent-turn"
-        assert attr_kwargs["tags"] == ["#test"]
-        # Other keys (model) go to metadata
-        assert "model" in attr_kwargs["metadata"]
-        assert attr_kwargs["metadata"]["model"] == "gpt-4o"
-        # conversation_tag is removed from metadata (moved to tags)
-        assert "conversation_tag" not in attr_kwargs["metadata"]
-
-    def test_trace_metadata_excludes_sensitive_values(self):
-        metadata = _safe_trace_metadata({
+    with patch("langfuse.propagate_attributes") as attributes:
+        await asyncio.gather(run("a", roots[0]), run("b", roots[1]))
+    for root, tool in zip(roots, ("attachment_read", "ledger_find_accounts"), strict=True):
+        root.end.assert_called_once()
+        if level == "full":
+            assert [c.kwargs["name"] for c in root.start_observation.call_args_list] == [
+                "model",
+                tool,
+                "unknown",
+            ]
+        else:
+            root.start_observation.assert_not_called()
+    for call in attributes.call_args_list:
+        label = call.kwargs["user_id"][-1]
+        assert call.kwargs["session_id"] == f"conv-{label}"
+        assert call.kwargs["metadata"] == {
+            "user_id": f"user-{label}",
+            "request_id": f"request-{label}",
+            "conversation_id": f"conv-{label}",
+            "workflow_id": f"flow-{label}",
+            "agent_run_id": f"run-{label}",
             "model": "gpt-4o",
-            "repo_url": "https://github.com/private/repo",
-            "transaction_text": '2026-01-01 * "Lunch"',
-            "conversation_name": "Assets:Cash 100 CNY",
-        })
-
-        assert metadata == {"model": "gpt-4o"}
-
-
-class TestTracingManagerEnabledMetadataMode:
-    @pytest.fixture(autouse=True)
-    def enable_tracing(self, monkeypatch):
-        monkeypatch.setenv("LANGFUSE_ENABLED", "true")
-        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
-        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
-        monkeypatch.setenv("LANGFUSE_BASE_URL", "http://localhost:9999")
-        monkeypatch.setenv("LANGFUSE_TRACE_LEVEL", "metadata")
-
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_trace_yields_noop_handler(self, mock_langfuse_cls, mock_propagate):
-        mock_client = MagicMock()
-        mock_root_span = MagicMock()
-        mock_root_span.trace_id = "trace-metadata"
-        mock_client.start_as_current_observation.return_value.__enter__ = (
-            MagicMock(return_value=mock_root_span)
-        )
-        mock_client.start_as_current_observation.return_value.__exit__ = (
-            MagicMock(return_value=False)
-        )
-        mock_langfuse_cls.return_value = mock_client
-
-        mock_propagate.return_value.__enter__ = MagicMock()
-        mock_propagate.return_value.__exit__ = MagicMock(return_value=False)
-
-        mgr = TracingManager()
-        with mgr.trace(task="agent-turn") as handler:
-            assert isinstance(handler, _NoopCallback)
-
-        assert mgr.get_trace_id() == "trace-metadata"
-
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_root_input_and_output_remain_redacted(
-        self, mock_langfuse_cls, mock_propagate
-    ):
-        mock_client = MagicMock()
-        mock_root_span = MagicMock()
-        mock_root_span.trace_id = "trace-metadata-io"
-        mock_client.start_as_current_observation.return_value.__enter__ = (
-            MagicMock(return_value=mock_root_span)
-        )
-        mock_client.start_as_current_observation.return_value.__exit__ = (
-            MagicMock(return_value=False)
-        )
-        mock_langfuse_cls.return_value = mock_client
-
-        mock_propagate.return_value.__enter__ = MagicMock()
-        mock_propagate.return_value.__exit__ = MagicMock(return_value=False)
-
-        mgr = TracingManager()
-        with mgr.trace(task="test", input={"query": "private"}):
-            mgr.update_root_observation(output={"answer": "private"})
-
-        call_kwargs = mock_client.start_as_current_observation.call_args.kwargs
-        assert call_kwargs["input"] is None
-        mock_client.update_current_span.assert_not_called()
-
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_no_callback_handler_imported(self, mock_langfuse_cls, mock_propagate):
-        mock_client = MagicMock()
-        mock_root_span = MagicMock()
-        mock_root_span.trace_id = "trace-meta-2"
-        mock_client.start_as_current_observation.return_value.__enter__ = (
-            MagicMock(return_value=mock_root_span)
-        )
-        mock_client.start_as_current_observation.return_value.__exit__ = (
-            MagicMock(return_value=False)
-        )
-        mock_langfuse_cls.return_value = mock_client
-
-        mock_propagate.return_value.__enter__ = MagicMock()
-        mock_propagate.return_value.__exit__ = MagicMock(return_value=False)
-
-        mgr = TracingManager()
-        with mgr.trace(task="test"):
-            pass
-
-        mock_client.flush.assert_called_once()
+        }
+    calls = str([client.mock_calls, attributes.mock_calls, *(r.mock_calls for r in roots)])
+    assert "privatecanary" not in calls + caplog.text
+    assert "input=" not in calls and "output=" not in calls
+    client.flush.assert_not_called()
 
 
-class TestTracingManagerShutdown:
-    @pytest.fixture(autouse=True)
-    def enable_tracing(self, monkeypatch):
-        monkeypatch.setenv("LANGFUSE_ENABLED", "true")
-        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
-        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
-        monkeypatch.setenv("LANGFUSE_BASE_URL", "http://localhost:9999")
-        monkeypatch.setenv("LANGFUSE_TRACE_LEVEL", "full")
-
-    @patch("langfuse.langchain.CallbackHandler")
-    @patch("langfuse.propagate_attributes")
-    @patch("langfuse.Langfuse")
-    def test_shutdown_called(self, mock_langfuse_cls, mock_propagate, mock_cb_handler):
-        mock_client = MagicMock()
-        mock_root_span = MagicMock()
-        mock_root_span.trace_id = "trace-shutdown"
-        mock_client.start_as_current_observation.return_value.__enter__ = (
-            MagicMock(return_value=mock_root_span)
-        )
-        mock_client.start_as_current_observation.return_value.__exit__ = (
-            MagicMock(return_value=False)
-        )
-        mock_langfuse_cls.return_value = mock_client
-
-        mock_propagate.return_value.__enter__ = MagicMock()
-        mock_propagate.return_value.__exit__ = MagicMock(return_value=False)
-
-        mock_handler_instance = MagicMock()
-        mock_cb_handler.return_value = mock_handler_instance
-
-        mgr = TracingManager()
-        mgr.shutdown()
-        mock_client.shutdown.assert_called_once()
-
-    def test_shutdown_noop_when_disabled(self, monkeypatch):
-        monkeypatch.setenv("LANGFUSE_ENABLED", "false")
-        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "")
-        mgr = TracingManager()
-        mgr.shutdown()  # Should not raise
+@pytest.mark.parametrize("trace_id", [None, "0" * 32, "invalid"])
+def test_missing_trace_identity_cannot_reuse_previous_turn(client, trace_id):
+    manager = TracingManager()
+    root = client.start_observation.return_value
+    root.trace_id = "a" * 32
+    with manager.trace() as first:
+        assert first.trace_id == root.trace_id
+    root.trace_id = trace_id
+    with manager.trace() as second, second.tool("ledger_query"):
+        assert second.trace_id is second.trace_url is None
+    root.start_observation.assert_not_called()
+    assert root.end.call_count == 2
 
 
-class TestTracingManagerSingleton:
-    def test_singleton(self, monkeypatch):
-        monkeypatch.setenv("LANGFUSE_ENABLED", "false")
-        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "")
+def test_filtered_attributes_and_optional_project_url(client, monkeypatch):
+    monkeypatch.delenv("LANGFUSE_PROJECT_ID")
+    client.start_observation.return_value.trace_id = "a" * 32
+    with patch("langfuse.propagate_attributes") as propagate:
+        with TracingManager().trace(
+            user_id="privatecanary@example.com",
+            request_id="sk-privatecanary",
+            agent_run_id="x" * 250,
+            conversation_id="Assets:privatecanary",
+            workflow_id="http://privatecanary",
+            model="api/key/privatecanary",
+        ) as trace:
+            assert trace.trace_url is None
+    assert propagate.call_args.kwargs["metadata"] == {}
+    assert "privatecanary" not in str(client.mock_calls)
+    client.get_trace_url.assert_not_called()
 
-        mgr1 = get_tracing_manager()
-        mgr2 = get_tracing_manager()
-        assert mgr1 is mgr2
 
-        import agent_core.tracing as tracing_mod
+@pytest.mark.parametrize("error", [ValueError("privatecanary"), asyncio.CancelledError()])
+def test_application_errors_propagate_unchanged_and_sdk_cleanup_never_leaks(client, caplog, error):
+    root = client.start_observation.return_value
+    root.trace_id = "a" * 32
+    child = root.start_observation.return_value
+    for span in (root, child):
+        span.end.side_effect = span.update.side_effect = RuntimeError("privatecanary")
+    with pytest.raises(type(error)) as raised:
+        with TracingManager().trace() as trace, trace.tool("attachment_search"):
+            raise error
+    assert raised.value is error
+    root.end.assert_called_once()
+    child.end.assert_called_once()
+    assert "privatecanary" not in str(client.mock_calls) + caplog.text
 
-        tracing_mod._manager = None
+
+def test_sdk_setup_and_shutdown_failures_never_break_application(client, caplog):
+    manager = TracingManager()
+    root = client.start_observation.return_value
+    root.trace_id = "a" * 32
+    root.start_observation.side_effect = RuntimeError("privatecanary")
+    with manager.trace() as trace, trace.generation(model="gpt-4o"):
+        assert trace.trace_id == root.trace_id
+    client.start_observation.side_effect = RuntimeError("privatecanary")
+    with manager.trace() as trace:
+        assert trace.trace_id is None
+    client.flush.side_effect = client.shutdown.side_effect = RuntimeError("privatecanary")
+    manager.flush()
+    manager.shutdown()
+    with patch("langfuse.Langfuse", side_effect=RuntimeError("privatecanary")):
+        assert not TracingManager().enabled
+    assert "privatecanary" not in caplog.text
+
+
+def test_export_filter_rejects_automatic_agent_spans(client):
+    from langfuse import Langfuse
+    from langfuse.span_filter import is_langfuse_span
+
+    TracingManager()
+    assert isinstance(Langfuse, MagicMock)
+    predicate = Langfuse.call_args.kwargs["should_export_span"]
+    assert predicate is is_langfuse_span
+    for scope in ("pydantic-ai", "opentelemetry.instrumentation.openai"):
+        assert not predicate(SimpleNamespace(instrumentation_scope=SimpleNamespace(name=scope)))
+
+
+def test_deterministic_imports_do_not_load_agent_sdk():
+    import subprocess
+
+    program = """
+import sys
+from agent_core.services.queries import LedgerQueryService
+from agent_core.services.activity import ActivityEmitter
+from agent_core.tracing import TracingManager
+assert not {'langchain', 'langchain_core', 'langgraph', 'pydantic_ai'} & set(sys.modules)
+"""
+    subprocess.run([sys.executable, "-c", program], check=True)
+
+
+def test_sdk_export_isolated_from_ambient_context_and_exception_events(monkeypatch):
+    from functools import partial
+
+    from langfuse import Langfuse, propagate_attributes
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    monkeypatch.setenv("LANGFUSE_ENABLED", "true")
+    monkeypatch.setenv("LANGFUSE_TRACE_LEVEL", "full")
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "http://localhost:1")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-offline")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-offline")
+    exporter = InMemorySpanExporter()
+    with patch("langfuse.Langfuse", partial(Langfuse, span_exporter=exporter)):
+        manager = TracingManager()
+    try:
+        with propagate_attributes(user_id="privatecanary", metadata={"tag": "privatecanary"}):
+            with pytest.raises(ValueError):
+                with manager.trace(agent_run_id="run-1") as turn:
+                    with turn.generation("gpt-4o"):
+                        pass
+                    with turn.tool("attachment_read"):
+                        raise ValueError("privatecanary")
+        manager.flush()
+        generation, tool, root = exporter.get_finished_spans()
+        assert root.parent is None
+        assert generation.parent == tool.parent == root.context
+        for span in (generation, tool, root):
+            assert span.attributes is not None
+            assert span.attributes["langfuse.trace.metadata.agent_run_id"] == "run-1"
+            assert not span.events
+            assert "privatecanary" not in span.to_json()
+    finally:
+        manager.shutdown()
+
+
+async def test_expected_approval_pause_does_not_mark_tool_as_failed(client):
+    client.start_observation.return_value.trace_id = "a" * 32
+    from pydantic_ai import ApprovalRequired
+
+    from agent_core.workflow.policy import TurnPolicy
+
+    async def prepare(args):
+        raise ApprovalRequired()
+
+    manager = TracingManager()
+    with manager.trace() as trace:
+        policy = TurnPolicy(trace, "gpt-4o")
+        call = MagicMock(tool_name="ledger_open_account")
+        with pytest.raises(ApprovalRequired):
+            await policy.wrap_tool_execute(
+                MagicMock(), call=call, tool_def=MagicMock(), args={}, handler=prepare
+            )
+    tool = client.start_observation.return_value.start_observation.return_value
+    tool.end.assert_called_once()
+    tool.update.assert_not_called()

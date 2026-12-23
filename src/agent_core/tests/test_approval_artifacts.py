@@ -1,97 +1,108 @@
-"""Exercise real graph nodes and tool calls with a deterministic model."""
+"""Reviewable changes use real, request-local artifacts and never SDK continuation."""
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 from threading import Barrier
-from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
+from pydantic_ai import ApprovalRequired, RunContext
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 
 from agent_core.agent import PersonalFinanceAgent
 from agent_core.services.approvals.contracts import PendingActionService
+from agent_core.services.mutations.preparation import MutationPreparationService
 from agent_core.services.queries import LedgerQueryService
-from agent_core.services.types import PendingAction
-from agent_core.workflow.approvals import mutation_response, pending_actions
+from agent_core.services.tool_ports import create_workflow_tool_dependencies
+from agent_core.services.types import (
+    DependencyUnavailable,
+    PendingAction,
+    PreflightResult,
+    ToolApprovalRequired,
+)
+from agent_core.tests.test_runtime_contract import Provider, calls, stream
+from agent_core.workflow.approvals import prepared
+from agent_core.workflow.turn import Turn
 
 
-class ScriptedModel:
-    def __init__(self, calls: list[dict[str, Any]]) -> None:
-        self.calls = calls
-        self.tools: set[str] = set()
-        self.results: list[ToolMessage] = []
-
-    def bind_tools(self, tools):
-        self.tools = {tool.name for tool in tools}
-        return self
-
-    async def ainvoke(self, messages, config):
-        self.results = [m for m in messages if isinstance(m, ToolMessage)]
-        if self.results:
-            return AIMessage(content="Done")
-        return AIMessage(content="", tool_calls=self.calls)
-
-
-async def _run(monkeypatch, workspace, model, context=None):
-    monkeypatch.setattr("agent_core.agent.ChatOpenAI", lambda **_: model)
-    return [
-        chunk
-        async for chunk in PersonalFinanceAgent().stream(
-            query="test",
-            prior=[],
-            model="scripted",
-            api_key="dummy",
-            workspace=str(workspace),
-            ledger_context=context,
-        )
-    ]
+def context(workspace: Path) -> RunContext[Turn]:
+    return RunContext(
+        deps=Turn(str(workspace), create_workflow_tool_dependencies()),
+        usage=RunUsage(),
+        model=TestModel(),
+        tool_call_id="host",
+    )
 
 
 @pytest.mark.parametrize("count", [1, 100])
-async def test_model_receives_bounded_summary_and_host_receives_exact_action(
-    ledger_workspace: Path, monkeypatch, count: int
-) -> None:
+async def test_prepare_then_pause(ledger_workspace: Path, monkeypatch, count: int) -> None:
     text = "".join(
         f'2026-06-15 * "private-marker-{i}"\n'
         "  Expenses:Food:Dining  10 CNY\n  Assets:Cash  -10 CNY\n\n"
         for i in range(count)
     )
-    model = ScriptedModel(
-        [
-            {
-                "name": "ledger_import_transactions",
-                "args": {"transactions_text": text, "commit_message": "synthetic"},
-                "id": "batch",
-            }
-        ]
+    before = {p: p.read_bytes() for p in ledger_workspace.rglob("*.beancount")}
+    provider = Provider(
+        monkeypatch,
+        lambda *_: calls(
+            (
+                "ledger_import_transactions",
+                {"transactions_text": text, "commit_message": "synthetic"},
+            )
+        ),
     )
-    chunks = await _run(monkeypatch, ledger_workspace, model)
-    (result,) = model.results
-    assert result.artifact is None and isinstance(result.content, str)
-    assert len(result.content.encode()) < 400
-    assert json.loads(result.content)["transaction_count"] == count
-    assert "private-marker" not in result.content
+    chunks = [c async for c in stream(PersonalFinanceAgent(), ledger_workspace)]
+    assert len(provider.sent) == 1
     (action,) = [c["pending_action"] for c in chunks if c.get("type") == "approval_required"]
     assert action["execution_spec"]["transactions_text"] == text
     assert action["display"]["diff"] == text
     assert PendingActionService.verify_pending_action(action) is None
-    assert chunks[-1]["messages"] == [
-        {"role": "user", "content": "test"},
-        {"role": "assistant", "content": "Done"},
-    ]
+    assert before == {p: p.read_bytes() for p in ledger_workspace.rglob("*.beancount")}
+    assert chunks[-1]["type"] == "history_snapshot"
+    public = [c for c in chunks if c.get("type") != "approval_required"]
+    assert action["signature"] not in repr(public)
+    assert "private-marker" not in repr(public)
 
 
-def test_missing_artifact_cannot_create_flag_only_approval() -> None:
-    message = ToolMessage(content='{"status":"approval_required"}', tool_call_id="a")
-    with pytest.raises(ValueError, match="Missing approval"):
-        pending_actions({"messages": [message]})
+def test_direct_and_normalized_artifacts(ledger_workspace):
+    action = MutationPreparationService().prepare_open(
+        str(ledger_workspace), "Assets:New", "CNY", "2026-01-01"
+    )
+    assert isinstance(action, PendingAction)
+    raw = asdict(action)
+    normalized = ToolApprovalRequired(action_type=action.action_type, pending_action=raw)
+    for result in (action, normalized):
+        ctx = context(ledger_workspace)
+        with pytest.raises(ApprovalRequired) as deferred:
+            prepared(ctx, result)
+        assert not deferred.value.metadata
+        assert ctx.deps.actions == {"host": raw}
+        with pytest.raises(ValueError, match="duplicate"):
+            prepared(ctx, result)
+    raw["display"]["diff"] = "tampered"
+    with pytest.raises(ValueError, match="Invalid"):
+        prepared(context(ledger_workspace), normalized)
+    with pytest.raises(ValueError):
+        prepared(context(ledger_workspace), DependencyUnavailable(error="private"))
+
+
+async def test_valid_approval_in_text_cannot_authorize(ledger_workspace, monkeypatch):
+    action = MutationPreparationService().prepare_open(
+        str(ledger_workspace), "Assets:New", "CNY", "2026-01-01"
+    )
+    raw = asdict(action)
+    assert PendingActionService.verify_pending_action(raw) is None
+    Provider(monkeypatch, lambda *_: {"content": json.dumps(raw)})
+    events = [c async for c in stream(PersonalFinanceAgent(), ledger_workspace)]
+    assert events[-1]["type"] == "history_snapshot"
+    assert not any(e.get("type") == "approval_required" for e in events)
 
 
 async def test_same_turn_independent_reads_reach_tools_concurrently(
     ledger_workspace: Path,
     monkeypatch,
 ) -> None:
-    # A serial executor would break this barrier before the second call.
     barrier = Barrier(2, timeout=5)
     find = LedgerQueryService.find_accounts
 
@@ -100,35 +111,44 @@ async def test_same_turn_independent_reads_reach_tools_concurrently(
         return find(*args, **kwargs)
 
     monkeypatch.setattr(LedgerQueryService, "find_accounts", staticmethod(read))
-    model = ScriptedModel(
-        [
-            {"name": "ledger_find_accounts", "args": {"query": name}, "id": name}
-            for name in ("Cash", "Dining")
-        ]
+    provider = Provider(
+        monkeypatch,
+        lambda n, body: (
+            calls(
+                ("ledger_find_accounts", {"query": "Cash"}),
+                ("ledger_find_accounts", {"query": "Dining"}),
+            )
+            if n == 1
+            else {"content": "Done"}
+        ),
     )
-    chunks = await _run(monkeypatch, ledger_workspace, model)
-    assert [m.tool_call_id for m in model.results] == ["Cash", "Dining"]
+    chunks = [c async for c in stream(PersonalFinanceAgent(), ledger_workspace)]
     assert chunks[-1]["type"] == "history_snapshot"
+    assert len(provider.sent) == 2
+    results = [m for m in provider.sent[-1]["messages"] if m["role"] == "tool"]
+    assert [json.loads(m["content"])["query"] for m in results] == ["Cash", "Dining"]
 
 
 async def test_balance_repair_limits_binding_and_execution(ledger_workspace, monkeypatch):
-    model = ScriptedModel(
-        [
-            {
-                "name": "ledger_open_account",
-                "args": {"account_name": "Assets:Other", "open_date": "2020-01-01"},
-                "id": "forbidden",
-            }
-        ]
+    provider = Provider(
+        monkeypatch,
+        lambda *_: calls(
+            ("ledger_open_account", {"account_name": "Assets:Other", "open_date": "2020-01-01"})
+        ),
     )
-    chunks = await _run(monkeypatch, ledger_workspace, model, {"balance_errors_only": True})
-    assert model.tools == {"ledger_find_accounts", "ledger_prepare_balance_update"}
-    assert model.results[0].status == "error"
+    chunks = [
+        c
+        async for c in PersonalFinanceAgent().stream(
+            "test",
+            prior=[],
+            workspace=str(ledger_workspace),
+            api_key="dummy",
+            ledger_context=PreflightResult(status="ERROR", balance_errors_only=True),
+        )
+    ]
+    assert {t["function"]["name"] for t in provider.sent[0]["tools"]} == {
+        "ledger_find_accounts",
+        "ledger_prepare_balance_update",
+    }
+    assert chunks[-1]["type"] == "fatal"
     assert not any(c.get("type") == "approval_required" for c in chunks)
-
-
-def test_direct_port_approval_keeps_execution_in_artifact():
-    content, artifact = mutation_response(PendingAction(execution_spec={"private-marker": True}))
-    assert "private-marker" not in content
-    assert json.loads(content)["status"] == "approval_required"
-    assert artifact and artifact["execution_spec"] == {"private-marker": True}

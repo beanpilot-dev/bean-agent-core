@@ -12,15 +12,19 @@ logger = logging.getLogger(__name__)
 def _get_judge_llm(model: str, api_key: str, base_url: str | None = None) -> ChatOpenAI:
     kwargs = {
         "model": model,
-        "api_key": api_key or "none",
+        "api_key": api_key,
+        "base_url": base_url or "https://api.openai.com/v1",
+        "max_retries": 0,
         "temperature": 0,
     }
-    if base_url:
-        kwargs["base_url"] = base_url
+    if not api_key:
+        raise ValueError("Judge credentials required")
     return ChatOpenAI(**kwargs)
 
 
-def _call_judge(system_prompt: str, user_prompt: str, model: str, api_key: str, base_url: str | None) -> dict:
+def _call_judge(
+    system_prompt: str, user_prompt: str, model: str, api_key: str, base_url: str | None
+) -> dict:
     llm = _get_judge_llm(model, api_key, base_url)
 
     messages = [
@@ -33,22 +37,16 @@ def _call_judge(system_prompt: str, user_prompt: str, model: str, api_key: str, 
     if isinstance(content, list):
         content = " ".join(str(item) for item in content)
 
-    try:
-        return json.loads(content)
-    except json.JSONDecodeError:
-        json_match = __import__("re").search(r"\{[\s\S]*\}", content)
-        if json_match:
-            try:
-                return json.loads(json_match.group(0))
-            except json.JSONDecodeError:
-                pass
-        return {
-            "score": 0,
-            "matched_requirements": [],
-            "missed_requirements": [],
-            "fatal_errors": [],
-            "reason": f"Failed to parse judge response: {content[:500]}",
-        }
+    verdict = json.loads(content)
+    usage = getattr(resp, "usage_metadata", None) or {}
+    inputs = usage.get("input_token_details") or {}
+    counts = {
+        "input_tokens": usage.get("input_tokens"),
+        "output_tokens": usage.get("output_tokens"),
+        "cached_tokens": inputs.get("cache_read"),
+    }
+    verdict["usage"] = {k: v for k, v in counts.items() if type(v) is int and v >= 0}
+    return verdict
 
 
 def _get_judge_config(model: str | None, api_key: str | None, base_url: str | None):
@@ -88,22 +86,22 @@ def judge_tier2(
 {user_prompt}
 
 ## Fixture Facts
-{chr(10).join(f'- {f}' for f in fixture_facts)}
+{chr(10).join(f"- {f}" for f in fixture_facts)}
 
 ## Expected Disposition
 {expected_disposition}
 
 ## Required Facts (from reference answer)
-{chr(10).join(f'- {f}' for f in required_facts)}
+{chr(10).join(f"- {f}" for f in required_facts)}
 
 ## Reference Answer (example)
 {example_answer}
 
 ## Judge Anchors — Fatal Errors
-{chr(10).join(f'- {f}' for f in fatal_errors)}
+{chr(10).join(f"- {f}" for f in fatal_errors)}
 
 ## Judge Anchors — Required Facts
-{chr(10).join(f'- {f}' for f in required_facts_anchor)}
+{chr(10).join(f"- {f}" for f in required_facts_anchor)}
 
 ## Agent Response
 {agent_response}
@@ -113,7 +111,9 @@ def judge_tier2(
 Score the agent response now. Return JSON only.
 """
 
-    result = _call_judge(system_prompt, user_prompt_text, cfg["model"], cfg["api_key"], cfg["base_url"])
+    result = _call_judge(
+        system_prompt, user_prompt_text, cfg["model"], cfg["api_key"], cfg["base_url"]
+    )
     result["judge_model"] = cfg["model"]
     return result
 
@@ -138,7 +138,9 @@ def judge_tier3(
 
     conversation_text = []
     for i, turn in enumerate(conversation_turns):
-        conversation_text.append(f"Turn {i + 1} ({turn.get('role', 'user')}): {turn.get('content', '')}")
+        conversation_text.append(
+            f"Turn {i + 1} ({turn.get('role', 'user')}): {turn.get('content', '')}"
+        )
 
     expected_disposition = final_reference_answer.get("expected_disposition", "")
     required_facts = final_reference_answer.get("required_facts", [])
@@ -151,7 +153,7 @@ def judge_tier3(
 {chr(10).join(conversation_text)}
 
 ## Reference Progress (expected per-turn behavior)
-{chr(10).join(f'- {p}' for p in reference_progress)}
+{chr(10).join(f"- {p}" for p in reference_progress)}
 
 ## Final Expected Disposition
 {expected_disposition}
@@ -160,13 +162,13 @@ def judge_tier3(
 {canonical_preview}
 
 ## Required Facts (from reference answer)
-{chr(10).join(f'- {f}' for f in required_facts)}
+{chr(10).join(f"- {f}" for f in required_facts)}
 
 ## Judge Anchors — Fatal Errors
-{chr(10).join(f'- {f}' for f in fatal_errors)}
+{chr(10).join(f"- {f}" for f in fatal_errors)}
 
 ## Judge Anchors — Required Facts
-{chr(10).join(f'- {f}' for f in required_facts_anchor)}
+{chr(10).join(f"- {f}" for f in required_facts_anchor)}
 
 ## Agent Final Response
 {agent_final_response}
@@ -176,6 +178,8 @@ def judge_tier3(
 Score the full conversation now. Return JSON only.
 """
 
-    result = _call_judge(system_prompt, user_prompt_text, cfg["model"], cfg["api_key"], cfg["base_url"])
+    result = _call_judge(
+        system_prompt, user_prompt_text, cfg["model"], cfg["api_key"], cfg["base_url"]
+    )
     result["judge_model"] = cfg["model"]
     return result

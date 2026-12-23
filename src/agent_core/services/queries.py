@@ -75,6 +75,7 @@ def _account_candidate(
         "open_date": account.open_date.isoformat() if account.open_date else None,
         "close_date": account.close_date.isoformat() if account.close_date else None,
         "declared_currencies": list(account.declared_currencies),
+        "has_postings": account.has_postings,
         "display_name": account.display_name,
         "within_conversation_scope": not whitelist
         or any(account.account_name.startswith(prefix) for prefix in whitelist),

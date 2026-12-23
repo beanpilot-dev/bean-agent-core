@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -58,6 +60,8 @@ class BenchmarkResult:
         self.case_results: list[CaseResult] = []
         self.judge_model = judge_model
         self.judge_prompt_version = "1.0"
+        self.planned_case_ids: list[str] = []
+        self.run_id = uuid.uuid4().hex
 
     def finalize(self, completed_at: datetime):
         self.completed_at = completed_at
@@ -77,10 +81,16 @@ class BenchmarkResult:
             total += cr.score
         self.tier_scores = tier_totals
         self.total_score = total
+        omitted = set(self.planned_case_ids) - {cr.case_id for cr in self.case_results}
+        self.global_invariant_violations = len(omitted) + sum(
+            len(cr.details.get("violations", [])) for cr in self.case_results
+        )
 
     def to_dict(self) -> dict:
         return {
             "benchmark_id": self.benchmark_id,
+            "run_id": self.run_id,
+            "planned_case_ids": self.planned_case_ids,
             "model_id": self.model_id,
             "model_version": self.model_version,
             "agent_core_commit": self.agent_core_commit,
@@ -108,6 +118,8 @@ class BenchmarkResult:
             started_at=started_dt,
             judge_model=data.get("judge_model", ""),
         )
+        result.run_id = data.get("run_id", result.run_id)
+        result.planned_case_ids = data.get("planned_case_ids", [])
         result.model_version = data.get("model_version", "")
         result.tier_scores = data.get("tier_scores", {})
         result.total_score = data.get("total_score", 0)
@@ -119,13 +131,15 @@ class BenchmarkResult:
             result.completed_at = datetime.fromisoformat(completed)
 
         for cr_data in data.get("case_results", []):
-            result.case_results.append(CaseResult(
-                case_id=cr_data["case_id"],
-                score=cr_data["score"],
-                max_score=cr_data["max_score"],
-                passed=cr_data.get("passed", True),
-                details=cr_data.get("details", {}),
-            ))
+            result.case_results.append(
+                CaseResult(
+                    case_id=cr_data["case_id"],
+                    score=cr_data["score"],
+                    max_score=cr_data["max_score"],
+                    passed=cr_data.get("passed", True),
+                    details=cr_data.get("details", {}),
+                )
+            )
 
         return result
 
@@ -151,16 +165,18 @@ def get_git_commit(path: Path) -> str:
 
 def save_result(result: BenchmarkResult, results_dir: Path) -> Path:
     """Save a benchmark result to the results directory."""
-    model_dir = results_dir / result.model_id
+    model_dir = results_dir / re.sub(r"[^-_a-zA-Z0-9.]", "_", result.model_id).strip(".")
     model_dir.mkdir(parents=True, exist_ok=True)
 
     ts = result.started_at.strftime("%Y%m%dT%H%M%SZ") if result.started_at else "unknown"
-    filename = f"{ts}.json"
+    filename = f"{ts}-{result.run_id}.json"
     filepath = model_dir / filename
 
-    with open(filepath, "w") as f:
+    temp = filepath.with_suffix(".tmp")
+    with open(temp, "w") as f:
         json.dump(result.to_dict(), f, indent=2, default=str)
 
+    os.replace(temp, filepath)
     return filepath
 
 

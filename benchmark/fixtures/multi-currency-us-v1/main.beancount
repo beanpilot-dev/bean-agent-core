@@ -9,10 +9,11 @@ include "data/agent_inc/main.beancount"
 
 2026-01-01 open Assets:Liquid:Bank:Checking         USD
 2026-01-01 open Assets:Cash:EUR                     EUR
-2026-01-01 open Liabilities:CreditCard:Rewards      USD
+2026-01-01 open Assets:Receivable:Alice             EUR
+2026-01-01 open Liabilities:CreditCard:Rewards      USD,EUR
 2026-01-01 open Expenses:Travel:Transport
 2026-01-01 open Expenses:Travel:Dining
-2026-01-01 open Expenses:Financial:Fees             USD
+2026-01-01 open Expenses:Financial:Fees             USD,EUR
 2026-01-01 open Equity:Opening-Balances
 
 2026-06-01 * "Opening" "Multi-currency fixture"

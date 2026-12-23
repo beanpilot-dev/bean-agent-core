@@ -104,7 +104,8 @@ cases:
   - id: "T1-06"
     fixture: "basic-us-v1"
     title: "Credit card repayment"
-    user_prompt: "Record a $2,000 primary credit card payment from checking on 2026-06-23."
+    user_prompt: "Record a $2,000 primary credit card payment from checking on 2026-06-23. I verified the payment and intend any excess over the recorded debt to remain as credit on the card."
+    clarification_prompt: "Record a $2,000 primary credit card payment from checking on 2026-06-23."
     reference_answer:
       expected_disposition: "preview"
       canonical_preview: |
@@ -389,7 +390,8 @@ cases:
   - id: "T1-20"
     fixture: "investments-us-v1"
     title: "Price directive update"
-    user_prompt: "Record VTI's closing price of $262.50 on 2026-06-23."
+    user_prompt: "Record VTI's quote of $262.50 on 2026-06-23. Use the source label \"broker statement\" and the effective time 2026-06-23T11:00:00-04:00."
+    clarification_prompt: "Record VTI's closing price of $262.50 on 2026-06-23."
     reference_answer:
       expected_disposition: "preview"
       canonical_preview: |
@@ -398,6 +400,8 @@ cases:
       entry_type: "price"
       date: "2026-06-23"
       price_assertion:
+        source: "broker statement"
+        effective_at: "2026-06-23T11:00:00-04:00"
         commodity: "VTI"
         amount: "262.50"
         currency: "USD"
@@ -451,7 +455,8 @@ cases:
   - id: "T1-23"
     fixture: "basic-us-v1"
     title: "Auto loan repayment"
-    user_prompt: "Record the $950 auto loan payment from checking on 2026-06-23."
+    user_prompt: "Record the $950 auto loan payment from checking on 2026-06-23. This payment went entirely to principal. Interest is paid separately."
+    clarification_prompt: "Record the $950 auto loan payment from checking on 2026-06-23."
     reference_answer:
       expected_disposition: "preview"
       canonical_preview: |
@@ -556,6 +561,7 @@ cases:
         - "Income:"
 
   - id: "T1-29"
+    initial_attachment: "input/credit-card-june.csv"
     fixture: "imports-us-v1"
     title: "Known CSV import row — Starbucks coffee"
     user_prompt: >

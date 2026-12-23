@@ -31,7 +31,7 @@ async def _chat(root, agent):
     lifecycle, git = _workspace(root)
     return [
         event
-        async for event in ChatOperationHandler(agent, lifecycle, git).run(
+        async for event in ChatOperationHandler(agent, lifecycle).run(
             workspace_path=str(root),
             repo_url="repo",
             token=None,
@@ -202,3 +202,15 @@ def test_populated_disconnected_month_stays_excluded(ledger_workspace: Path):
     with pytest.raises(ValueError, match="outside the active ledger"):
         ensure_sidecar(str(ledger_workspace))
     assert main.read_text() == disabled
+
+
+@pytest.mark.parametrize("count", [0, 2])
+async def test_requires_one_final_snapshot_before_completion(ledger_workspace, count):
+    async def stream(**kwargs):
+        for _ in range(count):
+            yield {"type": "history_snapshot", "messages": []}
+
+    events = await _chat(ledger_workspace, Mock(stream=stream))
+    assert events[-1]["type"] == "fatal"
+    assert "agent.run.completed" not in str(events)
+    assert not any(e.get("type") == "history_snapshot" for e in events)

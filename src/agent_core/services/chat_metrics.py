@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 class ChatWork:
     model_rounds: int = 0
     model_ns: int = 0
+    repeated_read_rounds: int = 0
     tool_results: int = 0
     tool_result_bytes: int = 0
     parse_count: int = 0
@@ -33,6 +34,7 @@ class ChatWork:
                 "agent_run_id": run_id if re.fullmatch(r"[0-9a-f]{32}", run_id or "") else None,
                 "outcome": outcome,
                 "model_rounds": self.model_rounds,
+                "repeated_read_rounds": self.repeated_read_rounds,
                 "model_ms": self.model_ns // 1_000_000,
                 "tool_results": self.tool_results,
                 "tool_result_bytes": self.tool_result_bytes,

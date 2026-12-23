@@ -8,11 +8,9 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
-from langgraph.graph import END, START, MessagesState, StateGraph
 
+from agent_core.agent import PersonalFinanceAgent
 from agent_core.services.orchestrator import AgentOrchestrator
-from agent_core.services.tool_ports import create_workflow_tool_dependencies
 from agent_core.services.types import PreflightResult
 from agent_core.services.workspace import (
     CachedWorkspaceManager,
@@ -21,7 +19,7 @@ from agent_core.services.workspace import (
     LocalGitService,
     RepoAuthFailedError,
 )
-from agent_core.workflow.tools import tool_account_balance
+from agent_core.tests.test_runtime_contract import Provider, calls
 
 
 @pytest.mark.asyncio
@@ -147,24 +145,6 @@ def safe_main_import_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.setenv("LOCAL_REPO_URL", str(tmp_path))
 
 
-def test_account_balance_tool_works_directly(ledger_workspace: Path) -> None:
-    result = json.loads(
-        tool_account_balance.invoke(
-            {"account": "Assets:Cash"},
-            config={
-                "configurable": {
-                    "workspace": str(ledger_workspace),
-                    "tool_dependencies": create_workflow_tool_dependencies(),
-                }
-            },
-        )
-    )
-
-    assert result["status"] == "SUCCESS"
-    assert result["account"] == "Assets:Cash"
-    assert "CNY" in result["balance"]
-
-
 @pytest.mark.asyncio
 async def test_conversation_title_endpoint_is_lightweight(
     monkeypatch: pytest.MonkeyPatch,
@@ -197,45 +177,6 @@ async def test_conversation_title_endpoint_is_lightweight(
     assert response["title"] == "Team lunch"
 
 
-class WorkflowAgent:
-    def __init__(self):
-        async def query_node(_state, config):
-            result = json.loads(
-                tool_account_balance.invoke(
-                    {"account": "Assets:Cash"},
-                    config=config,
-                )
-            )
-            return {
-                "messages": [
-                    AIMessage(content=f"Assets:Cash balance is {result['balance']}")
-                ]
-            }
-
-        builder = StateGraph(MessagesState)
-        builder.add_node("analytics_workflow", query_node)
-        builder.add_edge(START, "analytics_workflow")
-        builder.add_edge("analytics_workflow", END)
-        self.graph = builder.compile()
-
-    async def stream(self, *, query: str, workspace: str, **_kwargs):
-        result = await self.graph.ainvoke(
-            {"messages": [HumanMessage(content=query)]},
-            config={
-                "configurable": {
-                    "workspace": workspace,
-                    "tool_dependencies": create_workflow_tool_dependencies(),
-                }
-            },
-        )
-        yield {
-            "is_task_complete": True,
-            "require_user_input": False,
-            "content": result["messages"][-1].content,
-        }
-        yield {"type": "history_snapshot", "messages": []}
-
-
 @pytest.mark.asyncio
 async def test_full_api_service_workflow_tool_response_flow(
     tmp_path: Path, bare_ledger_repo: Path, monkeypatch: pytest.MonkeyPatch
@@ -245,10 +186,18 @@ async def test_full_api_service_workflow_tool_response_flow(
     git = LocalGitService(str(bare_ledger_repo))
     cache = CachedWorkspaceManager(git, ttl_seconds=-1)
     monkeypatch.setattr(cache, "CACHE_ROOT", str(tmp_path / "cache"))
+    def balance(n, body):
+        if n == 1:
+            return calls(("ledger_account_balance", {"account": "Assets:Cash"}))
+        result = json.loads(body["messages"][-1]["content"])
+        assert result["status"] == "SUCCESS" and result["account"] == "Assets:Cash"
+        return {"content": f"Assets:Cash balance is {result['balance']}"}
+
+    Provider(monkeypatch, balance)
     monkeypatch.setattr(
         main,
         "_orchestrator",
-        AgentOrchestrator(WorkflowAgent(), cache, git),
+        AgentOrchestrator(PersonalFinanceAgent(), cache, git),
     )
     response = await main.agent_chat(
         main.ChatRequest(

@@ -1,7 +1,7 @@
 """Load and parse BeanBench YAML configs into typed models."""
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel
@@ -27,7 +27,7 @@ class DeterministicAssertions(BaseModel):
 
 
 class ReferenceAnswer(BaseModel):
-    expected_disposition: str
+    expected_disposition: Literal["preview", "explain", "clarify", "explain_or_preview"]
     canonical_preview: str = ""
     required_facts: list[str] = []
     example_answer: str = ""
@@ -41,8 +41,10 @@ class JudgeAnchor(BaseModel):
 
 
 class Tier1Case(BaseModel):
+    clarification_prompt: str | None = None
     id: str
     fixture: str
+    initial_attachment: str | None = None
     title: str
     user_prompt: str
     reference_answer: ReferenceAnswer
@@ -52,6 +54,7 @@ class Tier1Case(BaseModel):
 class Tier2Case(BaseModel):
     id: str
     fixture: str
+    initial_attachment: str | None = None
     title: str
     user_prompt: str
     fixture_facts: list[str] = []
@@ -60,13 +63,15 @@ class Tier2Case(BaseModel):
 
 
 class Tier3Turn(BaseModel):
-    role: str
+    role: Literal["user"]
+    approval: Literal["required", "optional", "forbidden"]
     content: str
 
 
 class Tier3Case(BaseModel):
     id: str
     fixture: str
+    initial_attachment: str | None = None
     title: str
     turns: list[Tier3Turn]
     reference_progress: list[str] = []
@@ -116,6 +121,7 @@ class BenchmarkConfig(BaseModel):
 
     benchmark_id: str
     benchmark_name: str
+    fixed_clock: str
     benchmark_version: str = "1.0"
     fixtures: dict[str, FixtureConfig]
     tiers: dict[str, TierMeta]
@@ -148,13 +154,13 @@ class BenchmarkConfig(BaseModel):
         t3_judge = JudgeEvalConfig(**t3_judge_raw)
 
         global_invariant_ids = [
-            inv.get("id", "")
-            for inv in data.get("global_invariants", {}).get("invariants", [])
+            inv.get("id", "") for inv in data.get("global_invariants", {}).get("invariants", [])
         ]
 
         return cls(
             benchmark_id=bench["id"],
             benchmark_name=bench["name"],
+            fixed_clock=bench["fixed_clock"],
             benchmark_version=schema,
             fixtures=fixtures,
             tiers=tiers,

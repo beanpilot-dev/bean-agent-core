@@ -10,6 +10,7 @@ include "data/agent_inc/main.beancount"
 2026-01-01 open Expenses:Food:Coffee                USD
 2026-01-01 open Expenses:Transportation             USD
 2026-01-01 open Expenses:Shopping:Household         USD
+2026-01-01 open Expenses:Financial:CardFees         USD
 2026-01-01 open Equity:Opening-Balances
 
 2026-06-01 * "Opening" "Imports fixture"

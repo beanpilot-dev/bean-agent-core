@@ -1,6 +1,6 @@
 """Runtime-neutral tool execution gateway.
 
-The gateway keeps approval policy out of LangGraph, SSE, and SaaS persistence.
+The gateway keeps approval policy out of the conversational agent, SSE, and SaaS persistence.
 Model-visible mutation tools call prepare_* methods and receive one of three
 portable outcomes: completed, repairable_error, or approval_required. Trusted
 hosts call apply_approved_action after human approval; that method is not part

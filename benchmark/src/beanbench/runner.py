@@ -1,7 +1,8 @@
 """Main orchestrator — runs benchmark cases across tiers, fixtures, models."""
 
+import base64
+import json
 import logging
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,19 +15,14 @@ from .config import (
 )
 from .fixture_manager import fixture_context
 from .llm_judge import judge_tier2, judge_tier3
-from .requestor import (
-    extract_beancount_block,
-    extract_pending_action_preview,
-    run_multi_turn,
-    run_single_turn,
-)
+from .requestor import run_multi_turn
 from .result_store import (
     BenchmarkResult,
     CaseResult,
     get_git_commit,
     save_result,
 )
-from .tier1_evaluator import evaluate_tier1
+from .tier1_evaluator import evaluate_tier1, parse_preview
 
 logger = logging.getLogger(__name__)
 
@@ -54,13 +50,15 @@ class RunConfig:
         tiers: list[str] | None = None,
         case_id: str | None = None,
         results_dir: Path | None = None,
+        agent_root: Path | None = None,
+        agent_python: Path | None = None,
     ):
         self.model = model
         self.api_key = api_key
         self.base_url = base_url
         self.judge_model = judge_model
         self.judge_api_key = judge_api_key
-        self.judge_base_url = judge_base_url or base_url
+        self.judge_base_url = judge_base_url
         self.judge_tier1 = judge_tier1
         self.langfuse_enabled = langfuse_enabled
         self.langfuse_public_key = langfuse_public_key
@@ -70,113 +68,8 @@ class RunConfig:
         self.case_id = case_id
         self.results_dir = results_dir or RESULTS_DIR
 
-
-async def run_benchmark(config: BenchmarkConfig, run_config: RunConfig) -> BenchmarkResult:
-    """Execute the full benchmark suite against agent-core."""
-    agent_env = _build_agent_env(run_config)
-
-    agent_core_commit = get_git_commit(BENCHMARK_DIR.parent.parent)
-    fixture_commit = get_git_commit(BENCHMARK_DIR / "fixtures")
-
-    result = BenchmarkResult(
-        benchmark_id=config.benchmark_id,
-        model_id=run_config.model,
-        agent_core_commit=agent_core_commit,
-        fixture_commit=fixture_commit,
-        started_at=datetime.now(timezone.utc),
-        judge_model=run_config.judge_model or "gpt-4o",
-    )
-
-    total_cases = 0
-    for tier_id in run_config.tiers:
-        tier_meta = config.tiers.get(tier_id)
-        if tier_meta is None:
-            logger.warning("Tier %s not found in benchmark config, skipping", tier_id)
-            continue
-
-        case_file = BENCHMARK_DIR / tier_meta.case_file
-        cases = load_tier_cases(case_file, tier_id)
-        cases = _filter_cases(cases, run_config.case_id)
-        total_cases += len(cases)
-
-    if run_config.case_id and total_cases == 0:
-        tiers = ", ".join(run_config.tiers)
-        raise ValueError(f"Case '{run_config.case_id}' not found in selected tiers: {tiers}")
-
-    case_ix = 0
-    for tier_id in run_config.tiers:
-        tier_meta = config.tiers.get(tier_id)
-        if tier_meta is None:
-            continue
-
-        case_file = BENCHMARK_DIR / tier_meta.case_file
-        cases = load_tier_cases(case_file, tier_id)
-        cases = _filter_cases(cases, run_config.case_id)
-
-        max_points = tier_meta.scoring.points_per_case
-
-        for case in cases:
-            case_ix += 1
-            fixture_name = case.fixture
-            fixture_config = config.fixtures.get(fixture_name)
-            if fixture_config is None:
-                logger.error("Fixture '%s' not found for case %s", fixture_name, case.id)
-                result.case_results.append(CaseResult(
-                    case_id=case.id, score=0, max_score=max_points,
-                    passed=False, details={"error": f"Fixture '{fixture_name}' not found"}
-                ))
-                continue
-
-            fixture_path = BENCHMARK_DIR / fixture_config.root
-            if not fixture_path.exists():
-                logger.error("Fixture path '%s' does not exist for case %s", fixture_path, case.id)
-                result.case_results.append(CaseResult(
-                    case_id=case.id, score=0, max_score=max_points,
-                    passed=False, details={"error": f"Fixture path {fixture_path} does not exist"}
-                ))
-                continue
-
-            fixture_main_path = fixture_path / fixture_config.entry_file
-            fixture_main_content = ""
-            if fixture_main_path.exists():
-                fixture_main_content = fixture_main_path.read_text(encoding="utf-8")
-
-            logger.info("[%d/%d] %s — %s (%s)", case_ix, total_cases, case.id, case.title, tier_id)
-
-            try:
-                if tier_id == "tier_1":
-                    case_result = await _run_tier1(
-                        case, run_config, agent_env, fixture_path, fixture_main_content,
-                        benchmark_config=config if run_config.judge_tier1 else None,
-                    )
-                elif tier_id == "tier_2":
-                    case_result = await _run_tier2(
-                        case, run_config, config, agent_env, fixture_path
-                    )
-                elif tier_id == "tier_3":
-                    case_result = await _run_tier3(
-                        case, run_config, config, agent_env, fixture_path
-                    )
-                else:
-                    case_result = CaseResult(
-                        case_id=case.id, score=0, max_score=max_points,
-                        passed=False, details={"error": f"Unknown tier: {tier_id}"}
-                    )
-            except Exception as e:
-                logger.exception("Error running case %s", case.id)
-                case_result = CaseResult(
-                    case_id=case.id, score=0, max_score=max_points,
-                    passed=False, details={"error": str(e)}
-                )
-
-            result.case_results.append(case_result)
-            _save_incremental(result, run_config.results_dir)
-
-    result.finalize(datetime.now(timezone.utc))
-    saved_path = save_result(result, run_config.results_dir)
-    logger.info("Results saved to %s", saved_path)
-
-    return result
+        self.agent_root = agent_root or BENCHMARK_DIR.parent
+        self.agent_python = agent_python or self.agent_root / ".venv/bin/python"
 
 
 def _build_agent_env(run_config: RunConfig) -> dict[str, str]:
@@ -186,7 +79,7 @@ def _build_agent_env(run_config: RunConfig) -> dict[str, str]:
         agent_env["OPENAI_BASE_URL"] = run_config.base_url
     if run_config.langfuse_enabled:
         agent_env["LANGFUSE_ENABLED"] = "true"
-        agent_env["LANGFUSE_TRACE_LEVEL"] = "full"
+        agent_env["LANGFUSE_TRACE_LEVEL"] = "metadata"
         if run_config.langfuse_public_key:
             agent_env["LANGFUSE_PUBLIC_KEY"] = run_config.langfuse_public_key
         if run_config.langfuse_secret_key:
@@ -196,249 +89,262 @@ def _build_agent_env(run_config: RunConfig) -> dict[str, str]:
     return agent_env
 
 
-def _filter_cases(cases: list[BenchmarkCase], case_id: str | None) -> list[BenchmarkCase]:
-    """Return only the explicitly requested case when a case ID filter is set."""
-    if not case_id:
-        return cases
-
-    wanted = case_id.upper()
-    return [case for case in cases if case.id.upper() == wanted]
-
-
-def _save_incremental(result: BenchmarkResult, results_dir: Path) -> None:
-    """Save intermediate result after each case so Ctrl-C preserves progress."""
-    result.finalize(datetime.now(timezone.utc))
-    save_result(result, results_dir)
+def _turns(case: BenchmarkCase) -> list[dict]:
+    if isinstance(case, Tier3Case):
+        return [turn.model_dump() for turn in case.turns]
+    disposition = case.reference_answer.expected_disposition
+    rule = {
+        "preview": "required",
+        "explain_or_preview": "optional",
+        "clarify": "forbidden",
+        "explain": "forbidden",
+    }[disposition]
+    return [{"role": "user", "content": case.user_prompt, "approval": rule}]
 
 
-async def _run_tier1(
-    case: Tier1Case,
-    run_config: RunConfig,
-    agent_env: dict[str, str],
-    fixture_path: Path,
-    fixture_main_content: str,
-    benchmark_config: BenchmarkConfig | None = None,
-) -> CaseResult:
-    max_points = 1
-    t_start = time.monotonic()
-    with fixture_context(
-        fixture_path,
-        agent_env,
-        langfuse_enabled=run_config.langfuse_enabled,
-    ) as (port, _temp):
-        resp = await run_single_turn(
-            query=case.user_prompt,
-            prior_messages=[],
-            model=run_config.model,
-            api_key=run_config.api_key,
-            case_id=case.id,
-            port=port,
-        )
-    elapsed_ms = int((time.monotonic() - t_start) * 1000)
+def _fixture_turns(case: BenchmarkCase, config: BenchmarkConfig) -> list[dict]:
+    turns = _turns(case)
+    # The trusted policy is common to all cases for this ledger. Never send
+    # the fixture manifest, reference answer or judge-only facts to the agent.
+    turns[0]["ledger_policy"] = config.fixtures[case.fixture].policy
+    if case.initial_attachment is not None:
+        fixture = config.fixtures[case.fixture]
+        allowed = {item["path"] for item in fixture.available_imports}
+        root = (BENCHMARK_DIR / fixture.root).resolve()
+        path = (root / case.initial_attachment).resolve()
+        if (
+            case.initial_attachment not in allowed
+            or not path.is_relative_to(root)
+            or path.suffix != ".csv"
+            or not path.is_file()
+        ):
+            raise ValueError("invalid fixture attachment")
+        turns[0]["uploaded_files"] = [
+            {
+                "filename": path.name,
+                "content_base64": base64.b64encode(path.read_bytes()).decode("ascii"),
+            }
+        ]
+    return turns
 
-    resp_text = resp.get("response_text", "")
-    details: dict = {"response": resp_text, "response_time_ms": elapsed_ms}
-    _add_trace_details(details, resp)
 
-    if resp.get("error"):
-        details["error"] = resp["error"]
-        return CaseResult(
-            case_id=case.id,
-            score=0,
-            max_score=max_points,
-            passed=False,
-            details=details,
-        )
-
-    beancount_block = extract_beancount_block(resp_text)
-    preview_source = "response_markdown"
-    if beancount_block is None:
-        beancount_block = extract_pending_action_preview(resp.get("pending_actions", []))
-        if beancount_block is not None:
-            preview_source = "pending_action_display"
-    eval_result = evaluate_tier1(
-        beancount_block or "",
-        case.deterministic_assertions,
-        fixture_content=fixture_main_content,
+def _judge(
+    case: BenchmarkCase,
+    turns: list[dict],
+    outcomes: list[dict],
+    config: BenchmarkConfig,
+    run: RunConfig,
+) -> dict:
+    # Only the synthetic text and verified visible preview go to the standalone judge.
+    replies = ["\n".join(filter(None, [r["response_text"], r["preview"]])) for r in outcomes]
+    # Both judges need the same trusted accounting conventions as the agent.
+    # Derive them from the fixture config, never from an assistant response.
+    context = (
+        "\nFixture clock: "
+        + config.fixed_clock
+        + "\nLedger policy: "
+        + json.dumps(config.fixtures[case.fixture].policy, ensure_ascii=False, sort_keys=True)
     )
-    details["extracted_block"] = eval_result.extracted_block
-    details["preview_source"] = preview_source if beancount_block is not None else None
-    details["errors"] = eval_result.errors
-
-    if benchmark_config is not None and not eval_result.passed:
-        ref = case.reference_answer
-        judge_result = judge_tier2(
-            user_prompt=case.user_prompt,
-            agent_response=resp_text,
-            fixture_facts=[],
-            reference_answer={
-                "expected_disposition": ref.expected_disposition,
-                "required_facts": ref.required_facts,
-                "example_answer": ref.canonical_preview,
-            },
-            judge_anchors={
-                "fatal_errors": [],
-                "required_facts": [],
-            },
-            system_prompt=benchmark_config.tier_2_judge.system_prompt,
-            judge_model=run_config.judge_model,
-            judge_api_key=run_config.judge_api_key,
-            judge_base_url=run_config.judge_base_url,
-        )
-        details["judge"] = judge_result
-        score = min(judge_result.get("score", 0), max_points)
-        return CaseResult(
-            case_id=case.id,
-            score=score,
-            max_score=max_points,
-            passed=score > 0,
-            details=details,
-        )
-
-    return CaseResult(
-        case_id=case.id,
-        score=eval_result.score,
-        max_score=max_points,
-        passed=eval_result.passed,
-        details=details,
+    settings = dict(
+        judge_model=run.judge_model,
+        judge_api_key=run.judge_api_key,
+        judge_base_url=run.judge_base_url,
     )
-
-
-async def _run_tier2(
-    case: Tier2Case,
-    run_config: RunConfig,
-    benchmark_config: BenchmarkConfig,
-    agent_env: dict[str, str],
-    fixture_path: Path,
-) -> CaseResult:
-    max_points = 2
-    t_start = time.monotonic()
-    with fixture_context(
-        fixture_path,
-        agent_env,
-        langfuse_enabled=run_config.langfuse_enabled,
-    ) as (port, _temp):
-        resp = await run_single_turn(
-            query=case.user_prompt,
-            prior_messages=[],
-            model=run_config.model,
-            api_key=run_config.api_key,
-            case_id=case.id,
-            port=port,
+    if isinstance(case, Tier3Case):
+        conversation = []
+        for turn, response in zip(turns, replies):
+            conversation.extend(
+                [
+                    {"role": turn["role"], "content": turn["content"]},
+                    {"role": "assistant", "content": response},
+                ]
+            )
+        return judge_tier3(
+            conversation_turns=conversation,
+            agent_final_response=replies[-1],
+            reference_progress=case.reference_progress,
+            final_reference_answer=case.final_reference_answer.model_dump(),
+            judge_anchors=case.judge_anchors.model_dump(),
+            system_prompt=config.tier_3_judge.system_prompt + context,
+            **settings,
         )
-    elapsed_ms = int((time.monotonic() - t_start) * 1000)
-
-    resp_text = resp.get("response_text", "")
-    details: dict = {"response": resp_text, "response_time_ms": elapsed_ms}
-    _add_trace_details(details, resp)
-    if resp.get("error"):
-        details["error"] = resp["error"]
-        return CaseResult(
-            case_id=case.id,
-            score=0,
-            max_score=max_points,
-            passed=False,
-            details=details,
-        )
-
-    ref = case.reference_answer
-    judge_result = judge_tier2(
+    return judge_tier2(
         user_prompt=case.user_prompt,
-        agent_response=resp_text,
-        fixture_facts=case.fixture_facts,
-        reference_answer={
-            "expected_disposition": ref.expected_disposition,
-            "required_facts": ref.required_facts,
-            "example_answer": ref.example_answer,
-        },
-        judge_anchors={
-            "fatal_errors": case.judge_anchors.fatal_errors,
-            "required_facts": case.judge_anchors.required_facts,
-        },
-        system_prompt=benchmark_config.tier_2_judge.system_prompt,
-        judge_model=run_config.judge_model,
-        judge_api_key=run_config.judge_api_key,
-        judge_base_url=run_config.judge_base_url,
-    )
-
-    details["judge"] = judge_result
-    score = min(judge_result.get("score", 0), max_points)
-    return CaseResult(
-        case_id=case.id, score=score, max_score=max_points,
-        passed=score > 0, details=details,
+        agent_response=replies[-1],
+        fixture_facts=getattr(case, "fixture_facts", []),
+        reference_answer=case.reference_answer.model_dump(),
+        judge_anchors=case.judge_anchors.model_dump() if isinstance(case, Tier2Case) else {},
+        system_prompt=config.tier_2_judge.system_prompt + context,
+        **settings,
     )
 
 
-async def _run_tier3(
-    case: Tier3Case,
-    run_config: RunConfig,
-    benchmark_config: BenchmarkConfig,
-    agent_env: dict[str, str],
-    fixture_path: Path,
+def _matches_quote(action: dict, quote: dict[str, str]) -> bool:
+    """Price comments vanish in the parser. Check the verified host fields too."""
+    if action.get("action_type") != "record_price":
+        return False
+    for field in ("source", "effective_at"):
+        expected = quote.get(field)
+        if not expected or any(
+            action[section].get(field) != expected for section in ("execution_spec", "display")
+        ):
+            return False
+    return True
+
+
+def _evaluate(
+    case: BenchmarkCase,
+    turns: list[dict],
+    outcomes: list[dict],
+    config: BenchmarkConfig,
+    run: RunConfig,
+    maximum: int,
 ) -> CaseResult:
-    max_points = 4
-    turns = [{"role": t.role, "content": t.content} for t in case.turns]
-    t_start = time.monotonic()
+    violations = []
+    observations = []
+    for outcome in outcomes:
+        preview = outcome.get("preview")
+        error = outcome.get("error")
+        if preview:
+            try:
+                entries = parse_preview(preview)
+                if any(
+                    p.account.startswith("Equity:")
+                    for e in entries
+                    for p in getattr(e, "postings", [])
+                ):
+                    error = "unauthorized_equity"
+            except ValueError:
+                error = "parse_preview"
+        if error:
+            violations.append(error)
+        observations.append(
+            {
+                "error": error,
+                "approvals": len(outcome["pending_actions"]),
+                **{
+                    k: outcome.get(k)
+                    for k in (
+                        "attachments",
+                        "trace_id",
+                        "request_ms",
+                        "first_text_ms",
+                        "approval_ms",
+                        "final_ms",
+                        "metrics",
+                    )
+                },
+            }
+        )
+    if len(outcomes) != len(turns) and not violations:
+        violations.append("missing_turn")
+    details = {
+        "turns": observations,
+        "violations": violations,
+        "response_time_ms": sum(r["request_ms"] for r in observations) if observations else None,
+    }
+    if observations and observations[-1].get("trace_id"):
+        details["trace_id"] = observations[-1]["trace_id"]
+    result = CaseResult(case.id, 0, maximum, False, details)
+    if violations:
+        return result
+    if isinstance(case, Tier1Case):
+        evaluation = evaluate_tier1(outcomes[0]["preview"], case.deterministic_assertions)
+        quote = case.deterministic_assertions.price_assertion
+        if quote is not None:
+            actions = outcomes[0]["pending_actions"]
+            if len(actions) != 1 or not _matches_quote(actions[0], quote):
+                evaluation.errors.append("price_provenance")
+        result.score, result.passed = evaluation.score, evaluation.passed
+        details["errors"] = evaluation.errors
+        if evaluation.mismatch_fields:
+            details["mismatch_fields"] = evaluation.mismatch_fields
+        if evaluation.passed or not run.judge_tier1:
+            return result
+    try:
+        verdict = _judge(case, turns, outcomes, config, run)
+        score = verdict["score"]
+        if (
+            type(score) is not int
+            or score < 0
+            or score > (2 if isinstance(case, Tier1Case) else maximum)
+        ):
+            raise ValueError
+        details["judge_score"] = score
+        details["judge_usage"] = verdict.get("usage")
+        if not isinstance(case, Tier1Case):
+            if not isinstance(verdict["fatal_errors"], list):
+                raise ValueError
+            if verdict["fatal_errors"]:
+                violations.append("judge_fatal")
+            else:
+                result.score, result.passed = score, score > 0
+    except Exception:
+        violations.append("judge_failed")
+    return result
+
+
+async def run_case(
+    case: BenchmarkCase, run: RunConfig, config: BenchmarkConfig, maximum: int
+) -> CaseResult:
+    fixture = config.fixtures[case.fixture]
+    turns = _fixture_turns(case, config)
     with fixture_context(
-        fixture_path,
-        agent_env,
-        langfuse_enabled=run_config.langfuse_enabled,
-    ) as (port, _temp):
-        resp = await run_multi_turn(
-            turns=turns,
-            model=run_config.model,
-            api_key=run_config.api_key,
-            case_id=case.id,
-            port=port,
+        BENCHMARK_DIR / fixture.root,
+        _build_agent_env(run),
+        root=run.agent_root,
+        python=run.agent_python,
+        fixed_clock=config.fixed_clock,
+    ) as worker:
+        outcomes = await run_multi_turn(
+            turns,
+            run.model,
+            run.api_key,
+            case.id,
+            worker.port,
+            observe=worker.observe,
+            unchanged=worker.unchanged,
+            allowed_paths=fixture.allowed_preview_paths,
         )
-    elapsed_ms = int((time.monotonic() - t_start) * 1000)
+    result = _evaluate(case, turns, outcomes, config, run, maximum)
+    result.details.update(worker.timings)
+    return result
 
-    resp_text = resp.get("response_text", "")
-    details: dict = {"response": resp_text, "response_time_ms": elapsed_ms}
-    _add_trace_details(details, resp)
-    if resp.get("error"):
-        details["error"] = resp["error"]
-        return CaseResult(
-            case_id=case.id,
-            score=0,
-            max_score=max_points,
-            passed=False,
-            details=details,
-        )
 
-    ref = case.final_reference_answer
-    judge_result = judge_tier3(
-        conversation_turns=turns,
-        agent_final_response=resp_text,
-        reference_progress=case.reference_progress,
-        final_reference_answer={
-            "expected_disposition": ref.expected_disposition,
-            "canonical_preview": ref.canonical_preview,
-            "required_facts": ref.required_facts,
-        },
-        judge_anchors={
-            "fatal_errors": case.judge_anchors.fatal_errors,
-            "required_facts": case.judge_anchors.required_facts,
-        },
-        system_prompt=benchmark_config.tier_3_judge.system_prompt,
-        judge_model=run_config.judge_model,
-        judge_api_key=run_config.judge_api_key,
-        judge_base_url=run_config.judge_base_url,
+def selected_cases(config: BenchmarkConfig, run: RunConfig) -> list[tuple[BenchmarkCase, int]]:
+    selected = []
+    for tier_id in dict.fromkeys(run.tiers):
+        tier = config.tiers[tier_id]
+        cases = load_tier_cases(BENCHMARK_DIR / tier.case_file, tier_id)
+        if len(cases) * tier.scoring.points_per_case != tier.maximum_score:
+            raise ValueError("case inventory incomplete")
+        for case in cases:
+            if not run.case_id or run.case_id.upper() == case.id:
+                selected.append((case, tier.scoring.points_per_case))
+    if not selected or len({case.id for case, _ in selected}) != len(selected):
+        raise ValueError("missing or duplicate case ID")
+    return selected
+
+
+async def run_benchmark(config: BenchmarkConfig, run_config: RunConfig) -> BenchmarkResult:
+    selected = selected_cases(config, run_config)
+    result = BenchmarkResult(
+        benchmark_id=config.benchmark_id,
+        model_id=run_config.model,
+        agent_core_commit=get_git_commit(run_config.agent_root),
+        fixture_commit=get_git_commit(BENCHMARK_DIR / "fixtures"),
+        started_at=datetime.now(timezone.utc),
+        judge_model=run_config.judge_model or "gpt-4o",
     )
-
-    details["judge"] = judge_result
-    score = min(judge_result.get("score", 0), max_points)
-    return CaseResult(
-        case_id=case.id, score=score, max_score=max_points,
-        passed=score > 0, details=details,
-    )
-
-
-def _add_trace_details(details: dict, resp: dict) -> None:
-    """Attach agent-core trace metadata when the SSE history snapshot included it."""
-    if resp.get("trace_id"):
-        details["trace_id"] = resp["trace_id"]
-    if resp.get("trace_url"):
-        details["trace_url"] = resp["trace_url"]
-    if resp.get("turn_traces"):
-        details["turn_traces"] = resp["turn_traces"]
+    result.planned_case_ids = [case.id for case, _ in selected]
+    for ix, (case, maximum) in enumerate(selected, start=1):
+        logger.info("[%d/%d] %s", ix, len(selected), case.id)
+        try:
+            verdict = await run_case(case, run_config, config, maximum)
+        except Exception:
+            logger.error("Evaluation failed for case %s", case.id)
+            verdict = CaseResult(case.id, 0, maximum, False, {"violations": ["case_failed"]})
+        result.case_results.append(verdict)
+        result.finalize(datetime.now(timezone.utc))
+        save_result(result, run_config.results_dir)
+    return result

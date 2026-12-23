@@ -1,89 +1,87 @@
-"""Separate the model's tool result from the host's approval contract."""
+"""Pause only after a trusted preparation has produced a verified host artifact."""
 
-import json
+import re
 from dataclasses import asdict
 from typing import Any
 
-from langchain_core.messages import ToolMessage
+from pydantic_ai import ApprovalRequired, RunContext
 
-from agent_core.services.types import ApprovalRequired, ServiceResult, ToolApprovalRequired
+from agent_core.services.mutations.batches import check_independent_batch
+from agent_core.services.types import (
+    ApprovalRequired as PendingApproval,
+)
+from agent_core.services.types import (
+    InvariantViolation,
+    ServiceResult,
+    ToolApprovalRequired,
+    ToolRepairableError,
+    ValidationFailed,
+)
 
-ToolResponse = tuple[str, dict[str, Any] | None]
+from .turn import Turn
+
+# Only fixed remediation text crosses back to the model. Gateway diagnostics
+# can contain raw draft text, repository paths or the entire account list.
+_REPAIR_HINTS = {
+    "syntax_error": (
+        'Use YYYY-MM-DD * "Payee" "Narration" or YYYY-MM-DD * "Narration". '
+        'Quote each string separately with ASCII double quotes. Put tags after the quotes. '
+        'Use a new indented line per posting, exact account, signed number then currency.'
+    ),
+    "transaction_not_balanced": (
+        "Check posting signs, units, costs and prices. Do not add a balancing account."
+    ),
+    "balance_assertion_failed": "Check date and cutoff. Do not alter an existing assertion.",
+    "ACCOUNT_WHITELIST": "Use ledger_find_accounts for exact existing names. Never invent one.",
+    "CONVERSATION_SCOPE": "Use accounts within the allowed prefixes only.",
+    "MISSING_INPUT": "Provide the complete inline transactions_text.",
+}
 
 
-def mutation_response(result: ServiceResult) -> ToolResponse:
-    """LangChain content_and_artifact keeps the sealed plan off the model wire."""
-    if isinstance(result, ApprovalRequired):
+def repair_guidance(result: ServiceResult) -> dict[str, Any]:
+    """Return a short corrective code without echoing ledger or exception details."""
+    if isinstance(result, ToolRepairableError):
+        kind, code = result.error_type, result.message
+    elif isinstance(result, (InvariantViolation, ValidationFailed)):
+        kind = result.status
+        code = result.invariant if isinstance(result, InvariantViolation) else result.error
+    else:
+        # Infrastructure failures and unexpected successful writes are terminal.
+        raise ValueError("Unexpected preparation result")
+    if kind not in {"VALIDATION_FAILED", "INVARIANT_VIOLATION"}:
+        raise ValueError("Unknown preparation failure")
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,80}", code):
+        code = kind
+    return {
+        "status": "repairable_error",
+        "error_type": kind,
+        "error": code,
+        "remediation": _REPAIR_HINTS.get(
+            code, "Correct the input and retry, or ask for clarification."
+        ),
+    }
+
+
+def prepared(ctx: RunContext[Turn], result: ServiceResult) -> dict[str, Any]:
+    """Only the direct return value of the current gateway call can enter this map."""
+    if isinstance(result, PendingApproval):
         action = asdict(result)
     elif isinstance(result, ToolApprovalRequired):
         action = result.pending_action
     else:
-        return json.dumps(asdict(result), ensure_ascii=False), None
+        return repair_guidance(result)
 
-    if action.get("status") != "PENDING_ACTION":
-        raise ValueError("Missing approval contract")
-    summary: dict[str, Any] = {
-        "status": "approval_required",
-        "action_type": result.action_type,
-        "validation": result.validation.get("status"),
-        "requires_elevated_review": result.policy.get("requires_elevated_review") is True,
-        "on_confirmation": "Apply the reviewed changes and publish through Git.",
-    }
-    for key in ("operation_count", "transaction_count", "account_closure_count"):
-        if isinstance(result.validation.get(key), int):
-            summary[key] = result.validation[key]
-    return json.dumps(summary), action
-
-
-def pending_actions(result: dict[str, Any]) -> list[dict[str, Any]]:
-    """Collect host artifacts in tool-call order, accepting older gateway results."""
-    actions: list[dict[str, Any]] = []
-    for message in result.get("messages", []):
-        if not isinstance(message, ToolMessage):
-            continue
-        if message.artifact is not None:
-            action = message.artifact
-            if not isinstance(action, dict) or action.get("status") != "PENDING_ACTION":
-                raise ValueError("Invalid approval artifact")
-            actions.append(action)
-            continue
-        # Legacy integrations return the canonical payload in a JSON text block.
-        for payload in _tool_payloads(message.content):
-            action = _pending_action_from_payload(payload)
-            if action is not None:
-                actions.append(action)
-            elif payload.get("status") == "approval_required":
-                raise ValueError("Missing approval artifact")
-    return actions
-
-
-def _decode_tool_payload(payload: Any) -> dict[str, Any] | None:
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except json.JSONDecodeError:
-            return None
-    return payload if isinstance(payload, dict) else None
-
-
-def _tool_payloads(content: Any) -> list[dict[str, Any]]:
-    """Decode JSON tool results across LangChain's supported content shapes."""
-    parts = content if isinstance(content, list) else [content]
-    payloads: list[dict[str, Any]] = []
-    for part in parts:
-        if isinstance(part, dict) and "status" not in part and "text" in part:
-            part = part["text"]
-        payload = _decode_tool_payload(part)
-        if payload is not None:
-            payloads.append(payload)
-    return payloads
-
-
-def _pending_action_from_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
-    if payload.get("status") == "PENDING_ACTION":
-        return payload
-    if payload.get("status") == "approval_required":
-        pending_action = payload.get("pending_action")
-        if isinstance(pending_action, dict) and pending_action.get("status") == "PENDING_ACTION":
-            return pending_action
-    return None
+    call = ctx.tool_call_id
+    if not call or call in ctx.deps.actions or ctx.tool_call_approved:
+        raise ValueError("Missing or duplicate approval call")
+    if (
+        action.get("status") != "PENDING_ACTION"
+        or action.get("action_type") != result.action_type
+        or not action.get("pending_action_id")
+        or action.get("validation", {}).get("status") != "validated"
+        or action.get("policy", {}).get("requires_approval") is not True
+        or check_independent_batch([action], ctx.deps.ledger_config)
+    ):
+        raise ValueError("Invalid prepared approval")
+    ctx.deps.actions[call] = action
+    raise ApprovalRequired()

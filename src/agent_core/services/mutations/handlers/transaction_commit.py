@@ -2,6 +2,9 @@
 
 from typing import Any
 
+from beancount.core.data import Transaction
+from beancount.parser import parser
+
 from ...beancount import is_valid_account_name
 from ...queries import LedgerQueryService
 from ...types import InvariantViolation, LedgerConfig
@@ -9,6 +12,20 @@ from ..facts import capture_account_state_fact
 from ..planners import MutationPlanner
 from ..plans import MutationOperation
 from .contracts import PreparedMutation
+
+
+def has_expense_reclassification(drafts: list[str]) -> bool:
+    """Inspect draft directives only, including individual rows inside mixed imports."""
+    for draft in drafts:
+        if draft.count("Expenses:") < 2:
+            continue
+        entries, _, _ = parser.parse_string(draft)
+        for entry in entries:
+            if isinstance(entry, Transaction):
+                accounts = {posting.account for posting in entry.postings}
+                if len(accounts) > 1 and all(a.startswith("Expenses:") for a in accounts):
+                    return True
+    return False
 
 
 def extract_posting_accounts(transaction_text: str) -> list[str]:

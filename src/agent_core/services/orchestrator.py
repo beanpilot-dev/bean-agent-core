@@ -56,7 +56,7 @@ class AgentOrchestrator:
             git_service,
             workspace_factory=lambda prefix: tempfile.mkdtemp(prefix=prefix),
         )
-        self._chat = ChatOperationHandler(agent, lifecycle, git_service)
+        self._chat = ChatOperationHandler(agent, lifecycle)
         self._ledger_reads = LedgerReadOperationHandler(lifecycle)
         self._pending_actions = PendingActionOperationHandler(lifecycle, git_service)
         self._cache_warmup = CacheWarmupOperationHandler(lifecycle)

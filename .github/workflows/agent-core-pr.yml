@@ -12,6 +12,7 @@ on:
     paths:
       - "src/**"
       - "tests/**"
+      - "benchmark/**"
       - "uv.lock"
       - "pyproject.toml"
       - "Dockerfile"
@@ -52,6 +53,7 @@ jobs:
             -w /workspace \
             python:3.13-slim \
             sh -lc '
+              set -eu
               apt-get update
               apt-get install -y --no-install-recommends git
               rm -rf /var/lib/apt/lists/*
@@ -60,6 +62,10 @@ jobs:
               uv sync --locked --extra dev
               uv run ruff check src
               uv run pytest
+              cd benchmark
+              python -m venv /tmp/judge
+              uv pip install --python /tmp/judge/bin/python -e . pytest
+              BEANBENCH_TEST_PYTHON=/tmp/.venv/bin/python /tmp/judge/bin/python -m pytest tests
             '
 
       - name: Build Docker image

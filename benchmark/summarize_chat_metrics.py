@@ -8,6 +8,7 @@ from collections.abc import Iterable
 _FIELDS = {
     "chat.work": (
         "model_rounds",
+        "repeated_read_rounds",
         "model_ms",
         "tool_results",
         "tool_result_bytes",

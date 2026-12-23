@@ -1,7 +1,7 @@
 # ruff: noqa: E501
 """Private, deterministic ledger-runtime protocol.
 
-This module is intentionally independent from LangGraph and model providers.
+This module is intentionally independent of the conversational agent and model providers.
 The public MCP adapter can dispatch bounded domain commands here without
 turning the execution plane into an agent host.
 """

@@ -1,8 +1,8 @@
-"""Narrow service ports consumed by the LangGraph tool layer.
+"""Narrow service ports consumed by the conversation tools.
 
 The workflow owns only LLM-facing schemas. Concrete Beancount, filesystem,
 network, and approval implementations are composed per request behind these
-protocols and injected through ``RunnableConfig``.
+protocols and injected through the request-scoped turn.
 """
 
 from dataclasses import dataclass, field

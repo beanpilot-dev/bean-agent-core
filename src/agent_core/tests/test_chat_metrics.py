@@ -1,4 +1,4 @@
-"""Metadata-only performance budgets using a real graph and disposable ledgers."""
+"""Metadata-only performance budgets using a real SDK loop and disposable ledgers."""
 
 import asyncio
 import json
@@ -7,13 +7,13 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from agent_core.agent import PersonalFinanceAgent, _single_agent_node
+from agent_core.agent import PersonalFinanceAgent
 from agent_core.services.chat_metrics import current_work, measure_chat, model_round
 from agent_core.services.orchestrator import AgentOrchestrator
 from agent_core.services.timing import stage_timer
-from agent_core.tests.test_approval_artifacts import ScriptedModel
+from agent_core.tests.test_runtime_contract import Provider
+from agent_core.tests.test_runtime_contract import calls as tool_calls
 
 RUN = "f" * 32
 
@@ -53,8 +53,13 @@ async def test_graph_work_budget(
                 "id": "batch",
             }
         ]
-    model = ScriptedModel(calls)
-    monkeypatch.setattr("agent_core.agent.ChatOpenAI", lambda **_: model)
+
+    def reply(n, body):
+        if n == 1:
+            return tool_calls(*[(c["name"], c["args"]) for c in calls])
+        return {"content": "done"}
+
+    provider = Provider(monkeypatch, reply)
     host = AgentOrchestrator(PersonalFinanceAgent(), Mock(), Mock())
     stream = host.run(
         workspace_path=str(ledger_workspace),
@@ -76,12 +81,15 @@ async def test_graph_work_budget(
     assert "private" not in json.dumps(record)
     assert record["agent_run_id"] == RUN
     assert record["outcome"] == "completed"
-    assert record["model_rounds"] == 2
+    assert record["model_rounds"] == (1 if bulk else 2)
+    assert record["repeated_read_rounds"] == 0
     assert record["parse_count"] == (2 if bulk else 1)
     assert record["tool_results"] == len(calls)
-    size = sum(len(str(m.content).encode()) for m in model.results)
+    size = sum(
+        len(m["content"].encode()) for m in provider.sent[-1]["messages"] if m["role"] == "tool"
+    )
     assert record["tool_result_bytes"] == size
-    assert 0 < size < (400 if bulk else 4096)
+    assert size == 0 if bulk else 0 < size < 4096
     assert current_work.get() is None
 
 
@@ -113,43 +121,23 @@ async def test_isolation_failure_and_early_close(caplog: pytest.LogCaptureFixtur
     assert "private" not in json.dumps(records)
 
 
-async def test_empty_stream_retry_and_replayed_tool_history(caplog: pytest.LogCaptureFixture):
+async def test_empty_initial_stream_retry(caplog, monkeypatch):
     caplog.set_level(logging.INFO, logger="agent_core.services.chat_metrics")
-
-    class Model:
-        async def astream(self, *args, **kwargs):
-            for chunk in ():
-                yield chunk
-
-        async def ainvoke(self, *args, **kwargs):
-            return AIMessage(content="private-result")
+    provider = Provider(monkeypatch, lambda n, _: {} if n == 1 else {"content": "done"})
 
     async def attempt():
         with stage_timer("worker_wait"):
             await asyncio.sleep(0.003)
-        await _single_agent_node(
-            {
-                "preferred_language": "auto",
-                "messages": [
-                    ToolMessage(content="old", tool_call_id="old"),
-                    HumanMessage(content="private-prompt"),
-                    ToolMessage(content="新", tool_call_id="new", artifact={"private": True}),
-                ],
-            },
-            {"configurable": {"single_loop_llm": Model()}},
-        )
-        raise RuntimeError("private-failure")
-        yield {}
+        async for event in PersonalFinanceAgent().stream("query", [], api_key="dummy"):
+            yield event
 
-    with pytest.raises(RuntimeError):
-        await anext(measure_chat(attempt(), RUN))
+    events = [e async for e in measure_chat(attempt(), RUN)]
+    assert events[-1]["type"] == "history_snapshot"
+    assert [bool(r.get("stream")) for r in provider.sent] == [True, False]
     (record,) = reports(caplog)
-    assert record["outcome"] == "failed"
     assert record["model_rounds"] == 2
-    assert record["tool_result_bytes"] == 3
-    assert record["tool_results"] == 1
+    assert record["tool_results"] == record["tool_result_bytes"] == 0
     assert int(str(record["worker_wait_ms"])) >= 2
-    assert "private" not in json.dumps(record)
 
 
 def test_report_has_separate_outcomes_and_omits_missing_or_private_values():
@@ -163,6 +151,7 @@ def test_report_has_separate_outcomes_and_omits_missing_or_private_values():
         '{"event":"chat.delivery","outcome":"succeeded","first_text_ms":0}',
         '{"event":"chat.delivery","outcome":"succeeded","first_text_ms":95,"query":"private"}',
         '{"event":"chat.delivery","outcome":"failed","duration_ms":7}',
+        '{"event":"chat.work","outcome":"completed","repeated_read_rounds":1}',
         '{"event":"chat.work","outcome":"private","model_rounds":3}',
         '{"event":"chat.work","outcome":"completed","model_rounds":true}',
         "not json",
@@ -175,7 +164,10 @@ def test_report_has_separate_outcomes_and_omits_missing_or_private_values():
         check=True,
     )
     assert json.loads(proc.stdout) == {
-        "chat.work.completed": {"model_rounds": {"n": 1, "p50": 2, "p95": 2}},
+        "chat.work.completed": {
+            "model_rounds": {"n": 1, "p50": 2, "p95": 2},
+            "repeated_read_rounds": {"n": 1, "p50": 1, "p95": 1},
+        },
         "chat.delivery.succeeded": {"first_text_ms": {"n": 2, "p50": 0, "p95": 95}},
         "chat.delivery.failed": {"duration_ms": {"n": 1, "p50": 7, "p95": 7}},
     }

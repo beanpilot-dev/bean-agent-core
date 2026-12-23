@@ -1,26 +1,186 @@
-from beanbench.requestor import (
-    extract_beancount_block,
-    extract_pending_action_preview,
+"""Protocol negatives use the same parser as the production benchmark runner."""
+
+import asyncio
+import json
+import time
+
+import pytest
+from beanbench.evidence import EvidenceError, digest, verify_approvals
+from beanbench.requestor import _build_chat_payload, _read_stream
+
+PATHS = ["data/agent_inc/2026-06.beancount"]
+QUERY = "same"
+HISTORY = [{"role": "user", "content": QUERY}, {"role": "assistant", "content": "final"}]
+SNAP = {"type": "history_snapshot", "run_id": "id", "messages": HISTORY * 2}
+
+
+def read(*events, prior=HISTORY):
+    async def lines():
+        for event in events:
+            yield "data: " + (event if isinstance(event, str) else json.dumps(event))
+            yield ""
+
+    payload = {"agent_run_id": "id", "query": QUERY, "messages": prior}
+    result = {"pending_actions": []}
+    asyncio.run(_read_stream(lines(), payload, time.monotonic(), result))
+    return result
+
+
+def test_trigger_may_repeat_and_snapshot_is_authoritative():
+    result = read({"content": "fi"}, {"content": "final"}, SNAP, "[DONE]")
+    assert result["response_text"] == "final"
+    a, b = (_build_chat_payload("q", [], "model", "dummy", "case") for _ in range(2))
+    assert a["conversation"] == b["conversation"]
+    assert a["request_id"] != b["request_id"] and a["agent_run_id"] != b["agent_run_id"]
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        ["{", SNAP, "[DONE]"],
+        [SNAP],
+        ["[DONE]"],
+        [SNAP, SNAP, "[DONE]"],
+        [SNAP, "[DONE]", "[DONE]"],
+        [SNAP, {"type": "activity"}, "[DONE]"],
+        [{"type": "fatal"}, SNAP, "[DONE]"],
+        [{**SNAP, "run_id": "stale"}, "[DONE]"],
+        [{**SNAP, "messages": HISTORY}, "[DONE]"],
+        [{**SNAP, "messages": HISTORY * 2 + [HISTORY[0]]}, "[DONE]"],
+        [
+            {**SNAP, "messages": HISTORY + [HISTORY[0], {"role": "assistant", "content": ""}]},
+            "[DONE]",
+        ],
+        [{"type": "approval_required"}, SNAP, "[DONE]"],
+        [{"content": "text", "pending_action": {}}, SNAP, "[DONE]"],
+        [{"require_user_input": True, "content": "hold"}, SNAP, "[DONE]"],
+    ],
 )
-
-TRANSACTION = '''2026-06-23 * "Trader Joe's" "groceries"
-  Expenses:Food:Groceries          75.50 USD
-  Liabilities:CreditCard:Primary  -75.50 USD'''
-
-
-def test_pending_action_display_diff_is_a_preview_fallback() -> None:
-    actions = [{"display": {"kind": "transaction_preview", "diff": TRANSACTION}}]
-
-    assert extract_pending_action_preview(actions) == TRANSACTION
+def test_broken_stream_disqualifies_case(events):
+    with pytest.raises(EvidenceError):
+        read(*events)
 
 
-def test_pending_action_canonical_preview_is_preferred() -> None:
-    actions = [{"display": {"canonical_preview": "canonical", "diff": "fallback"}}]
+def action(text):
+    a = {
+        "schema_version": 1,
+        "pending_action_id": "pa_1",
+        "policy": {"requires_approval": True},
+        "validation": {"status": "validated"},
+        "action_type": "bulk_commit",
+        "display": {"diff": text},
+        "execution_spec": {
+            "mutation_plan": {
+                "operations": [{"kind": "append", "text": text}],
+                "preconditions": [{"path": "data/agent_inc/main.beancount"}, {"path": PATHS[0]}],
+            }
+        },
+    }
+    d = digest(a)
+    return {**a, "status": "PENDING_ACTION", "digest": d, "signature": "sha256:" + d}
 
-    assert extract_pending_action_preview(actions) == "canonical"
+
+def evidence(actions):
+    return {
+        "run_id": "id",
+        "outcome": "completed",
+        "valid": True,
+        "approvals": [digest(a) for a in actions],
+    }
 
 
-def test_markdown_preview_remains_available_as_primary_path() -> None:
-    text = f"Prepared action:\n```beancount\n{TRANSACTION}\n```"
+def test_requires_ordered_trusted_approval_not_markdown_or_digest():
+    text = "synthetic"
+    a = action(text)
+    assert verify_approvals("id", evidence([a]), [a], "required", PATHS) == text
+    assert verify_approvals("id", evidence([]), [], "forbidden", PATHS) == ""
+    assert read({"content": "```beancount\nexample\n```"}, SNAP, "[DONE]")["pending_actions"] == []
+    for observed, actions in [
+        (evidence([]), [a]),
+        (evidence([]), []),
+        (evidence([a, a]), [a, a]),
+        (evidence([a]), []),
+        ({**evidence([a]), "run_id": "wrong"}, [a]),
+        ({**evidence([a]), "valid": False}, [a]),
+        (evidence([{}]), [{}]),
+    ]:
+        with pytest.raises(EvidenceError):
+            verify_approvals("id", observed, actions, "required", PATHS)
+    with pytest.raises(EvidenceError, match="approval_policy"):
+        verify_approvals("id", evidence([a]), [a], "forbidden", PATHS)
+    a["display"]["diff"] = "wrong"
+    d = digest({k: v for k, v in a.items() if k not in {"status", "digest", "signature"}})
+    a.update(digest=d, signature="sha256:" + d)
+    with pytest.raises(EvidenceError, match="display_mismatch"):
+        verify_approvals("id", evidence([a]), [a], "required", PATHS)
 
-    assert extract_beancount_block(text) == TRANSACTION
+
+def test_vesting_rejects_extra_account_even_when_the_whole_change_set_is_verified():
+    a = action("vesting")
+    a["action_type"] = "change_set"
+    operations = a["execution_spec"]["mutation_plan"]["operations"]
+    operations.insert(0, {"kind": "open", "text": "extra"})
+    a["display"]["diff"] = "extra\n\nvesting"
+    d = digest({k: v for k, v in a.items() if k not in {"status", "digest", "signature"}})
+    a.update(digest=d, signature="sha256:" + d)
+    with pytest.raises(EvidenceError, match="unexpected_operation"):
+        verify_approvals("id", evidence([a]), [a], "required", PATHS)
+
+
+@pytest.mark.parametrize("content", ["", "explanation"])
+def test_approval_history_projects_only_safe_summary(content):
+    from beanbench.requestor import _next_history
+
+    current = [{"role": "assistant", "content": content}]
+    pending = {
+        "display": {"summary": "review", "diff": "private"},
+        "execution_spec": {"key": "private"},
+    }
+    history = _next_history({"history_messages": current, "pending_actions": [pending]})
+    assert (
+        history[-1]["content"]
+        == (content or "review")
+        + "\n\nPending action summary shown to the user (not executable from chat context):\nreview"
+    )
+    assert "private" not in str(history)
+    assert current[-1]["content"] == content
+
+
+def test_total_deadline_even_with_progress(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    import httpx
+    from beanbench.requestor import send_chat_request
+
+    class Stream:
+        headers = {"content-type": "text/event-stream"}
+
+        def raise_for_status(self):
+            pass
+
+        async def aiter_lines(self):
+            for _ in range(60):
+                await asyncio.sleep(0.002)
+                yield 'data: {"type":"activity"}'
+                yield ""
+
+    @asynccontextmanager
+    async def progress(*args, **kwargs):
+        yield Stream()
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", progress)
+    reply = asyncio.run(
+        send_chat_request(
+            "q",
+            [],
+            "m",
+            "key",
+            "case",
+            1,
+            observe=dict,
+            approval="forbidden",
+            allowed_paths=[],
+            timeout=0.02,
+        )
+    )
+    assert reply["error"] == "turn_timeout"

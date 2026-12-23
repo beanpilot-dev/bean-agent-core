@@ -1,7 +1,4 @@
-import asyncio
-from uuid import uuid4
-
-from agent_core.services.activity import ActivityCallbackHandler, ActivityEmitter
+from agent_core.services.activity import ActivityEmitter
 
 
 def test_activity_emitter_builds_ordered_safe_chunks() -> None:
@@ -20,8 +17,8 @@ def test_activity_emitter_builds_ordered_safe_chunks() -> None:
             "token": "ghs_secret",
             "safe_count": 2,
         },
-        fallback_text=" Preparing workspace\n",
-        safe_detail_summary="metadata only",
+        fallback_text=" Preparing the ledger workspace\n",
+        safe_detail_summary="Setup is incomplete",
     )
 
     assert chunk["type"] == "activity"
@@ -30,8 +27,8 @@ def test_activity_emitter_builds_ordered_safe_chunks() -> None:
     assert chunk["visibility"] == "details"
     assert chunk["display_key"] == "agent.git.sync_started"
     assert chunk["display_args"] == {"duration_ms": 12.346}
-    assert chunk["fallback_text"] == "Preparing workspace"
-    assert chunk["safe_detail_summary"] == "metadata only"
+    assert chunk["fallback_text"] == "Preparing the ledger workspace"
+    assert chunk["safe_detail_summary"] == "Setup is incomplete"
 
 
 def test_activity_emitter_downgrades_invalid_visibility() -> None:
@@ -42,7 +39,7 @@ def test_activity_emitter_downgrades_invalid_visibility() -> None:
         state="started",
         phase="dispatch",
         actor="orchestrator",
-        visibility="unsafe",  # type: ignore[arg-type]
+        visibility="unsafe",  # pyright: ignore[reportArgumentType]
     )
 
     assert chunk["visibility"] == "internal"
@@ -68,31 +65,7 @@ def test_activity_emitter_drops_sensitive_free_text() -> None:
 
     assert chunk["fallback_text"] is None
     assert chunk["safe_detail_summary"] is None
-    assert chunk["display_args"] == {"safe": "ok"}
-
-
-def test_activity_callback_emits_tool_events_without_payloads() -> None:
-    emitter = ActivityEmitter(run_id="run_123")
-    queue: asyncio.Queue[dict] = asyncio.Queue()
-    callback = ActivityCallbackHandler(emitter, queue)
-    run_id = uuid4()
-
-    callback.on_tool_start(
-        {"name": "ledger_commit"},
-        '{"account":"Expenses:Food","amount":"25 USD"}',
-        run_id=run_id,
-    )
-    callback.on_tool_end("raw ledger output", run_id=run_id)
-
-    started = queue.get_nowait()
-    completed = queue.get_nowait()
-    assert started["category"] == "tool"
-    assert started["state"] == "started"
-    assert started["actor"] == "bookkeeper"
-    assert started["task_id"] == "tool_ledger_commit"
-    assert "Expenses:Food" not in str(started)
-    assert completed["state"] == "completed"
-    assert "raw ledger output" not in str(completed)
+    assert chunk["display_args"] == {}
 
 
 def test_activity_emitter_allows_only_safe_numeric_display_args() -> None:
@@ -117,31 +90,50 @@ def test_activity_emitter_allows_only_safe_numeric_display_args() -> None:
         "task_count": 2,
         "tool_count": 3,
         "duration_ms": 1.234,
-        "nested": {"count": 1},
     }
 
 
-def test_activity_callback_emits_safe_metadata_only_events_for_attachment_tools() -> None:
-    emitter = ActivityEmitter(run_id="run_att")
-    queue: asyncio.Queue[dict] = asyncio.Queue()
-    callback = ActivityCallbackHandler(emitter, queue)
+def test_tool_and_node_events_are_ordered_and_only_reveal_public_names() -> None:
+    emitter = ActivityEmitter(run_id="run_123")
+    events = [
+        emitter.node("agent", "started"),
+        emitter.tool("ledger_open_account", "started"),
+        emitter.tool("ledger_open_account", "completed"),
+        emitter.tool("attachment_read", "started"),
+        emitter.tool("attachment_search", "completed"),
+        emitter.node("agent", "failed"),
+    ]
+    assert [chunk["sequence"] for chunk in events] == list(range(1, 7))
+    assert len({chunk["event_id"] for chunk in events}) == len(events)
+    assert events[1]["actor"] == "bookkeeper"
+    assert events[2]["task_id"] == events[1]["task_id"] == "tool_ledger_open_account"
+    assert events[3]["actor"] == "importer"
+    assert events[3]["fallback_text"] == "Reading attachment"
+    assert events[4]["fallback_text"] == "Finished searching attachment"
+    assert events[5]["visibility"] == "timeline"
 
-    for tool_name, expected_start, expected_done in [
-        ("attachment_read", "Reading attachment", "Finished reading attachment"),
-        ("attachment_search", "Searching attachment", "Finished searching attachment"),
-    ]:
-        run_id = uuid4()
-        callback.on_tool_start(
-            {"name": tool_name},
-            '{"attachment_id":"att_0","query":"secret-bank-statement.csv"}',
-            run_id=run_id,
-        )
-        callback.on_tool_end('{"content":"sensitive row 1234.56 USD"}', run_id=run_id)
-        started = queue.get_nowait()
-        completed = queue.get_nowait()
 
-        assert started["actor"] == "importer"
-        assert started["fallback_text"] == expected_start
-        assert completed["fallback_text"] == expected_done
-        assert "secret-bank-statement" not in str(started)
-        assert "sensitive row" not in str(completed)
+def test_model_supplied_names_and_nested_arguments_cannot_leak() -> None:
+    emitter = ActivityEmitter(run_id="run_123")
+    events = [
+        emitter.tool("ledger_privatecanary", "started"),
+        emitter.node("privatecanary", "failed"),
+        emitter.emit(
+            category="tool",
+            state="failed",
+            phase="execution",
+            actor="agent",
+            fallback_text="privatecanary",
+            safe_detail_summary="privatecanary",
+            display_args={
+                "usage": {"count": 7},
+                "extra": {"nested": "privatecanary"},
+                "count": True,
+                "duration_ms": float("nan"),
+                "tool_count": "privatecanary",
+            },
+        ),
+    ]
+    assert "privatecanary" not in str(events)
+    assert events[0]["task_id"] == "tool_unknown"
+    assert events[-1]["display_args"] == {}

@@ -18,6 +18,7 @@ include "data/agent_inc/main.beancount"
 2026-01-01 open Assets:Receivable:Employer          USD
 2026-01-01 open Assets:Receivable:Alice             USD
 2026-01-01 open Assets:Receivable:Bob               USD
+2026-01-01 open Assets:Liquid:Invest:ESPP           ACME-CORP
 
 ; ── Liabilities ──────────────────────────────────────────────────
 2026-01-01 open Liabilities:CreditCard:Primary      USD

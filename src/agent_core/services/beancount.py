@@ -2,7 +2,7 @@
 
 This module is intentionally free of domain/LLM logic.  It owns:
   - _ParsedLedger   — lightweight dataclass produced by the parser cache
-  - Beancount       — static CLI helpers (bean-check, bean-format, bean-query),
+  - Beancount       — static CLI helpers (bean-check, bean-format), read-only BQL,
                       in-process parse cache, and workspace fingerprinting
   - _cfg / _repo_path — tiny helpers shared with LedgerService (imported there)
 
@@ -28,6 +28,7 @@ from beancount.core import data
 from beancount.ops.balance import BalanceError
 from beancount.parser import printer
 
+from .bql import query_rows
 from .chat_metrics import ledger_parse
 from .types import DEFAULT_LEDGER_CONFIG, LedgerConfig
 
@@ -76,6 +77,7 @@ class ParsedLedgerAccount:
     close_date: date | None = None
     declared_currencies: tuple[str, ...] = ()
     display_name: str | None = None
+    has_postings: bool = False
 
 
 _Fingerprint = tuple[tuple[str, int, int, int], ...]
@@ -90,6 +92,7 @@ class _ParsedLedger:
     error_output: str
     account_index: tuple[ParsedLedgerAccount, ...]
     account_directives: Mapping[str, tuple[_Lifecycle, ...]]
+    options: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     @property
     def balance_errors_only(self) -> bool:
@@ -119,7 +122,9 @@ def _parse_snapshot(main: str, fingerprint: _Fingerprint) -> _ParsedLedger:
     try:
         if not callable(getattr(loader, "_uncached_load_file", None)):
             raise LedgerServiceError("Unsupported Beancount loader")
-        entries, errors, _ = loader._uncached_load_file(os.path.abspath(main), None, None, None)
+        entries, errors, options = loader._uncached_load_file(
+            os.path.abspath(main), None, None, None
+        )
         output = io.StringIO()
         printer.print_errors(errors, file=output)
         directives: dict[str, list[_Lifecycle]] = defaultdict(list)
@@ -133,6 +138,7 @@ def _parse_snapshot(main: str, fingerprint: _Fingerprint) -> _ParsedLedger:
             output.getvalue(),
             _build_account_index(entries),
             MappingProxyType({k: tuple(v) for k, v in directives.items()}),
+            MappingProxyType(options),
         )
     except Exception as exc:
         return _ParsedLedger(fingerprint, (), (exc,), str(exc), (), MappingProxyType({}))
@@ -178,6 +184,7 @@ def _build_account_index(entries: Sequence[object]) -> tuple[ParsedLedgerAccount
                 "currencies": set(),
                 "display_name": None,
                 "last_lifecycle": None,
+                "has_postings": False,
             },
         )
 
@@ -207,7 +214,8 @@ def _build_account_index(entries: Sequence[object]) -> tuple[ParsedLedgerAccount
                         account_fact["last_lifecycle"] = (entry_date, "closed")
 
         for posting in getattr(entry, "postings", ()) or ():
-            ensure(getattr(posting, "account", None))
+            if (fact := ensure(getattr(posting, "account", None))) is not None:
+                fact["has_postings"] = True
 
     indexed: list[ParsedLedgerAccount] = []
     for account_name in sorted(facts):
@@ -222,6 +230,7 @@ def _build_account_index(entries: Sequence[object]) -> tuple[ParsedLedgerAccount
                 close_date=max(fact["close_dates"], default=None),
                 declared_currencies=tuple(sorted(fact["currencies"])),
                 display_name=fact["display_name"],
+                has_postings=fact["has_postings"],
             )
         )
     return tuple(indexed)
@@ -339,6 +348,7 @@ class Beancount:
                 cwd=workspace, capture_output=True, text=True, timeout=30,
             )
             if result.returncode != 0:
+                logger.warning("bean-format failed exit_code=%s", result.returncode)
                 raise LedgerFormatError("Ledger formatting failed")
             with open(file_path, encoding="utf-8") as source:
                 original = source.read()
@@ -355,15 +365,7 @@ class Beancount:
     def run_bql_rows(
         workspace: str, bql: str, ledger_config: LedgerConfig | None = None
     ) -> tuple[list[dict[str, str]], str | None]:
-        import csv
-        import io
-        import subprocess
-        main = _repo_path(workspace, _cfg(ledger_config).entry_path)
-        result = subprocess.run(
-            [Beancount._bean_bin(workspace, "bean-query"), "-f", "csv", main, bql],
-            cwd=workspace, capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            return [], result.stderr.strip()
-        rows = list(csv.DictReader(io.StringIO(result.stdout)))
-        return [{k: v.strip() for k, v in row.items()} for row in rows], None
+        snapshot = Beancount.parsed_ledger(workspace, ledger_config)
+        if snapshot.errors and not snapshot.balance_errors_only:
+            return [], "Ledger unavailable for queries"
+        return query_rows(snapshot.entries, snapshot.options, bql)

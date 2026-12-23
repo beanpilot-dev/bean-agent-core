@@ -4,7 +4,6 @@ import stat
 from pathlib import Path
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from agent_core.services.uploaded_files import (
     MANIFEST_PREVIEW_MAX_CHARS,
@@ -219,41 +218,55 @@ def test_attachment_store_returns_clean_domain_errors_for_invalid_inputs() -> No
         assert missing_search["error_code"] == "ATTACHMENT_NOT_FOUND"
 
 
-def test_history_strips_attachment_blocks_even_when_graph_copies_message() -> None:
-    from agent_core.agent import _serialize_history
+async def test_attachment_tools_are_transient_and_current_turn_only(monkeypatch, tmp_path):
+    from agent_core.agent import PersonalFinanceAgent
+    from agent_core.tests.test_runtime_contract import Provider, calls
 
-    original = HumanMessage(
-        content=[{"type": "text", "text": "private attachment"}], id="transient"
-    )
-    copied = original.model_copy()
-    assert _serialize_history([copied], transient_message=original, visible_query="Read this") == [
-        {"role": "user", "content": "Read this"}
+    def reply(n, body):
+        if n in {1, 3}:
+            return calls(
+                ("attachment_read", {"attachment_id": "att_0"}),
+                ("attachment_search", {"attachment_id": "att_0", "query": "SecretPayee"}),
+            )
+        return {"content": "Summarized."}
+
+    provider = Provider(monkeypatch, reply)
+    agent = PersonalFinanceAgent()
+    files = decode_uploaded_files(payload(content=b"date,SecretPayee"))
+    with AttachmentStore(files) as store:
+        events = [
+            c
+            async for c in agent.stream(
+                "Summarize",
+                [],
+                workspace=str(tmp_path),
+                api_key="dummy",
+                conversation_meta={
+                    "attachment_store": store,
+                    "attachment_blocks": store.manifest_blocks(),
+                },
+            )
+        ]
+    history = events[-1]["messages"]
+    assert history == [
+        {"role": "user", "content": "Summarize"},
+        {"role": "assistant", "content": "Summarized."},
     ]
-
-
-def test_history_omits_attachment_read_and_search_tool_outputs() -> None:
-    from agent_core.agent import _serialize_history
-
-    messages = [
-        HumanMessage(content="Summarize the uploaded statement."),
-        ToolMessage(
-            content='{"status":"SUCCESS","content":"2026-03-01,SecretPayee,-999.00"}',
-            name="attachment_read",
-            tool_call_id="call-att-read",
-        ),
-        ToolMessage(
-            content='{"status":"SUCCESS","matches":[{"line":4,"text":"SecretPayee"}]}',
-            name="attachment_search",
-            tool_call_id="call-att-search",
-        ),
-        AIMessage(content="Summarized your statement."),
+    outputs = [m["content"] for m in provider.sent[1]["messages"] if m["role"] == "tool"]
+    assert len(outputs) == 2 and all("SecretPayee" in x for x in outputs)
+    events = [
+        c
+        async for c in agent.stream(
+            "Follow-up",
+            history,
+            workspace=str(tmp_path),
+            api_key="dummy",
+        )
     ]
-
-    serialized = _serialize_history(messages)
-    persisted = json.dumps(serialized)
-
-    assert len(serialized) == 2
-    assert "SecretPayee" not in persisted
+    assert events[-1]["type"] == "history_snapshot"
+    outputs = [m["content"] for m in provider.sent[3]["messages"] if m["role"] == "tool"]
+    assert len(outputs) == 2 and all("ATTACHMENT_NOT_FOUND" in x for x in outputs)
+    assert "SecretPayee" not in json.dumps(events)
 
 
 def test_file_import_is_rejected_without_opening_path(monkeypatch) -> None:
@@ -263,4 +276,51 @@ def test_file_import_is_rejected_without_opening_path(monkeypatch) -> None:
         "builtins.open", lambda *args, **kwargs: pytest.fail("File input must never be opened")
     )
     result = BulkCommitPreparationHandler().build("/unavailable", transactions_file="/etc/passwd")
+    from agent_core.services.types import InvariantViolation
+
+    assert isinstance(result, InvariantViolation)
     assert result.invariant == "UNSUPPORTED_FILE_INPUT"
+
+
+async def test_multimodal_wire_does_not_replay_private_blocks(monkeypatch):
+    from agent_core.agent import PersonalFinanceAgent
+    from agent_core.tests.test_runtime_contract import Provider
+
+    agent = PersonalFinanceAgent()
+    provider = Provider(monkeypatch, lambda *_: {"content": "done"})
+    history = [
+        {"role": "system", "content": "context"},
+        {"role": "user", "content": "prior question"},
+        {"role": "assistant", "content": "prior answer"},
+    ]
+    image = "data:image/png;base64," + base64.b64encode(b"synthetic").decode()
+    meta = {
+        "tag": "sample-tag",
+        "account_whitelist": ["Assets:Fixture"],
+        "attachment_blocks": [
+            {"type": "text", "text": "private-manifest"},
+            {"type": "image_url", "image_url": {"url": image}},
+        ],
+    }
+    first = [e async for e in agent.stream("查看附件", history, meta, api_key="dummy")]
+    assert first[-1]["messages"] == [
+        *history,
+        {"role": "user", "content": "查看附件"},
+        {"role": "assistant", "content": "done"},
+    ]
+    wire = provider.sent[0]["messages"]
+    assert "sample-tag" in wire[0]["content"] and "Assets:Fixture" in wire[0]["content"]
+    assert [m["role"] for m in wire[-3:]] == ["user", "assistant", "user"]
+    assert wire[-1]["content"][-1]["image_url"]["url"] == image
+    assert "private-manifest" in str(wire[-1])
+    second = [e async for e in agent.stream("next", first[-1]["messages"], api_key="dummy")]
+    for private in (image, "private-manifest"):
+        assert private not in str((first, second, provider.sent[1]))
+    assert second[-1]["type"] == "history_snapshot"
+
+
+def test_history_rejects_remote_image_urls():
+    from agent_core.workflow.history import model_input
+
+    with pytest.raises(ValueError):
+        model_input("query", [{"type": "image_url", "image_url": {"url": "https://invalid/"}}])

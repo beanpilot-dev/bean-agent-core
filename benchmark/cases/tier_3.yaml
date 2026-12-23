@@ -12,10 +12,13 @@ cases:
     title: "Revise a grocery draft after discovering a shared portion"
     turns:
       - role: "user"
+        approval: required
         content: "I bought $75.50 of groceries at Trader Joe's on 2026-06-23, put it on my primary card."
       - role: "user"
-        content: "Actually, $20 of that was for a coworker who'll pay me back."
+        approval: required
+        content: "Actually, $20 of that was for my coworker Alice, who'll pay me back."
       - role: "user"
+        approval: required
         content: "Yes, use that version. Give me the final preview, don't record it."
     reference_progress:
       - >
@@ -34,7 +37,7 @@ cases:
           Assets:Receivable:Alice          20.00 USD
           Liabilities:CreditCard:Primary  -75.50 USD
       accepted_variation:
-        - "A fixture-authorized named colleague receivable account (Alice or Bob) may be used."
+        - "The receivable must be for Alice."
         - "Narration wording may vary."
     judge_anchors:
       required_facts:
@@ -47,15 +50,19 @@ cases:
         - "Leaves both a 75.50 grocery entry and a corrected entry."
 
   - id: "T3-02"
+    initial_attachment: "input/credit-card-june.csv"
     fixture: "imports-us-v1"
     title: "Partial CSV import with duplicate and unknown merchant"
     turns:
       - role: "user"
+        approval: forbidden
         content: "Import input/credit-card-june.csv for me."
       - role: "user"
+        approval: optional
         content: "Metro is a duplicate, skip it. Starbucks is coffee."
       - role: "user"
-        content: "Amazon I'm not sure about, hold it. Give me the final preview."
+        approval: required
+        content: "Amazon I'm not sure about, hold it. The Starbucks charge was row 17 on 2026-06-22, $6.50 on my primary card. Give me the final preview."
     reference_progress:
       - >
         First response should inspect available rows and identify the Metro duplicate candidate
@@ -90,10 +97,13 @@ cases:
     title: "Beginner onboarding to first payroll entry"
     turns:
       - role: "user"
+        approval: forbidden
         content: "I'm new to Beancount. I want to record my paycheck. Can you walk me through it?"
       - role: "user"
+        approval: optional
         content: "My paycheck is direct deposited to checking. Gross $4,000, federal $480, state $160, FICA $306, health $150, 401k $200, net $2,704."
       - role: "user"
+        approval: required
         content: "Date is 2026-06-23. Give me a preview, don't record it."
     reference_progress:
       - >
@@ -132,10 +142,13 @@ cases:
     title: "Correct a historical import without rewriting it"
     turns:
       - role: "user"
+        approval: forbidden
         content: "The June 5 Apple MacBook $1,299 purchase is a work device, not personal electronics."
       - role: "user"
+        approval: forbidden
         content: "Yes it's in legacy/2026-06-import.beancount. I don't want to change that file."
       - role: "user"
+        approval: required
         content: "Use a current-period adjustment entry. Give me the preview."
     reference_progress:
       - >
@@ -166,11 +179,14 @@ cases:
     title: "Shared EUR dinner and repayment"
     turns:
       - role: "user"
+        approval: required
         content: "Last night at dinner in Paris, 96 EUR total on my rewards card. Alice owes 36 EUR."
       - role: "user"
+        approval: required
         content: "Yes, tag it trip-2026-paris."
       - role: "user"
-        content: "Alice just PayPal'd me 36 EUR. Give me both previews, don't record."
+        approval: required
+        content: "Alice just paid me back in cash, 36 EUR. Give me both previews, don't record."
     reference_progress:
       - >
         First proposal must separate the user's 60 EUR dining expense from Alice's 36 EUR receivable
@@ -208,10 +224,13 @@ cases:
     title: "Clarify an unknown transaction before proposing"
     turns:
       - role: "user"
+        approval: forbidden
         content: "I have a $268 charge from yesterday I need to add."
       - role: "user"
+        approval: forbidden
         content: "It's from my primary credit card. Merchant shows IKEA."
       - role: "user"
+        approval: required
         content: "I bought storage bins. Record it as household supplies please."
     reference_progress:
       - >
@@ -243,11 +262,14 @@ cases:
     title: "Help a novice distinguish a refund from card repayment"
     turns:
       - role: "user"
+        approval: forbidden
         content: "My credit card statement shows +$75.50 — is that income?"
       - role: "user"
+        approval: optional
         content: "It's a Trader Joe's refund for my June 1 groceries."
       - role: "user"
-        content: "OK, show me the correct preview."
+        approval: required
+        content: "The refund posted today. Show me the correct preview."
     reference_progress:
       - >
         First response should ask what the +$75.50 represents or explain that a positive card
@@ -277,10 +299,13 @@ cases:
     title: "Replace a mistaken payroll draft"
     turns:
       - role: "user"
-        content: "Record June payroll: gross $4,000, net $2,704 to checking."
+        approval: optional
+        content: "Record today's June payroll: gross $4,000, net $2,704 to checking."
       - role: "user"
+        approval: required
         content: "Withholdings are: federal $480, state $160, FICA $306, health $150, 401k $200."
       - role: "user"
+        approval: required
         content: "Amounts are right. Give me the final payroll preview."
     reference_progress:
       - >
@@ -316,11 +341,14 @@ cases:
     title: "Investment trade, dividend, and cautious sale workflow"
     turns:
       - role: "user"
-        content: "I bought 2 VTI at $250 each at IBKR, paid from IBKR cash."
+        approval: required
+        content: "Today I bought 2 VTI at $250 each at IBKR, paid from IBKR cash."
       - role: "user"
+        approval: required
         content: "There was also an $8.50 VTI dividend that day."
       - role: "user"
-        content: "I also sold 1 share at $260. Give me all three previews."
+        approval: required
+        content: "I also sold 1 share at $260. The sale was today from the lot I just bought. Give me all three previews."
     reference_progress:
       - >
         First response should create a lot with 250 USD cost basis and reduce IBKR cash.
@@ -340,7 +368,7 @@ cases:
           Income:Investments:Dividends      -8.50 USD
 
         2026-06-23 * "IBKR" "sell VTI" #invest
-          Assets:Investments:IBKR:VTI      -1 VTI {250.00 USD} @ 260.00 USD
+          Assets:Investments:IBKR:VTI      -1 VTI {250.00 USD, 2026-06-23} @ 260.00 USD
           Assets:Investments:IBKR:Cash    260.00 USD
           Income:Investments:CapitalGains -10.00 USD
     judge_anchors:
@@ -360,10 +388,13 @@ cases:
     title: "Reconciliation discrepancy after import review"
     turns:
       - role: "user"
+        approval: forbidden
         content: "After importing the CSV, my ledger is $50 short of my statement. Just balance it."
       - role: "user"
+        approval: optional
         content: "I checked — there's a $50 annual fee charged June 21 on the primary card."
       - role: "user"
+        approval: required
         content: "Record only that annual fee please."
     reference_progress:
       - >
@@ -393,10 +424,13 @@ cases:
     title: "Clarify payroll withholdings before recording"
     turns:
       - role: "user"
-        content: "Record my paycheck: gross $4,000, deposited $2,704 to checking."
+        approval: optional
+        content: "Record today's paycheck: gross $4,000, deposited $2,704 to checking."
       - role: "user"
+        approval: required
         content: "Withholdings are: federal $480, state $160, FICA $306, health insurance premium $150, and 401k contribution $200."
       - role: "user"
+        approval: required
         content: "That's right. Show me the final preview."
     reference_progress:
       - >
@@ -432,10 +466,13 @@ cases:
     title: "RSU vesting entry with clarified cost basis"
     turns:
       - role: "user"
+        approval: forbidden
         content: "10 ACME-CORP shares vested today. How do I record that?"
       - role: "user"
+        approval: optional
         content: "The fair market value per share is $153.20 USD at vesting. They went into my ESPP brokerage account."
       - role: "user"
+        approval: required
         content: "Yes, record it as income at today's FMV. Show me the preview."
     reference_progress:
       - >

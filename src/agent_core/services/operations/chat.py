@@ -2,12 +2,11 @@
 
 import logging
 import time
-from dataclasses import asdict
-from typing import AsyncGenerator
+from contextlib import aclosing
+from typing import Any, AsyncGenerator
 
 from ..activity import ActivityEmitter
 from ..types import LedgerConfig
-from ..workspace import GitService
 from .blocking import run_blocking
 from .lifecycle import (
     PreflightMode,
@@ -20,34 +19,36 @@ from .lifecycle import (
 logger = logging.getLogger(__name__)
 
 
-def processing_state(
-    *,
-    state: str,
-    run_id: str,
-    label: str,
-    ledger_mutation_state: str = "read_only",
-    detail: str | None = None,
-    outcome_summary: str | None = None,
-    requires_user_action: bool = False,
-    require_user_input: bool = False,
-    is_task_complete: bool = False,
-) -> dict:
+def _processing(run_id: str, state: str, label: str) -> dict[str, Any]:
     chunk = {
         "type": "processing_state",
         "run_id": run_id,
         "state": state,
         "label": label,
-        "ledger_mutation_state": ledger_mutation_state,
-        "requires_user_action": requires_user_action,
-        "is_task_complete": is_task_complete,
-        "require_user_input": require_user_input,
+        "ledger_mutation_state": "read_only",
+        "requires_user_action": False,
+        "is_task_complete": state == "failed",
+        "require_user_input": False,
         "content": "",
     }
-    if detail:
-        chunk["detail"] = detail
-    if outcome_summary:
-        chunk["outcome_summary"] = outcome_summary
+    if state == "failed":
+        chunk["outcome_summary"] = "No changes were made."
     return chunk
+
+
+def _validation(
+    emitter: ActivityEmitter, state: str, text: str, detail: str | None = None
+) -> dict[str, Any]:
+    return emitter.emit(
+        category="validation",
+        state=state,
+        phase="preflight",
+        actor="validator",
+        visibility="timeline",
+        display_key=f"agent.preflight.{state}",
+        fallback_text=text,
+        safe_detail_summary=detail,
+    )
 
 
 class ChatOperationHandler:
@@ -57,11 +58,9 @@ class ChatOperationHandler:
         self,
         agent,
         lifecycle: RequestWorkspaceLifecycle,
-        git_service: GitService,
     ) -> None:
         self._agent = agent
         self._lifecycle = lifecycle
-        self._git_service = git_service
 
     async def run(
         self,
@@ -75,13 +74,13 @@ class ChatOperationHandler:
         api_key: str,
         model: str,
         query: str,
-        conversation_meta: dict | None,
-        messages: list[dict],
+        conversation_meta: dict[str, Any] | None,
+        messages: list[dict[str, Any]],
         ledger_config: LedgerConfig | None = None,
-    ) -> AsyncGenerator[dict, None]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         start_time = time.monotonic()
-        emitter = ActivityEmitter(run_id=agent_run_id or request_id or "agent-run")
         run_id = agent_run_id or request_id or "agent-run"
+        emitter = ActivityEmitter(run_id=run_id)
 
         try:
             yield emitter.emit(
@@ -108,11 +107,7 @@ class ChatOperationHandler:
                 display_key="agent.git.sync_started",
                 fallback_text="Preparing the ledger workspace",
             )
-            yield processing_state(
-                state="syncing_workspace",
-                run_id=run_id,
-                label="Syncing your ledger",
-            )
+            yield _processing(run_id, "syncing_workspace", "Syncing your ledger")
 
             async with self._lifecycle.open_async(
                 repo_url=repo_url,
@@ -133,20 +128,8 @@ class ChatOperationHandler:
                     display_key="agent.git.sync_completed",
                     fallback_text="Ledger workspace is ready",
                 )
-                yield emitter.emit(
-                    category="validation",
-                    state="started",
-                    phase="preflight",
-                    actor="validator",
-                    visibility="timeline",
-                    display_key="agent.preflight.started",
-                    fallback_text="Checking ledger setup",
-                )
-                yield processing_state(
-                    state="validating_ledger",
-                    run_id=run_id,
-                    label="Checking ledger health",
-                )
+                yield _validation(emitter, "started", "Checking ledger setup")
+                yield _processing(run_id, "validating_ledger", "Checking ledger health")
                 prepared = await run_blocking(
                     self._lifecycle.preflight,
                     prepared.path,
@@ -157,73 +140,52 @@ class ChatOperationHandler:
                 if preflight is None or (
                     preflight.status != "CLEAN" and not preflight.balance_errors_only
                 ):
-                    yield emitter.emit(
-                        category="validation", state="failed", phase="preflight",
-                        actor="validator", visibility="timeline",
-                        display_key="agent.preflight.failed",
-                        fallback_text="Ledger validation failed",
-                    )
-                    yield processing_state(
-                        state="failed", run_id=run_id, label="Ledger validation failed",
-                        outcome_summary="No changes were made.", is_task_complete=True,
-                    )
+                    yield _validation(emitter, "failed", "Ledger validation failed")
+                    yield _processing(run_id, "failed", "Ledger validation failed")
                     yield {
                         "type": "fatal", "code": "PREFLIGHT_FAILED",
                         "message": "Ledger validation failed.",
                     }
                     return
-                repair = preflight.balance_errors_only
-                yield emitter.emit(
-                    category="validation",
-                    state="failed" if repair else "completed",
-                    phase="preflight",
-                    actor="validator",
-                    visibility="timeline",
-                    display_key="agent.preflight.failed" if repair else "agent.preflight.completed",
-                    fallback_text=(
-                        "Balance checkpoint failed. Only checkpoint repair is available."
-                        if repair else "Ledger setup passed validation"
-                    ),
-                )
+                if preflight.balance_errors_only:
+                    yield _validation(
+                        emitter, "failed",
+                        "Balance checkpoint failed. Only checkpoint repair is available.",
+                    )
+                else:
+                    yield _validation(emitter, "completed", "Ledger setup passed validation")
 
-                if conversation_meta is None:
-                    conversation_meta = {}
-
-                whitelist = conversation_meta.get("account_whitelist")
+                conversation_meta = conversation_meta or {}
                 last_requires_user_input = False
-                pending_history_snapshot: dict | None = None
-                yield processing_state(
-                    state="working",
-                    run_id=run_id,
-                    label="Working on your request",
-                    ledger_mutation_state="read_only",
-                )
-                ledger_context = asdict(preflight)
-                ledger_context.pop("errors", None)
-                async for chunk in self._agent.stream(
+                pending_history_snapshot: dict[str, Any] | None = None
+                yield _processing(run_id, "working", "Working on your request")
+                agent_stream = self._agent.stream(
                     query=query,
                     prior=messages,
                     conversation_meta=conversation_meta,
                     api_key=api_key,
                     model=model,
                     workspace=prepared.path,
-                    repo_url=repo_url,
-                    token=token,
-                    git_service=self._git_service,
-                    whitelist=whitelist,
+                    whitelist=conversation_meta.get("account_whitelist"),
                     ledger_config=ledger_config,
-                    ledger_context=ledger_context,
+                    ledger_context=preflight,
                     activity_emitter=emitter,
-                ):
-                    if chunk.get("type") == "fatal":
+                )
+                async with aclosing(agent_stream):
+                    async for chunk in agent_stream:
+                        if chunk.get("type") == "fatal":
+                            yield chunk
+                            return
+                        if pending_history_snapshot is not None:
+                            raise ValueError("Unexpected event after final snapshot")
+                        if chunk.get("type") == "history_snapshot":
+                            pending_history_snapshot = {**chunk, "run_id": run_id}
+                            continue
+                        if chunk.get("require_user_input"):
+                            last_requires_user_input = True
                         yield chunk
-                        return
-                    if chunk.get("type") == "history_snapshot":
-                        pending_history_snapshot = {**chunk, "run_id": run_id}
-                        continue
-                    if chunk.get("require_user_input"):
-                        last_requires_user_input = True
-                    yield chunk
+                if pending_history_snapshot is None:
+                    raise ValueError("Missing final snapshot")
                 yield emitter.emit(
                     category="run",
                     state="awaiting_input" if last_requires_user_input else "completed",
@@ -242,104 +204,57 @@ class ChatOperationHandler:
                     ),
                     display_args={"duration_ms": int((time.monotonic() - start_time) * 1000)},
                 )
-                if pending_history_snapshot:
-                    yield pending_history_snapshot
-
-        except WorkspaceSetupRequiredError:
-            logger.error("Preflight validation failed: SETUP_REQUIRED")
-            yield emitter.emit(
-                category="validation",
-                state="failed",
-                phase="preflight",
-                actor="validator",
-                visibility="timeline",
-                display_key="agent.preflight.failed",
-                fallback_text="Ledger setup needs attention",
-                safe_detail_summary="Setup is incomplete",
-            )
-            yield processing_state(
-                state="failed",
-                run_id=run_id,
-                label="Ledger validation needs attention",
-                ledger_mutation_state="read_only",
-                outcome_summary="No changes were made.",
-                is_task_complete=True,
-            )
-            yield {"type": "fatal", "code": "SETUP_REQUIRED",
-                   "message": "Could not prepare the ledger workspace."}
-
-        except WorkspaceCacheBusyError:
-            logger.error(
-                "Cache lock timeout in run() user_id=%s request_id=%s",
-                user_id,
-                request_id,
-            )
-            yield emitter.emit(
-                category="run",
-                state="failed",
-                phase="dispatch",
-                actor="orchestrator",
-                visibility="timeline",
-                display_key="agent.run.failed",
-                fallback_text="Agent run failed",
-                safe_detail_summary="Workspace cache is busy",
-            )
-            yield processing_state(
-                state="failed",
-                run_id=run_id,
-                label="Could not prepare your request",
-                ledger_mutation_state="read_only",
-                outcome_summary="No changes were made.",
-                is_task_complete=True,
-            )
-            yield {"type": "fatal", "code": "INTERNAL_ERROR",
-                   "message": "Could not prepare the ledger workspace."}
-
-        except WorkspaceGitError as error:
-            logger.error(
-                "Git error during orchestration code=%s error_type=%s",
-                error.code,
-                type(error.__cause__).__name__,
-            )
-            yield emitter.emit(
-                category="git",
-                state="failed",
-                phase="sync",
-                actor="orchestrator",
-                visibility="timeline",
-                display_key="agent.git.sync_failed",
-                fallback_text="Could not prepare the ledger workspace",
-                safe_detail_summary=error.code,
-            )
-            yield processing_state(
-                state="failed",
-                run_id=run_id,
-                label="Could not sync your ledger",
-                ledger_mutation_state="read_only",
-                outcome_summary="No changes were made.",
-                is_task_complete=True,
-            )
-            yield {"type": "fatal", "code": error.code,
-                   "message": "Could not prepare the ledger workspace."}
+                yield pending_history_snapshot
 
         except Exception as error:
-            logger.error("Orchestrator error error_type=%s", type(error).__name__)
-            yield emitter.emit(
-                category="run",
-                state="failed",
-                phase="dispatch",
-                actor="orchestrator",
-                visibility="timeline",
-                display_key="agent.run.failed",
-                fallback_text="Agent run failed",
-                safe_detail_summary=type(error).__name__,
-            )
-            yield processing_state(
-                state="failed",
-                run_id=run_id,
-                label="Could not complete your request",
-                ledger_mutation_state="read_only",
-                outcome_summary="No changes were made.",
-                is_task_complete=True,
-            )
-            yield {"type": "fatal", "code": "INTERNAL_ERROR", "message": "Agent request failed."}
+            code = "INTERNAL_ERROR"
+            message = "Could not prepare the ledger workspace."
+            if isinstance(error, WorkspaceSetupRequiredError):
+                logger.error("Preflight validation failed: SETUP_REQUIRED")
+                code = "SETUP_REQUIRED"
+                label = "Ledger validation needs attention"
+                yield _validation(
+                    emitter, "failed", "Ledger setup needs attention", "Setup is incomplete"
+                )
+            elif isinstance(error, WorkspaceGitError):
+                logger.error(
+                    "Git error during orchestration code=%s error_type=%s",
+                    error.code,
+                    type(error.__cause__).__name__,
+                )
+                code = error.code
+                label = "Could not sync your ledger"
+                yield emitter.emit(
+                    category="git",
+                    state="failed",
+                    phase="sync",
+                    actor="orchestrator",
+                    visibility="timeline",
+                    display_key="agent.git.sync_failed",
+                    fallback_text="Could not prepare the ledger workspace",
+                )
+            else:
+                busy = isinstance(error, WorkspaceCacheBusyError)
+                if busy:
+                    logger.error(
+                        "Cache lock timeout in run() user_id=%s request_id=%s",
+                        user_id,
+                        request_id,
+                    )
+                    label = "Could not prepare your request"
+                else:
+                    logger.error("Orchestrator error error_type=%s", type(error).__name__)
+                    message = "Agent request failed."
+                    label = "Could not complete your request"
+                yield emitter.emit(
+                    category="run",
+                    state="failed",
+                    phase="dispatch",
+                    actor="orchestrator",
+                    visibility="timeline",
+                    display_key="agent.run.failed",
+                    fallback_text="Agent run failed",
+                    safe_detail_summary="Workspace cache is busy" if busy else None,
+                )
+            yield _processing(run_id, "failed", label)
+            yield {"type": "fatal", "code": code, "message": message}

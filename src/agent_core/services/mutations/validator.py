@@ -40,7 +40,7 @@ def summarize_validation_failure(output: str) -> ValidationSummary:
             "One or more transactions do not balance.",
             "Check posting signs, commodities, and whether one posting should be inferred.",
         ]
-    elif "syntax error" in lower or "parser" in lower:
+    elif any(tag in lower for tag in ("syntax error", "parser", "invalid token", "lexer error")):
         error_type = "syntax_error"
         messages = [
             "The draft contains Beancount syntax that could not be parsed.",

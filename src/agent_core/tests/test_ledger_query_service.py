@@ -54,6 +54,7 @@ def test_find_accounts_returns_lifecycle_alias_and_scope_facts(
         "close_date": "2025-01-01",
         "declared_currencies": ["USD"],
         "display_name": "Travel Card",
+        "has_postings": False,
         "within_conversation_scope": False,
     }
     assert all("Unrelated" not in candidate["account_name"] for candidate in result.candidates)

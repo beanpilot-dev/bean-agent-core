@@ -2,7 +2,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat&logo=python)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?style=flat)](https://fastapi.tiangolo.com/)
-[![LangGraph](https://img.shields.io/badge/LangGraph-1.1-orange?style=flat)](https://langchain-ai.github.io/langgraph/)
+[![Pydantic AI](https://img.shields.io/badge/Pydantic_AI-2.84.0-orange?style=flat)](https://ai.pydantic.dev/)
 [![Beancount](https://img.shields.io/badge/Beancount-3.0-brightgreen?style=flat)](https://beancount.github.io/)
 [![License: GPL 2.0](https://img.shields.io/badge/License-GPL%202.0-blue.svg)](./LICENSE)
 
@@ -41,10 +41,11 @@ Edit `.env.local`:
 ```env
 AGENT_MODE=local
 LOCAL_REPO_URL=/path/to/your/ledger/repo
-OPENAI_API_KEY=sk-...
 OPENAI_MODEL=deepseek-chat
 OPENAI_BASE_URL=https://api.deepseek.com
 ```
+
+Supply the model key as `api_key` on each chat or title request.
 
 ### Run
 
@@ -63,7 +64,7 @@ curl http://localhost:8000/health
 
 ## Local Mode vs Cloud Mode
 
-Agent Core supports two mutually exclusive deployment modes, selected at startup by `AGENT_MODE`:
+The two standard deployment modes use different repository credentials. Set `AGENT_MODE` at startup. The separate `demo` mode uses a disposable ledger and restricts tools.
 
 | | **Local Mode** (`AGENT_MODE=local`) | **Cloud Mode** (`AGENT_MODE=cloud`) |
 |---|---|---|
@@ -83,69 +84,32 @@ In local mode, the running agent-core process ignores the `repo` field in incomi
 
 ---
 
-## Multi-Node Agent Workflow
+## Single-loop chat workflow
 
-Agent-core uses a **Planner → Pillar → Synthesizer** LangGraph architecture. Each chat turn passes through a pipeline of specialized nodes, each backed by a distinct LLM call with a dedicated persona and tool set.
+This checkout contains the local Pydantic AI candidate. Production rollout remains pending. The build uses one conversation loop with no runtime switch. The optional compact lookup tools and Code Mode experiments are outside the default tool set.
 
 ```mermaid
-graph TB
-    START([START]) --> planner
-
-    planner["Planner<br/>Decompose user request into<br/>one or more sub-tasks"] --> route{route}
-
-    route -->|TRANSACTION| clerk["Clerk<br/>Record / modify / delete<br/>transactions"]
-    route -->|ANALYTICS| analyst["Analyst<br/>Query spending, balances,<br/>trends, prices"]
-    route -->|INGESTION| engineer["Engineer<br/>Parse CSV/TSV files,<br/>batch-import transactions"]
-    route -->|CHITCHAT| qa["QA<br/>General questions,<br/>help, onboarding"]
-
-    clerk --> merge["Merge<br/>Pop next sub-task,<br/>or stop on PREVIEW"]
-    analyst --> merge
-    engineer --> merge
-    qa --> merge
-
-    merge --> merge_cond{more tasks?}
-
-    merge_cond -->|yes: TRANSACTION| clerk
-    merge_cond -->|yes: ANALYTICS| analyst
-    merge_cond -->|yes: INGESTION| engineer
-    merge_cond -->|yes: CHITCHAT| qa
-    merge_cond -->|no| synth_cond{had multiple<br/>tasks?}
-
-    synth_cond -->|yes| synthesizer["Synthesizer<br/>Compose final coherent<br/>response from all pillars"]
-    synth_cond -->|no| END([END])
-
-    synthesizer --> END
-
-    style planner fill:#1a1a2e,stroke:#e94560,color:#e0e0e0
-    style clerk fill:#0f3460,stroke:#e94560,color:#e0e0e0
-    style analyst fill:#0f3460,stroke:#e94560,color:#e0e0e0
-    style engineer fill:#0f3460,stroke:#e94560,color:#e0e0e0
-    style qa fill:#0f3460,stroke:#e94560,color:#e0e0e0
-    style merge fill:#1a1a2e,stroke:#6e40c9,color:#e0e0e0
-    style synthesizer fill:#1a1a2e,stroke:#00b4d8,color:#e0e0e0
+flowchart TD
+    Chat["POST /agent/chat"] --> Check["Prepare workspace and run preflight"]
+    Check -->|clean or balance repair| Model["Pydantic AI agent"]
+    Check -->|other failure| Fatal["Fatal event"]
+    Model -->|read| Tools["Request-scoped services"]
+    Tools --> Model
+    Model -->|proposal| Prepare["Validate and seal preview"]
+    Prepare -->|repairable input| Model
+    Prepare -->|deferred| Verify["Verify and coordinate the full group"]
+    Verify -->|valid| Preview["approval_required"]
+    Preview --> Snapshot["history_snapshot"]
+    Model -->|answer| Snapshot
+    Preview -->|explicit user approval| Apply["POST /agent/actions/apply"]
 ```
 
-### Nodes
+1. The chat handler checks the isolated workspace before calling the model. A balance-only failure restricts the turn to account lookup and checkpoint repair.
+2. `PersonalFinanceAgent.stream` builds a fresh agent with `Turn` dependencies. Its 18 ordinary tools cover analysis, attachment inspection and proposal preparation. Independent reads can run concurrently. Demo disables market prices and both attachment tools.
+3. Each successful proposal stays on the host, keyed by tool call ID. The SDK pauses. The host matches requested proposals, prepared actions and deferred calls before coordinating a batch in model order. An incomplete group yields no partial approval.
+4. The caller owns conversation history and pending actions. Only a separate apply request after explicit approval can publish a chat proposal. Apply runs deterministic validation, formatting and Git operations without resuming the model.
 
-| Node | Persona | LLM Role | Tools |
-|------|---------|----------|-------|
-| **Planner** | Task decomposer | Structured-output LLM → `PlannerOutput` | None (classification only) |
-| **Clerk** | Data entry specialist | Clerk LLM + transaction tools | `ledger_commit_transaction`, `ledger_prepare_transaction_update`, `ledger_prepare_transaction_delete`, `ledger_open_account`, `ledger_import_transactions` |
-| **Analyst** | Financial analyst | Analyst LLM + ledger read and market-data tools | `ledger_find_accounts`, `ledger_account_balance`, `ledger_find_transactions`, `ledger_get_transaction`, `ledger_query`, `market_fetch_price` |
-| **Attachment inputs** | Text/image understanding | Direct multimodal model input | Inline `ledger_import_transactions`; explicit approval required |
-| **QA** | Onboarding assistant | QA LLM | None (chitchat only) |
-| **Merge** | Control-flow router | Deterministic (no LLM) | Pops next sub-task or routes to synthesizer |
-| **Synthesizer** | Response composer | Synthesizer LLM | None (weaves pillar outputs into one reply) |
-
-### How a chat turn executes
-
-1. **Planner** receives the user's query + recent conversation context and decomposes it into one or more sub-tasks. Each sub-task has a `route` (TRANSACTION / ANALYTICS / INGESTION / CHITCHAT) and a focused `task` description scoped only to that pillar's work.
-2. The first sub-task is dispatched to its matching **Pillar**. The pillar replaces the user's original message with its scoped sub-task and invokes its LLM → tools → LLM loop.
-3. When the pillar finishes, the **Merge** node checks for remaining sub-tasks. If another sub-task exists, it routes to the next pillar. If the last pillar returned a `PREVIEW` status (awaiting user confirmation), the pipeline stops immediately so the user can approve or reject.
-4. Once all sub-tasks are complete and no PREVIEW is pending, the **Synthesizer** receives all pillar outputs and composes a single coherent response in the user's preferred language.
-5. For single-task requests (most turns), the synthesizer is skipped — the pillar's output goes directly to the user.
-
-This pipeline ensures the LLM operating on transactions never sees analytics tool signatures, the analyst never sees write-tool noise, and each persona receives only the context relevant to its job.
+See [BeanBench](benchmark/README.md) for synthetic ledger checks and paired runtime comparisons.
 
 ---
 
@@ -157,6 +121,7 @@ All endpoints except `/health` accept per-request credentials. Agent-core holds 
 |--------|------|----------|-------------|
 | `GET` | `/health` | JSON | Liveness check with version info |
 | `POST` | `/agent/chat` | **SSE** (text/event-stream) | Chat runs preflight, model and tools. Writes require separate approval and apply. Streams `data:` chunks ending with `[DONE]`. |
+| `POST` | `/agent/actions/apply` | JSON | Verify and apply a previously approved pending action |
 | `POST` | `/agent/stats` | JSON | Per-account spending totals scoped by conversation tag (BQL-backed) |
 | `POST` | `/agent/accounts` | JSON | Valid account prefixes discovered from the ledger |
 | `POST` | `/agent/conversation-title` | JSON | Lightweight LLM title generation for a new conversation |
@@ -167,7 +132,7 @@ All endpoints except `/health` accept per-request credentials. Agent-core holds 
 
 ### SSE chunk format (`/agent/chat`)
 
-A successful stream ends in a `history_snapshot` containing the run ID, conversation messages and usage, followed by `data: [DONE]`. The host handles `approval_required` events containing canonical pending actions. The model sees only a compact summary. A `fatal` event terminates a failed turn. Never infer success from EOF or an older answer.
+A successful stream ends in a `history_snapshot` containing the run ID, conversation messages and usage, followed by `data: [DONE]`. The host retains the sealed pending action from each `approval_required` event. A proposal can have an empty final assistant message. Use the snapshot for the final reply and treat earlier text as provisional. A `fatal` event terminates a failed turn. Never infer success from EOF or an older answer.
 
 ### Request shape (`POST /agent/chat`)
 
@@ -186,7 +151,7 @@ A successful stream ends in a `history_snapshot` containing the run ID, conversa
     "tag": "conv_shanghai_trip",
     "account_whitelist": ["Expenses:Food:Dining"]
   },
-  "messages": [{"role": "human", "content": "..."}],
+  "messages": [{"role": "user", "content": "..."}],
   "ledger": {
     "entry_path": "data/main.beancount",
     "sidecar_main_path": "data/agent_inc/main.beancount",
@@ -207,7 +172,7 @@ In local mode, `repo.url` and `repo.token` are ignored — agent-core always ope
 | `LOCAL_REPO_URL` | Local only | — | Path to local Git repository (required when `AGENT_MODE=local`) |
 | `AGENT_HOST` | No | `0.0.0.0` | Server bind address |
 | `AGENT_PORT` | No | `8000` | Server bind port |
-| `OPENAI_API_KEY` | Local only | — | LLM API key (in cloud mode this is provided per-request) |
+| `OPENAI_API_KEY` | Legacy route only | — | The deprecated `/agent/run` reads this key. Chat and title requests supply `api_key` directly. |
 | `OPENAI_MODEL` | No | `gpt-4o` | Default LLM model name (overridable per-request) |
 | `OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
 | `WORKSPACE_TTL_SECONDS` | No | `900` | Clone cache TTL in seconds. `0` = no caching (fresh clone every request). `-1` = unlimited TTL (self-hosted). Recommended: `86400` (24h) for local mode, `900` (15m) for cloud mode. |
@@ -245,7 +210,6 @@ docker run -d \
   -p 8000:8000 \
   -e AGENT_MODE=local \
   -e LOCAL_REPO_URL=/data/ledger \
-  -e OPENAI_API_KEY=sk-... \
   -e OPENAI_MODEL=deepseek-chat \
   -e WORKSPACE_TTL_SECONDS=86400 \
   -v /home/user/my-ledger:/data/ledger:rw \
@@ -264,13 +228,10 @@ A `deploy/compose.yml` template is available in the BeanPilot monorepo. Agent-co
 cd agent-core
 
 # Install with dev dependencies
-uv sync --dev
+uv sync --locked --extra dev
 
 # Lint
 uv run ruff check src/
-
-# Type check
-uv run mypy src/
 
 # Run tests
 uv run pytest src/agent_core/tests/ -v
@@ -287,18 +248,18 @@ API Layer (main.py)
 Service Layer (services/)
   └── Deterministic: Git clone, bean-check, preflight, business logic
 
-Agent Layer (agent.py)
-  └── LangGraph state graph, intent routing, LLM calls, tool schemas
+Agent Layer (agent.py, provider.py)
+  └── Pydantic AI event loop and request-scoped model factory
 
-Tool Layer (thin @tool wrappers)
-  └── Schema definitions → delegate to Service Layer
+Tool Layer (workflow/)
+  └── Typed adapters delegate to injected services through RunContext[Turn]
 ```
 
-Operations computers handle well (Git, validation, file I/O) execute deterministically before any LLM is invoked. This ensures infrastructure failures are caught early with zero token cost.
+The service prepares the workspace and runs preflight before the first model call. It checks proposals again during preparation and approved apply.
 
 ### Python API migration
 
-The direct confirmation modules under `agent_core.ledger` have been retired. Use `services.queries.LedgerQueryService` for reads, `services.mutations.preparation.MutationPreparationService` for drafts and `services.mutations.application.PendingActionApplicationService` for approved actions. Import individual tools from `workflow.tools`. The planner state fields and pillar-specific workflow exports have been removed.
+The direct confirmation modules under `agent_core.ledger` have been retired. Use `services.queries.LedgerQueryService` for reads, `services.mutations.preparation.MutationPreparationService` for drafts and `services.mutations.application.PendingActionApplicationService` for approved actions. The `workflow` package exports `MODEL_TOOLS` and `Turn`. Import individual adapters from `workflow.analysis`, `workflow.attachments` or `workflow.proposals`. Title generation lives in `provider.py` and uses a separate tool-free request.
 
 ### Key invariants
 
@@ -307,7 +268,7 @@ The direct confirmation modules under `agent_core.ledger` have been retired. Use
 - `bean-check` after every write; auto-revert on failure
 - Fail closed on formatter errors and revalidate rewritten files before publication
 - Token never stored to disk; passed through `GIT_ASKPASS` helper script
-- Container destroyed after each request in cloud mode; zero persistent state
+- Request workspace cleaned after each operation. A disposable clone cache may survive within its TTL.
 
 ---
 

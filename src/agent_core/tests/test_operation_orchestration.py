@@ -136,7 +136,7 @@ async def test_chat_handler_preserves_stream_event_order(
         yield {"type": "history_snapshot", "messages": []}
 
     agent.stream = stream
-    handler = ChatOperationHandler(agent, lifecycle, git)
+    handler = ChatOperationHandler(agent, lifecycle)
 
     chunks = [
         chunk

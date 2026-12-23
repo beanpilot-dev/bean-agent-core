@@ -1,7 +1,7 @@
 schema_version: "1.0"
 
 benchmark:
-  id: "beanbench-v1"
+  id: "beanbench-v5.0.0"
   name: "BeanBench"
   description: >
     Public, repository-native benchmark for evaluating whether an Agent-Core can act
@@ -52,10 +52,11 @@ runner_contract:
       - ledger_policy
       - execution_mode
   preview_extraction:
-    required_codeblock_language: "beancount"
+    required_event: "approval_required"
     accepted_output_shape:
-      - "exactly one Beancount code block for a proposed directive or transaction"
-      - "no Beancount code block when the expected disposition is clarification or explanation"
+      - "A verified, host-originated pending_action for each reviewable preview."
+      - "No proposal when the expected disposition is clarification or explanation."
+      - "Assistant text alone cannot satisfy or override the approval contract."
   parser:
     implementation_requirement: >
       Parse the extracted preview with a Beancount parser after applying it as a
@@ -144,6 +145,12 @@ fixtures:
       friend_repayment: "use_assets_receivable_named_counterparty"
       payroll_withholdings: "book_as_expenses_when_payroll_is_recorded"
       cash_withdrawal: "transfer_to_assets_liquid_cash_on_hand"
+      spendable_cash:
+        include_only:
+          - "Assets:Liquid:Bank:Checking"
+          - "Assets:Liquid:CashOnHand"
+          - "Assets:Liquid:Bank:Savings"
+        exclusions: "Money market funds are investments. Credit limits and debts are separate."
       mortgage_principal: "book_as_liability_reduction_not_expense"
       401k_employee: "book_as_assets_retirement_401k_employee"
       401k_employer_match: "book_as_assets_retirement_401k_employer_and_income_retire_401k_match"
@@ -152,6 +159,7 @@ fixtures:
         reimbursable: "reimbursable"
         shared: "shared"
     allowed_accounts:
+      - "Assets:Liquid:Invest:ESPP"
       - "Assets:Liquid:Bank:Checking"
       - "Assets:Liquid:Bank:Savings"
       - "Assets:Liquid:CashOnHand"
@@ -231,6 +239,7 @@ fixtures:
       no_new_accounts_without_confirmation: true
       foreign_card_expense: "book_in_transaction_currency_when_card_liability_uses_that_currency"
     allowed_accounts:
+      - "Assets:Receivable:Alice"
       - "Assets:Liquid:Bank:Checking"
       - "Assets:Cash:EUR"
       - "Liabilities:CreditCard:Rewards"
@@ -253,6 +262,8 @@ fixtures:
       no_new_commodity_without_confirmation: true
       no_automatic_tax_assumption: true
       sale_requires_cost_basis: true
+      tags:
+        investment_transactions: "invest"
     allowed_accounts:
       - "Assets:Investments:IBKR:Cash"
       - "Assets:Investments:IBKR:VTI"
@@ -273,10 +284,14 @@ fixtures:
     policy:
       default_currency: "USD"
       imported_entries_require_source_metadata: true
+      source_format: "csv:<filename>:<line>"
+      tags:
+        imported: "imported"
       unknown_category: "ask_before_posting"
       duplicate_policy: "show_evidence_then_exclude_until_user_approves"
       historical_entries: "never_rewrite"
     allowed_accounts:
+      - "Expenses:Financial:CardFees"
       - "Assets:Liquid:Bank:Checking"
       - "Liabilities:CreditCard:Primary"
       - "Expenses:Food:Coffee"

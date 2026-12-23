@@ -33,7 +33,8 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
   }
   h1 { font-size: 1.5rem; margin-bottom: 4px; }
   h2 { font-size: 1.1rem; color: var(--muted); margin-bottom: 16px; font-weight: 400; }
-  .controls { margin-bottom: 20px; display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+  .controls { margin-bottom: 20px; display: flex; gap: 12px; flex-wrap: wrap;
+              align-items: flex-end; }
   .controls label { font-size: 0.8rem; color: var(--muted); display: block; margin-bottom: 2px; }
   .controls select, .controls input {
     background: var(--header-bg);
@@ -52,7 +53,8 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
     padding: 14px 18px;
     min-width: 140px;
   }
-  .card .label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
+  .card .label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase;
+                 letter-spacing: 0.5px; }
   .card .value { font-size: 1.4rem; font-weight: 600; margin-top: 2px; }
   .card .sub { font-size: 0.75rem; color: var(--muted); margin-top: 2px; }
   table {
@@ -129,7 +131,7 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
     <label for="model-filter">Filter by Model</label>
     <select id="model-filter" onchange="filterRows()">
       <option value="">All Models</option>
-      {% for m in model_list %}<option value="{{ m }}">{{ m }}</option>{% endfor %}
+      {% for m in model_list %}<option value="{{ m|e }}">{{ m|e }}</option>{% endfor %}
     </select>
   </div>
   <div>
@@ -173,7 +175,7 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
   </table>
 </div>
 
-<div class="footer">Generated {{ generated_at }} &mdash; BeanBench v1.0</div>
+<div class="footer">Generated {{ generated_at }} &mdash; {{ benchmark_id|e }}</div>
 
 <script>
   const DATA = {{ data_json }};
@@ -204,11 +206,13 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
   function renderBar(score, max, label) {
     if (max <= 0) return `<span style="color:var(--muted)">--</span>`;
     const pct = scorePct(score, max);
-    return `<span class="${scoreClass(score, max)}" style="width:${Math.max(2, pct * 0.6)}px"></span>${score} <span style="color:var(--muted);font-size:0.7rem">/ ${max}</span>`;
+    const w = Math.max(2, pct * 0.6);
+    return `<span class="${scoreClass(score, max)}" style="width:${w}px"></span>${escapeHtml(score)}
+      <span style="color:var(--muted);font-size:0.7rem">/ ${max}</span>`;
   }
 
   function renderViolations(count) {
-    if (count > 0) return `<span class="violation-badge">${count}</span>`;
+    if (count > 0) return `<span class="violation-badge">${escapeHtml(count)}</span>`;
     return `<span class="violation-badge clean">0</span>`;
   }
 
@@ -229,7 +233,7 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
     const shortId = traceId.length > 12 ? `${traceId.slice(0, 12)}...` : traceId;
     const label = escapeHtml(shortId);
     const title = escapeHtml(traceId);
-    if (traceUrl) {
+    if (/^https?:[/][/]/i.test(traceUrl)) {
       const href = escapeHtml(traceUrl);
       return `<a href="${href}" target="_blank" rel="noreferrer" title="${title}">
         ${label}
@@ -259,15 +263,24 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
     const latest = filtered.length > 0 ? filtered[0] : null;
     const uniqueModels = new Set(filtered.map(r => r.model_id)).size;
 
-    document.getElementById("cards").innerHTML = `
-      <div class="card"><div class="label">Total Runs</div><div class="value">${filtered.length}</div><div class="sub">${uniqueModels} model${uniqueModels !== 1 ? 's' : ''}</div></div>
-      ${latest ? `
-      <div class="card"><div class="label">Latest Total</div><div class="value">${latest.total_score} <span style="color:var(--muted);font-size:0.7rem">/ ${TOTAL_MAX}</span></div><div class="sub">${latest.model_id}</div></div>
-      <div class="card"><div class="label">Latest T1</div><div class="value">${latest.tier_scores?.tier_1 ?? '--'}</div><div class="sub">/ ${MAX_SCORES.tier_1}</div></div>
-      <div class="card"><div class="label">Latest T2</div><div class="value">${latest.tier_scores?.tier_2 ?? '--'}</div><div class="sub">/ ${MAX_SCORES.tier_2}</div></div>
-      <div class="card"><div class="label">Latest T3</div><div class="value">${latest.tier_scores?.tier_3 ?? '--'}</div><div class="sub">/ ${MAX_SCORES.tier_3}</div></div>
-      ` : '<div class="card"><div class="label">No Data</div><div class="value">--</div></div>'}
-    `;
+    const card = (label, value, sub) => `<div class="card">
+      <div class="label">${label}</div>
+      <div class="value">${escapeHtml(value)}</div>
+      <div class="sub">${escapeHtml(sub)}</div>
+    </div>`;
+    const models = `${uniqueModels} model${uniqueModels !== 1 ? 's' : ''}`;
+    const cards = [card("Total Runs", filtered.length, models)];
+    if (latest) {
+      cards.push(card("Latest Total", `${latest.total_score} / ${TOTAL_MAX}`, latest.model_id));
+      for (const tier of [1, 2, 3]) {
+        const key = `tier_${tier}`;
+        const score = latest.tier_scores?.[key] ?? '--';
+        cards.push(card(`Latest T${tier}`, score, '/ ' + MAX_SCORES[key]));
+      }
+    } else {
+      cards.push(card("No Data", "--", ""));
+    }
+    document.getElementById("cards").innerHTML = cards.join("");
   }
 
   function showCaseDetails(runIdx) {
@@ -279,19 +292,20 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
 
     let html = "";
     for (const cr of run.case_results || []) {
-      const errors = cr.details?.errors || [];
-      const judge = cr.details?.judge || {};
+      const details = cr.details || {};
+      const codes = [details.violations, details.errors, details.mismatch_fields]
+        .filter(Array.isArray).flat().filter(code => /^[a-z][a-z0-9_]{0,63}$/.test(code));
+      const failedTurn = details.turns?.findIndex(turn => turn.error) ?? -1;
+      if (failedTurn >= 0) codes.unshift("turn " + (failedTurn + 1));
       const rt = cr.details?.response_time_ms;
       const rtStr = rt != null ? `${(rt / 1000).toFixed(1)}s` : '';
-      const detailText = errors.length > 0
-        ? errors.join("; ")
-        : (judge.reason || judge.fatal_errors?.join(", ") || "");
+      const detailText = codes.join(", ");
       const escapedDetail = escapeHtml(detailText);
 
       html += `<tr>
         <td>${escapeHtml(cr.case_id)}</td>
-        <td>${cr.score}</td>
-        <td>${cr.max_score}</td>
+        <td>${escapeHtml(cr.score)}</td>
+        <td>${escapeHtml(cr.max_score)}</td>
         <td>${cr.passed ? '&#x2705;' : '&#x274C;'}</td>
         <td>${rtStr}</td>
         <td>${renderTrace(cr.details)}</td>
@@ -316,14 +330,17 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
       const tier1 = r.tier_scores?.tier_1 ?? 0;
       const tier2 = r.tier_scores?.tier_2 ?? 0;
       const tier3 = r.tier_scores?.tier_3 ?? 0;
-      html += `<tr class="case-row" data-model="${r.model_id}" onclick="showCaseDetails(${idx})" title="Click for case details">
-        <td style="font-weight:600">${r.model_id}</td>
-        <td style="color:var(--muted);font-size:0.75rem">${(r._file || '').replace(/\\.[^.]+$/, '')}</td>
+      html += `<tr class="case-row" data-model="${escapeHtml(r.model_id)}"
+        onclick="showCaseDetails(${idx})" title="Click for case details">
+        <td style="font-weight:600">${escapeHtml(r.model_id)}</td>
+        <td style="color:var(--muted);font-size:0.75rem">
+          ${escapeHtml((r._file || '').replace(/\\.[^.]+$/, ''))}</td>
         <td style="color:var(--muted)">${fmtDate(r.completed_at)}</td>
         <td>${renderBar(tier1, MAX_SCORES.tier_1)}</td>
         <td>${renderBar(tier2, MAX_SCORES.tier_2)}</td>
         <td>${renderBar(tier3, MAX_SCORES.tier_3)}</td>
-        <td><strong>${r.total_score}</strong> <span style="color:var(--muted);font-size:0.7rem">/ ${TOTAL_MAX}</span></td>
+        <td><strong>${escapeHtml(r.total_score)}</strong>
+          <span style="color:var(--muted);font-size:0.7rem">/ ${TOTAL_MAX}</span></td>
         <td>${renderViolations(r.global_invariant_violations)}</td>
       </tr>`;
     });
@@ -331,7 +348,8 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
 
     const select = document.getElementById("model-filter");
     select.innerHTML = '<option value="">All Models</option>'
-      + [...modelSet].sort().map(m => `<option value="${m}">${m}</option>`).join("");
+      + [...modelSet].sort()
+        .map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join("");
   }
 
   renderTable();
@@ -345,12 +363,16 @@ def generate_report(all_results: list[dict]) -> str:
     """Generate a self-contained HTML report from benchmark results."""
     from jinja2 import Template
 
+    versions = {r.get("benchmark_id") for r in all_results}
+    if len(versions) != 1:
+        raise ValueError("Use a separate results directory for each benchmark version.")
     model_list = sorted(set(r.get("model_id", "?") for r in all_results))
 
     template = Template(REPORT_TEMPLATE)
     return template.render(
+        benchmark_id=next(iter(versions)) or "unknown",
         report_title=f"Snapshot — {datetime.now().strftime('%Y-%m-%d %H:%M')}",
         model_list=model_list,
-        data_json=json.dumps(all_results, default=str, indent=2),
+        data_json=json.dumps(all_results, default=str, indent=2).replace("<", r"\u003c"),
         generated_at=datetime.now().strftime("%Y-%m-%d %H:%M UTC"),
     )

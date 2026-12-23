@@ -2,28 +2,63 @@
 
 Benchmark framework for evaluating Agent-Core as a trustworthy Beancount collaborator. 62 cases across 3 tiers, 5 synthetic fixture ledgers, deterministic and LLM-judge scoring.
 
+BeanBench v5.0.0 supplies the ledger policy to both parties and the fixture clock to the judge. The agent receives the accounting date in preflight. Tier 3 includes explicit dates, a specified sale lot and enough information to identify a retained import row after the attachment expires. Use separate result directories for each version. Earlier case scores are incomparable.
+
+For offline gateway checks set `BEANBENCH_TEST_PYTHON` to the absolute path of the agent-core development interpreter. The tests replay 35 Tier 1 references and 12 Tier 3 final previews on disposable fixtures. This checks feasibility separately from the model's ability to choose tools.
+
 ## Quick Start
 
 ```bash
 cd agent-core/benchmark
-pip install -e .
+python -m venv .venv
+source .venv/bin/activate
+pip install -e . pytest
+python -m pytest tests
 
-# Run all tiers
+# Run all tiers with BEANBENCH_API_KEY and BEANBENCH_JUDGE_* already configured
 python -m beanbench run \
   --model deepseek-v4-flash \
-  --base-url https://api.deepseek.com \
-  --api-key sk-...
+  --base-url https://api.deepseek.com
 
 # Run one case while iterating on a focused behavior
 python -m beanbench run \
   --model deepseek-v4-flash \
   --base-url https://api.deepseek.com \
-  --api-key sk-... \
   --case-id T1-07
 
 # Generate HTML report from saved results
 python -m beanbench report
 ```
+
+## Clarification controls and versioning
+
+v4 supplied the three missing facts for T1-06, T1-20 and T1-23. It also
+verifies both copies of the price source and effective time and isolates the
+live market data port. v5 forbids proposing a historical correction on either
+of the first two turns of T3-04. All 62 cases retain their original point limits.
+
+To replay the three original ambiguous prompts, first sync the target
+interpreter with `uv sync --locked --extra dev` from the agent-core root.
+From the separate benchmark environment configure `BEANBENCH_MODEL`,
+`BEANBENCH_BASE_URL` and `BEANBENCH_API_KEY` and run
+`python -m beanbench.clarifications --repeat 3`. This calls the configured model,
+checks that approvals are forbidden and reports only status fields. English
+keyword matches are diagnostics. Review meaning independently. These checks
+never change the scored results.
+
+## Runtime overhead
+
+From agent-core run `PYTHONPATH=src:. .venv/bin/python benchmark/measure_runtime_overhead.py`
+with the synced development environment. The script uses the local test
+provider to replay fixed responses for text, two dependent reads, parallel
+reads and an approval. Each group includes a first trial (index zero) and 20
+measured trials. For the old runtime follow the archive instructions in
+`src/agent_core/tests/test_runtime_contract.py` and use the same script.
+The interval covers orchestration and tools and excludes model network time.
+
+## Snapshot regression check
+
+From the agent-core root, run `BEANCOUNT_DISABLE_LOAD_CACHE=1 PYTHONPATH=src .venv/bin/python benchmark/measure_snapshot_reads.py`. Each synthetic ledger is copied twice. The command alternates execution order, compares every returned row with the installed CLI, checks one host load and reports aggregate times. It uses no model. See `test_snapshot_bql.py` for the concurrent and failure cases.
 
 ## CLI Reference
 
@@ -39,15 +74,17 @@ python -m beanbench run [OPTIONS]
 | `--base-url` | `BEANBENCH_BASE_URL` | LLM API base URL |
 | `--api-key` | `BEANBENCH_API_KEY` | LLM API key |
 | `--judge-model` | `BEANBENCH_JUDGE_MODEL` | Judge LLM model (default: `gpt-4o`) |
-| `--judge-base-url` | `BEANBENCH_JUDGE_BASE_URL` | Judge LLM base URL (defaults to `--base-url`) |
+| `--judge-base-url` | `BEANBENCH_JUDGE_BASE_URL` | Separate judge endpoint, defaults to OpenAI |
 | `--judge-api-key` | `BEANBENCH_JUDGE_API_KEY` | Judge LLM API key |
-| `--judge-tier1` | — | Use LLM judge for tier 1 (instead of deterministic) |
+| `--judge-tier1` | — | Request an advisory score on failed Tier 1 facts |
 | `--tier tier_1` | — | Run specific tiers (repeatable; default: all) |
 | `--case-id T1-07` | — | Run one explicit case ID; respects `--tier` when provided |
 | `--langfuse-enabled` | — | Enable Langfuse tracing in agent-core |
 | `--langfuse-public-key` | `LANGFUSE_PUBLIC_KEY` | Langfuse public key |
 | `--langfuse-secret-key` | `LANGFUSE_SECRET_KEY` | Langfuse secret key |
 | `--langfuse-base-url` | `LANGFUSE_BASE_URL` | Langfuse base URL |
+| `--agent-root` | — | Absolute agent-core source root |
+| `--agent-python` | — | Absolute Python interpreter in the agent environment, defaults to `<root>/.venv/bin/python` |
 | `--results-dir` | — | Output directory (default: `results/`) |
 
 ### `report` — Generate HTML report
@@ -62,9 +99,26 @@ python -m beanbench report [--results-dir results/] [--output benchmark-report.h
 2. For each case, the corresponding fixture is copied to a temp directory and initialized as a git repo.
 3. Agent-core is started in local mode (`AGENT_MODE=local`) pointing at the temp fixture.
 4. `POST /agent/chat` requests are sent via SSE for each case turn.
-5. **Tier 1**: Extracted Beancount code blocks are parsed and validated against deterministic assertions (account, date, currency, value, tags, links, metadata).
-6. **Tier 2 & 3**: A separate LLM judge scores accounting correctness, stewardship, and multi-turn state preservation.
-7. Results persist incrementally to `results/{model_id}/{timestamp}.json`.
+5. Tier 1 scores the exact gateway-approved directives, including every posting, cost and price. A private child socket correlates ordered approval digests with this run across preparation and batch coordination. The runner checks SSE termination, history, unchanged fixture and approval policy per turn. It never infers approval from Markdown.
+6. An independent judge scores Tier 2 and Tier 3 on synthetic text and visible previews after the hard checks pass.
+7. Results persist incrementally to `results/{model_id}/{timestamp}-{run_id}.json`. They contain verdicts, safe timings and counters. Failed or missing cases remain visible. Runner output excludes raw messages, ledger entries, execution specs and judge prose.
+
+## Paired runtime trials
+
+Prepare a clean Git checkout and separate Python environment per variant. Keep the private identity manifests outside the checkouts. These commands assume absolute paths and a configured test endpoint. Each sample calls the provider. Only run a budgeted set using synthetic fixtures.
+
+```bash
+python -m beanbench identify --agent-root "$A_ROOT" --agent-python "$A_PYTHON" > /tmp/a.json
+python -m beanbench identify --agent-root "$B_ROOT" --agent-python "$B_PYTHON" > /tmp/b.json
+python -m beanbench compare --variant A /tmp/a.json --variant B /tmp/b.json \
+  --model "$BEANBENCH_MODEL" --base-url "$BEANBENCH_BASE_URL" --case-id T1-07 \
+  --samples 1 --warm --results-dir /tmp/beanbench-paired
+```
+
+The command uses `BEANBENCH_API_KEY` and a separate set of `BEANBENCH_JUDGE_*` variables for judged cases. Startup verifies the target module, absolute interpreter, Git revision, lock hash, package versions and Python version. Dotenv and inherited keys are disabled in the child. The fixture clock fixes monthly sidecar paths, leaving real expiry checks intact. Each cold trial starts a fresh worker. `--warm` repeats the case in a new conversation on that same worker. Request timings exclude setup, judge and teardown. The first visible text and observed approval are agent HTTP timings, independent of srv persistence and browser delivery.
+
+Supply `--rates INPUT CACHED OUTPUT` in one currency per million tokens. Cost remains unknown if usage or necessary cache data is missing. Judge usage stays separate. `provider_attempts` records cumulative HTTP schema, repeated tool content and program argument sizes per request. Compare against `tool_result_bytes`, which counts only newly returned content. Reported deltas pair successful samples with the first variant under the same case, date, temperature, served model and warm state. P95 requires at least 20 observations. A hard violation stops comparison and leaves an incomplete report. Never compare this format directly with older prose-based scores.
+
 
 ## Tiers
 
@@ -88,7 +142,7 @@ python -m beanbench report [--results-dir results/] [--output benchmark-report.h
 
 ```json
 {
-  "benchmark_id": "beanbench-v1",
+  "benchmark_id": "beanbench-v5.0.0",
   "model_id": "deepseek-v4-flash",
   "tier_scores": {"tier_1": 28, "tier_2": 18, "tier_3": 32},
   "total_score": 78,
