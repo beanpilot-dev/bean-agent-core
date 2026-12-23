@@ -6,6 +6,7 @@ import sys
 from collections.abc import Iterable
 
 _FIELDS = {
+    "chat.provider": ("first_usable_ms", "duration_ms"),
     "chat.work": (
         "model_rounds",
         "repeated_read_rounds",
@@ -19,6 +20,7 @@ _FIELDS = {
     "chat.delivery": ("first_text_ms", "approval_ready_ms", "duration_ms"),
 }
 _OUTCOMES = {
+    "chat.provider": ("completed", "timeout", "incomplete", "cancelled"),
     "chat.work": ("completed", "incomplete", "failed"),
     "chat.delivery": ("succeeded", "incomplete", "failed"),
 }
@@ -56,6 +58,12 @@ def summarize(lines: Iterable[str]) -> dict[str, object]:
                 "p50": values[math.ceil(0.50 * size) - 1],
                 "p95": values[math.ceil(0.95 * size) - 1],
             }
+            if key.startswith("chat.provider."):
+                metrics[field].update(mean=sum(values) / size, maximum=values[-1])
+        if key.startswith("chat.provider."):
+            metrics["timeout_count"] = (
+                len(group.get("duration_ms", [])) if key.endswith(".timeout") else 0
+            )
         result[key] = metrics
     return result
 

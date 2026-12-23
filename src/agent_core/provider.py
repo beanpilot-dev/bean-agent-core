@@ -1,27 +1,88 @@
 """Request-scoped model composition shared by conversations and titles."""
 
 import asyncio
+import json
 import logging
 import os
+import re
 from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx2 as httpx
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient, omit
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
-from pydantic_ai import Agent
-from pydantic_ai.messages import ModelResponse
-from pydantic_ai.models import Model
-from pydantic_ai.models.openai import OpenAIChatModel, OpenAIStreamedResponse
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.openai import (
+    OpenAIChatModel,
+    OpenAIStreamedResponse,
+)
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.settings import ModelSettings
 
+from .context import agent_request_id
+
 FIRST_BYTE_TIMEOUT = 35
+PROGRESS_TIMEOUT = 35
+CALL_TIMEOUT = 90
+TURN_TIMEOUT = 110
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _Call:
+    attempt: int
+    start: float
+    deadline: float
+    progress: float | None = None
+    first: float | None = None
+    outcome: str | None = None
+
+    def check(self) -> float:
+        deadline = min(self.deadline, (self.progress or self.start) + PROGRESS_TIMEOUT)
+        if asyncio.get_running_loop().time() >= deadline:
+            self.finish("timeout")
+            raise TimeoutError("Provider deadline exceeded")
+        return deadline
+
+    def advance(self) -> None:
+        self.check()
+        self.progress = asyncio.get_running_loop().time()
+        if self.first is None:
+            self.first = self.progress
+
+    def finish(self, outcome: str) -> None:
+        if self.outcome is not None:
+            return
+        self.outcome = outcome
+        request_id = agent_request_id.get() or ""
+        logger.info(
+            "%s",
+            json.dumps(
+                {
+                    "event": "chat.provider",
+                    "request_id": request_id
+                    if re.fullmatch(
+                        r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", request_id
+                    )
+                    else None,
+                    "attempt": self.attempt,
+                    "outcome": outcome,
+                    "first_usable_ms": None
+                    if self.first is None
+                    else round((self.first - self.start) * 1000),
+                    "duration_ms": round((asyncio.get_running_loop().time() - self.start) * 1000),
+                },
+                separators=(",", ":"),
+            ),
+        )
 
 
 @dataclass(repr=False)
@@ -31,11 +92,26 @@ class _PrefetchedBody(httpx.AsyncByteStream):
     original: httpx.AsyncByteStream
     blocks: AsyncIterator[bytes]
     first: bytes | None
+    call: _Call
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         if self.first is not None:
             yield self.first
-            async for block in self.blocks:
+            while True:
+                # Bound each pull, including SDK peek, comments and incomplete
+                # frames. Never cancel a consumer suspended at our yield.
+                try:
+                    async with asyncio.timeout_at(self.call.check()):
+                        block = await anext(self.blocks, None)
+                    self.call.check()
+                except (TimeoutError, httpx.TimeoutException):
+                    self.call.finish("timeout")
+                    raise
+                except asyncio.CancelledError:
+                    self.call.finish("cancelled")
+                    raise
+                if block is None:
+                    break
                 yield block
 
     async def aclose(self) -> None:
@@ -44,6 +120,40 @@ class _PrefetchedBody(httpx.AsyncByteStream):
                 await self.blocks.aclose()
         finally:
             await self.original.aclose()
+
+
+def _complete_tail(tail: bytes) -> bool:
+    if not tail:
+        return True
+    normalized = tail.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    if normalized.endswith(b"\n\n"):
+        return True
+    # Some providers omit the last blank line for a terminal marker or a
+    # comment. Require a frame boundary before it to avoid hiding partial data.
+    _, boundary, suffix = normalized.rpartition(b"\n\n")
+    if not boundary and len(tail) == 128:
+        return False
+    return suffix in (b"data: [DONE]\n", b"data:[DONE]\n") or (
+        suffix.startswith(b":") and suffix.endswith(b"\n") and suffix.count(b"\n") == 1
+    )
+
+
+def _guard_sse_eof(response: httpx.Response) -> None:
+    # The SDK silently drops a final frame without a blank line. That can turn
+    # a partial tool into an "empty" response eligible for replay. Observe only
+    # a bounded decoded suffix so compressed and split frames work as usual.
+    decoded = response.aiter_bytes
+
+    async def checked(chunk_size: int | None = None) -> AsyncGenerator[bytes, None]:
+        tail = b""
+        async with aclosing(decoded(chunk_size)) as blocks:
+            async for block in blocks:
+                tail = (tail + block[-128:])[-128:]
+                yield block
+        if not _complete_tail(tail):
+            raise ValueError("Incomplete provider frame")
+
+    response.aiter_bytes = checked
 
 
 class _ChatClient(DefaultAsyncHttpxClient):
@@ -55,6 +165,8 @@ class _ChatClient(DefaultAsyncHttpxClient):
         self.retry_initial = retry_initial
         self.attempts = 0
         self.retried = False
+        self.deadline: float | None = None
+        self.current: _Call | None = None
 
     async def send(
         self, request: httpx.Request, *, stream: bool = False, **kwargs
@@ -65,34 +177,61 @@ class _ChatClient(DefaultAsyncHttpxClient):
         # stack it on top of a timeout recovery for the same model request.
         if self.retried and not stream:
             raise RuntimeError("Initial request already retried")
-        self.attempts += 1
-        if not (self.retry_initial and self.attempts == 1 and stream):
-            return await super().send(request, stream=stream, **kwargs)
-        try:
-            return await self._open_stream(request, **kwargs)
-        except (httpx.ConnectTimeout, httpx.ReadTimeout, TimeoutError):
-            if self.attempts >= self.limit:
-                raise
-            self.retried = True
+        while True:
+            response = None
+            now = asyncio.get_running_loop().time()
+            if self.deadline is None:
+                self.deadline = now + TURN_TIMEOUT
+            if now >= self.deadline:
+                raise TimeoutError("Provider turn deadline exceeded")
             self.attempts += 1
-            return await self._open_stream(request, **kwargs)
-
-    async def _open_stream(self, request: httpx.Request, **kwargs) -> httpx.Response:
-        # Cover both connection setup and a stall after 200 headers. Once any
-        # bytes arrive (even a partial SSE frame), only the SDK consumes them.
-        async with asyncio.timeout(FIRST_BYTE_TIMEOUT):
-            response = await super().send(request, stream=True, **kwargs)
-            if response.is_success and not response.is_stream_consumed:
-                try:
-                    body = response.stream
-                    if not isinstance(body, httpx.AsyncByteStream):
-                        raise TypeError("Expected async provider stream")
-                    blocks = body.__aiter__()
-                    response.stream = _PrefetchedBody(body, blocks, await anext(blocks, None))
-                except BaseException:
-                    await response.aclose()
+            call = self.current = _Call(self.attempts, now, min(now + CALL_TIMEOUT, self.deadline))
+            try:
+                async with asyncio.timeout_at(min(call.check(), now + FIRST_BYTE_TIMEOUT)):
+                    response = await super().send(request, stream=stream, **kwargs)
+                    if stream and not response.is_stream_consumed and not response.is_success:
+                        # The SDK reads HTTP errors outside send(). Bound that
+                        # read here and never replay an error status.
+                        try:
+                            await response.aread()
+                        finally:
+                            await response.aclose()
+                    if stream and response.is_success:
+                        _guard_sse_eof(response)
+                        if not response.is_stream_consumed:
+                            await self._prefetch(response, call)
+                    elif not response.is_success:
+                        call.finish("incomplete")
+                    return response
+            except (httpx.ConnectTimeout, httpx.ReadTimeout, TimeoutError):
+                call.finish("timeout")
+                if not (
+                    self.retry_initial
+                    and stream
+                    and self.attempts == 1
+                    and self.limit > 1
+                    and (response is None or response.is_success)
+                ):
                     raise
-            return response
+                self.retried = True
+            except asyncio.CancelledError:
+                call.finish("cancelled")
+                raise
+            except Exception:
+                call.finish("incomplete")
+                raise
+
+    @staticmethod
+    async def _prefetch(response: httpx.Response, call: _Call) -> None:
+        try:
+            body = response.stream
+            if not isinstance(body, httpx.AsyncByteStream):
+                raise TypeError("Expected async provider stream")
+            blocks = body.__aiter__()
+            response.stream = _PrefetchedBody(body, blocks, await anext(blocks, None), call)
+        except BaseException:
+            await response.aclose()
+            raise
 
 
 def configure_provider_logging() -> None:
@@ -107,8 +246,15 @@ def validate_model_name(model: str) -> str:
     return model
 
 
+def _nonempty(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 class ChatStream(OpenAIStreamedResponse):
     """Reject incomplete indexed fragments before the SDK can drop a batch member."""
+
+    call: _Call | None = None
+    complete: bool = False
 
     async def validate_chunks(self) -> AsyncIterator[ChatCompletionChunk]:
         indices: set[int] = set()
@@ -153,6 +299,16 @@ class ChatStream(OpenAIStreamedResponse):
                             raise ValueError("Conflicting tool identity")
                     if call.function and call.function.name and call.function.name.strip():
                         names.add(index)
+                if self.call and (
+                    _nonempty(choice.delta.content)
+                    or _nonempty(getattr(choice.delta, "reasoning_content", None))
+                    or any(
+                        tool.function
+                        and (_nonempty(tool.function.name) or _nonempty(tool.function.arguments))
+                        for tool in choice.delta.tool_calls or []
+                    )
+                ):
+                    self.call.advance()
                 if choice.finish_reason:
                     finished = True
                     if choice.finish_reason != ("tool_calls" if indices else "stop"):
@@ -160,6 +316,7 @@ class ChatStream(OpenAIStreamedResponse):
             yield chunk
         if indices != names or indices != ids.keys() or indices != set(range(len(indices))):
             raise ValueError("Incomplete tool group")
+        self.complete = finished
 
 
 class ChatModel(OpenAIChatModel):
@@ -168,6 +325,33 @@ class ChatModel(OpenAIChatModel):
     @property
     def missed_usage(self) -> bool:
         return self.transport is not None and self.transport.retried
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse, None]:
+        # Transport EOF precedes decoded-frame and tool group validation.
+        # Only report completion after the SDK has consumed a valid finish.
+        outcome = "incomplete"
+        try:
+            async with super().request_stream(
+                messages, model_settings, model_request_parameters, run_context
+            ) as stream:
+                if isinstance(stream, ChatStream) and self.transport:
+                    stream.call = self.transport.current
+                yield stream
+            if isinstance(stream, ChatStream) and stream.complete:
+                outcome = "completed"
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        finally:
+            if self.transport and self.transport.current:
+                self.transport.current.finish(outcome)
 
     def _process_response(
         self,
@@ -197,11 +381,15 @@ class ChatModel(OpenAIChatModel):
             )
         ):
             raise ValueError("Invalid completion")
-        return super()._process_response(
+        result = super()._process_response(
             response,
             include_raw_annotations=include_raw_annotations,
             include_unmapped_response_data=include_unmapped_response_data,
         )
+        if self.transport and self.transport.current:
+            self.transport.current.advance()
+            self.transport.current.finish("completed")
+        return result
 
     @property
     def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
@@ -264,7 +452,11 @@ class ModelFactory:
                 provider = OpenAICompatibleProvider("custom", openai_client=client)
             chat = ChatModel(model, provider=provider, profile=profile, settings=settings)
             chat.transport = transport
-            yield chat
+            try:
+                yield chat
+            finally:
+                if transport and transport.current:
+                    transport.current.finish("incomplete")
 
 
 def normalize_conversation_title(raw_title: str) -> str:

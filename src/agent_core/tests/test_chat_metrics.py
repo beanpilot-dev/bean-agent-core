@@ -154,6 +154,8 @@ def test_report_has_separate_outcomes_and_omits_missing_or_private_values():
         '{"event":"chat.work","outcome":"completed","repeated_read_rounds":1}',
         '{"event":"chat.work","outcome":"private","model_rounds":3}',
         '{"event":"chat.work","outcome":"completed","model_rounds":true}',
+        '{"event":"chat.provider","outcome":"timeout","duration_ms":5}',
+        '{"event":"chat.provider","outcome":"timeout","duration_ms":8}',
         "not json",
     ]
     proc = subprocess.run(
@@ -164,6 +166,10 @@ def test_report_has_separate_outcomes_and_omits_missing_or_private_values():
         check=True,
     )
     assert json.loads(proc.stdout) == {
+        "chat.provider.timeout": {
+            "duration_ms": {"n": 2, "p50": 5, "p95": 8, "maximum": 8, "mean": 6.5},
+            "timeout_count": 2,
+        },
         "chat.work.completed": {
             "model_rounds": {"n": 1, "p50": 2, "p95": 2},
             "repeated_read_rounds": {"n": 1, "p50": 1, "p95": 1},
