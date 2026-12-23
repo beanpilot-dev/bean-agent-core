@@ -1,7 +1,7 @@
 [project]
 name = "agent-core"
 version = "0.1.0"
-description = "Stateless Beancount ledger agent — execution plane for personal finance AI"
+description = "Open-source engine for BeanPilot that queries Beancount ledgers and applies approved changes through Git."
 license = { text = "GPL-2.0-only" }
 requires-python = ">=3.11"
 dependencies = [

@@ -1,92 +1,84 @@
-# Agent Core
+<p align="center">
+  <a href="https://beanpilot.wbw1537.dev">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/brand/beanpilot-white.svg">
+      <img src="docs/brand/beanpilot.svg" alt="BeanPilot" width="360">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://beanpilot.wbw1537.dev/demo/">Try the demo</a> ·
+  <a href="https://beanpilot.wbw1537.dev/guide">Guide</a> ·
+  <a href="https://beanpilot.wbw1537.dev/security">Security</a>
+</p>
+
+# BeanPilot Agent Core
+
+Agent Core is the open-source engine behind [BeanPilot](https://beanpilot.wbw1537.dev). Ask how much you spent on groceries last month, or describe a purchase and review the double-entry transaction before it goes into Git.
+
+The Python service uses FastAPI and Pydantic AI to query Beancount ledgers and prepare changes. Your application keeps the conversation history, presents the preview and requests approval. Agent Core checks each approved change against the ledger, formats the files and publishes the commit.
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat&logo=python)](https://python.org)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?style=flat)](https://fastapi.tiangolo.com/)
-[![Pydantic AI](https://img.shields.io/badge/Pydantic_AI-2.84.0-orange?style=flat)](https://ai.pydantic.dev/)
-[![Beancount](https://img.shields.io/badge/Beancount-3.0-brightgreen?style=flat)](https://beancount.github.io/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat)](https://fastapi.tiangolo.com/)
+[![Pydantic AI](https://img.shields.io/badge/Pydantic_AI-orange?style=flat)](https://ai.pydantic.dev/)
+[![Beancount](https://img.shields.io/badge/Beancount-brightgreen?style=flat)](https://beancount.github.io/)
 [![License: GPL 2.0](https://img.shields.io/badge/License-GPL%202.0-blue.svg)](./LICENSE)
-
-**Stateless Beancount ledger agent — execution plane for personal finance AI.**
-
-Agent Core is the open-source (GPL 2.0) execution plane of [BeanPilot](https://beanpilot.wbw1537.dev). It is a FastAPI HTTP server that receives per-request credentials and executes Beancount ledger operations (git clone, bean-check, LLM tool-calls, git push) in an ephemeral workspace. It holds no user state, no conversation history, and no database connections — it is purely an execution engine that returns results and destroys its workspace.
-
-Agent Core can run standalone in **local mode** (your own machine, your own ledger, your own API key) or as a worker in **cloud mode** (receiving per-request tokens from an upstream dispatcher).
-
----
 
 ## Quick Start (Local Mode)
 
-Run agent-core against a local Git repository — no cloud infrastructure needed.
-
-### Prerequisites
-
-- Python 3.11+
-- `uv` (recommended) or `pip` + `venv`
-- A local Git repository containing Beancount ledger files
+You need Python 3.11+, [uv](https://docs.astral.sh/uv/), Git and a Beancount ledger in a local Git repository. Chat also needs an OpenAI-compatible model endpoint and a key supplied with each request.
 
 ### Setup
 
 ```bash
+git clone https://github.com/beanpilot-dev/bean-agent-core.git agent-core
 cd agent-core
-
-# Install dependencies
-uv sync
-
-# Configure environment (copy and edit)
-cp .env.example .env.local
+uv sync --locked
 ```
 
-Edit `.env.local`:
+In the default layout, `data/main.beancount` includes a separate file for entries managed by BeanPilot. Make sure the following line appears once in your ledger and that the included file exists. Commit both files before running Agent Core.
 
-```env
+```beancount
+include "agent_inc/main.beancount"
+```
+
+For a first run, create a bare copy of your ledger. Agent Core can push approved changes to this copy while your original repository stays untouched.
+
+```bash
+git clone --bare /path/to/your/ledger "$HOME/beanpilot-test.git"
+```
+
+Set the following values in `.env.local` in the Agent Core checkout. Replace the example path with the absolute path to your bare repository. See [the example configuration](.env.example) for model provider settings.
+
+```dotenv
 AGENT_MODE=local
-LOCAL_REPO_URL=/path/to/your/ledger/repo
-OPENAI_MODEL=deepseek-chat
-OPENAI_BASE_URL=https://api.deepseek.com
+LOCAL_REPO_URL=/absolute/path/to/beanpilot-test.git
 ```
-
-Supply the model key as `api_key` on each chat or title request.
 
 ### Run
 
 ```bash
-uv run python -m agent_core.main --port 8000
+uv run python -m agent_core.main --host 127.0.0.1 --port 8000
 ```
 
-Agent Core is now available at `http://localhost:8000`. Verify with:
-
-```bash
-curl http://localhost:8000/health
-# {"status":"ok","version":"0.2.0","beancount":"3.0.0"}
-```
-
----
+In another terminal, check the service with `curl http://127.0.0.1:8000/health`. A healthy service returns `"status": "ok"`. For a first query, see the [chat request](#chat-request) below.
 
 ## Local Mode vs Cloud Mode
 
-The two standard deployment modes use different repository credentials. Set `AGENT_MODE` at startup. The separate `demo` mode uses a disposable ledger and restricts tools.
+Set `AGENT_MODE` at startup. In either mode the caller supplies the model key for chat and title generation.
 
-| | **Local Mode** (`AGENT_MODE=local`) | **Cloud Mode** (`AGENT_MODE=cloud`) |
+| | Local | Cloud |
 |---|---|---|
-| **Credential source** | Startup config (`LOCAL_REPO_URL`) | Per-request OAuth token |
-| **Repository selection** | `LOCAL_REPO_URL` only; request `repo_url` is ignored | Request payload `repo.url` (HTTPS only) |
-| **Git authentication** | None (bare local repository or accept-push config) | `GIT_ASKPASS` helper with short-lived token |
-| **Token TTL** | N/A | ~1 hour, scoped to a single repository |
-| **Typical use case** | Self-hosted: single user, their own API key, their own repo | Multi-tenant: per-request tokens from upstream dispatcher |
-| **Blast radius** | Local filesystem | Contained to one user's ledger repo; container is ephemeral |
+| Repository | Fixed by `LOCAL_REPO_URL` at startup | Selected by `repo.url` on each request |
+| Git access | Filesystem access to a local repository | HTTPS with a short-lived token supplied in `repo.token` |
+| Typical use | A single user running their own ledger | A host such as BeanPilot that authorizes access through a GitHub App |
 
-### Which mode should I use?
-
-- **Local mode:** You're running agent-core on your own machine, for yourself, with your own ledger and API key. No external services needed.
-- **Cloud mode:** Agent-core runs as an ephemeral worker receiving per-request tokens. It never holds credentials or secrets between requests.
-
-In local mode, the running agent-core process ignores the `repo` field in incoming API requests and always operates on `LOCAL_REPO_URL`. This prevents a malicious or misconfigured client from redirecting Git operations to an unintended repository.
-
----
+Each request uses an isolated workspace. A disposable clone cache can survive between requests until its configured expiry. The caller owns durable state, including conversation history and pending actions. The separate demo mode uses a disposable ledger and a restricted tool set.
 
 ## Single-loop chat workflow
 
-This checkout contains the local Pydantic AI candidate. Production rollout remains pending. The build uses one conversation loop with no runtime switch. The optional compact lookup tools and Code Mode experiments are outside the default tool set.
+A Pydantic AI agent handles each turn. It can use read tools and propose changes. After user approval, the host submits the proposal in a separate apply request.
 
 ```mermaid
 flowchart TD
@@ -105,8 +97,8 @@ flowchart TD
 ```
 
 1. The chat handler checks the isolated workspace before calling the model. A balance-only failure restricts the turn to account lookup and checkpoint repair.
-2. `PersonalFinanceAgent.stream` builds a fresh agent with `Turn` dependencies. Its 18 ordinary tools cover analysis, attachment inspection and proposal preparation. Independent reads can run concurrently. Demo disables market prices and both attachment tools.
-3. Each successful proposal stays on the host, keyed by tool call ID. The SDK pauses. The host matches requested proposals, prepared actions and deferred calls before coordinating a batch in model order. An incomplete group yields no partial approval.
+2. `PersonalFinanceAgent.stream` builds a fresh agent with `Turn` dependencies. Its 18 default tools cover analysis, attachment inspection and proposal preparation. Independent reads can run concurrently. Demo disables market prices and both attachment tools.
+3. Each successful proposal stays on the host, keyed by tool call ID. The SDK pauses for approval. The host matches requested proposals, prepared actions and deferred calls before coordinating a batch in model order. An incomplete group yields no partial approval.
 4. The caller owns conversation history and pending actions. Only a separate apply request after explicit approval can publish a chat proposal. Apply runs deterministic validation, formatting and Git operations without resuming the model.
 
 See [BeanBench](benchmark/README.md) for synthetic ledger checks and paired runtime comparisons.
@@ -115,16 +107,18 @@ See [BeanBench](benchmark/README.md) for synthetic ledger checks and paired runt
 
 ## API Reference
 
-All endpoints except `/health` accept per-request credentials. Agent-core holds no authentication state between requests.
+Run the service behind a trusted application or on loopback. The host authenticates users and supplies request credentials.
 
 | Method | Path | Response | Description |
 |--------|------|----------|-------------|
 | `GET` | `/health` | JSON | Liveness check with version info |
 | `POST` | `/agent/chat` | **SSE** (text/event-stream) | Chat runs preflight, model and tools. Writes require separate approval and apply. Streams `data:` chunks ending with `[DONE]`. |
+| `POST` | `/agent/actions/check-batch` | JSON | Check a group of pending actions without publishing |
 | `POST` | `/agent/actions/apply` | JSON | Verify and apply a previously approved pending action |
 | `POST` | `/agent/stats` | JSON | Per-account spending totals scoped by conversation tag (BQL-backed) |
 | `POST` | `/agent/accounts` | JSON | Valid account prefixes discovered from the ledger |
 | `POST` | `/agent/conversation-title` | JSON | Lightweight LLM title generation for a new conversation |
+| `POST` | `/agent/cache/warm` | JSON | Warm the repository clone cache |
 | `POST` | `/agent/onboarding/discover` | JSON | Inspect a repository to determine what setup steps are needed (deterministic, no LLM) |
 | `POST` | `/agent/onboarding/setup/preview` | JSON | Preview repository setup changes (initialize ledger or install sidecar include) |
 | `POST` | `/agent/onboarding/setup/confirm` | JSON | Apply approved repository setup changes |
@@ -134,24 +128,17 @@ All endpoints except `/health` accept per-request credentials. Agent-core holds 
 
 A successful stream ends in a `history_snapshot` containing the run ID, conversation messages and usage, followed by `data: [DONE]`. The host retains the sealed pending action from each `approval_required` event. A proposal can have an empty final assistant message. Use the snapshot for the final reply and treat earlier text as provisional. A `fatal` event terminates a failed turn. Never infer success from EOF or an older answer.
 
-### Request shape (`POST /agent/chat`)
+### Chat request
+
+Send a JSON body to `POST /agent/chat`. For local mode, keep the required `repo` object and leave its fields empty. Supply the model key at request time. For cloud mode, supply an HTTPS repository URL and a short-lived access token in `repo`.
 
 ```json
 {
-  "repo": {
-    "url": "https://github.com/user/ledger.git",
-    "token": "ghs_xxxxxxxxxxxx"
-  },
-  "user_id": "usr_abc",
-  "api_key": "sk-...",
-  "model": "deepseek-chat",
-  "query": "Record lunch, 85 CNY at Din Tai Fung",
-  "conversation": {
-    "id": "conv_abc",
-    "tag": "conv_shanghai_trip",
-    "account_whitelist": ["Expenses:Food:Dining"]
-  },
-  "messages": [{"role": "user", "content": "..."}],
+  "repo": {"url": "", "token": ""},
+  "user_id": "local-user",
+  "api_key": "<model-api-key>",
+  "query": "How much did I spend on groceries last month?",
+  "messages": [],
   "ledger": {
     "entry_path": "data/main.beancount",
     "sidecar_main_path": "data/agent_inc/main.beancount",
@@ -159,10 +146,6 @@ A successful stream ends in a `history_snapshot` containing the run ID, conversa
   }
 }
 ```
-
-In local mode, `repo.url` and `repo.token` are ignored — agent-core always operates on `LOCAL_REPO_URL`.
-
----
 
 ## Environment Variables
 
@@ -196,7 +179,7 @@ docker build -t agent-core .
 ```bash
 docker run -d \
   --name agent-core \
-  -p 8000:8000 \
+  -p 127.0.0.1:8000:8000 \
   -e AGENT_MODE=cloud \
   -e WORKSPACE_TTL_SECONDS=900 \
   agent-core
@@ -207,39 +190,27 @@ docker run -d \
 ```bash
 docker run -d \
   --name agent-core \
-  -p 8000:8000 \
+  -p 127.0.0.1:8000:8000 \
   -e AGENT_MODE=local \
   -e LOCAL_REPO_URL=/data/ledger \
-  -e OPENAI_MODEL=deepseek-chat \
   -e WORKSPACE_TTL_SECONDS=86400 \
-  -v /home/user/my-ledger:/data/ledger:rw \
+  -v "$HOME/beanpilot-test.git:/data/ledger:rw" \
   agent-core
 ```
 
-### Docker Compose
-
-A `deploy/compose.yml` template is available in the BeanPilot monorepo. Agent-core runs as the `agent-core` service, configured via `secrets.agent.*.env` and exposed on an internal network port 8000.
-
----
-
 ## Development
 
+From the Agent Core checkout, install the development dependencies and run the checks.
+
 ```bash
-cd agent-core
-
-# Install with dev dependencies
 uv sync --locked --extra dev
-
-# Lint
 uv run ruff check src/
-
-# Run tests
 uv run pytest src/agent_core/tests/ -v
 ```
 
 ### Architecture
 
-Agent-core follows a **Deterministic-First** layered architecture:
+Agent Core separates model decisions from ledger operations.
 
 ```
 API Layer (main.py)
@@ -263,11 +234,11 @@ The direct confirmation modules under `agent_core.ledger` have been retired. Use
 
 ### Key invariants
 
-- Never writes outside `data/agent_inc/` in the ledger repo
-- Two-phase commit: every write has separate `preview` and `confirm` phases
-- `bean-check` after every write; auto-revert on failure
-- Fail closed on formatter errors and revalidate rewritten files before publication
-- Token never stored to disk; passed through `GIT_ASKPASS` helper script
+- Chat changes stay within the configured sidecar directory, which defaults to `data/agent_inc/`.
+- Repository setup has a separate preview and confirmation for adding the include directive.
+- Apply verifies the approved write set and runs `bean-check` before publication.
+- Formatting errors stop publication. Agent Core revalidates rewritten files before committing.
+- Git receives the request token through a `GIT_ASKPASS` helper.
 - Request workspace cleaned after each operation. A disposable clone cache may survive within its TTL.
 
 ---
@@ -276,4 +247,4 @@ The direct confirmation modules under `agent_core.ledger` have been retired. Use
 
 Agent Core is free software licensed under the GNU General Public License v2.0. See [LICENSE](./LICENSE) for the full text.
 
-The SaaS backend and frontend are proprietary — only agent-core is open source.
+The hosted BeanPilot backend and frontend are proprietary and maintained separately.
