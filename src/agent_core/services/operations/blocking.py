@@ -4,10 +4,11 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from functools import partial
-from threading import Lock
+from threading import Event, Lock
 from typing import TypeVar
 from weakref import WeakKeyDictionary
 
+from ...context import worker_cancelled
 from ..timing import stage_timer
 
 T = TypeVar("T")
@@ -35,6 +36,8 @@ async def run_blocking(function, /, *args, **kwargs) -> T:
     with stage_timer("worker_wait"):
         await capacity.acquire()
     context = copy_context()
+    stop = Event()
+    context.run(worker_cancelled.set, stop)
     call = partial(function, *args, **kwargs)
     future = loop.run_in_executor(_executor, context.run, call)
     cancelled = False
@@ -45,6 +48,7 @@ async def run_blocking(function, /, *args, **kwargs) -> T:
             except asyncio.CancelledError:
                 # asyncio.wait does not cancel the executor future. Keep
                 # ownership through repeated cancellation until it completes.
+                stop.set()
                 cancelled = True
         if cancelled:
             # Retrieve a worker error even when cancellation wins the result.

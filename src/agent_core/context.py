@@ -1,4 +1,5 @@
 import contextvars
+from threading import Event
 
 # Per-request agent execution context. Set by main.py from the request body
 # for observability (traces, logs, usage). Tools receive workspace, token,
@@ -27,4 +28,11 @@ agent_user_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 # Correlates agent-core call with srv request context. Echoed in response/traces.
 agent_request_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "agent_request_id", default=None
+)
+
+
+# Read-only query subprocesses may stop early. Workspace ownership remains
+# with the calling worker until run_blocking has joined it.
+worker_cancelled: contextvars.ContextVar[Event | None] = contextvars.ContextVar(
+    "worker_cancelled", default=None
 )
