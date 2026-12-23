@@ -21,6 +21,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from agent_core.services.activity import ActivityCallbackHandler, ActivityEmitter
+from agent_core.services.chat_metrics import current_work, model_round
 from agent_core.services.mutations.batches import (
     IncompatibleChangeSetError,
     coordinate_prepared_actions,
@@ -264,23 +265,31 @@ async def _single_agent_node(state: AgentState, config: RunnableConfig) -> dict:
         messages[0] = SystemMessage(content=prompt)
     else:
         messages.insert(0, SystemMessage(content=prompt))
-    content_stream_queue = cfg.get("content_stream_queue")
-    if not hasattr(llm, "astream"):
-        response = await llm.ainvoke(messages, config=config)
-        return {"messages": [response]}
+    # Count each new tool result once, even though later turns replay prior messages.
+    if (work := current_work.get()) is not None:
+        for message in reversed(messages):
+            if not isinstance(message, ToolMessage):
+                break
+            work.tool_results += 1
+            text = _message_content_to_text(message.content)
+            work.tool_result_bytes += len(text.encode("utf-8", errors="replace"))
 
-    response_chunk = None
-    async for chunk in llm.astream(messages, config=config):
-        response_chunk = chunk if response_chunk is None else response_chunk + chunk
-        if isinstance(content_stream_queue, asyncio.Queue):
-            text = _message_content_to_text(getattr(chunk, "content", ""))
-            if text:
-                await content_stream_queue.put(text)
-    response = (
-        message_chunk_to_message(response_chunk)
-        if response_chunk is not None
-        else await llm.ainvoke(messages, config=config)
-    )
+    content_stream_queue = cfg.get("content_stream_queue")
+    if hasattr(llm, "astream"):
+        response_chunk = None
+        with model_round():
+            async for chunk in llm.astream(messages, config=config):
+                response_chunk = chunk if response_chunk is None else response_chunk + chunk
+                if isinstance(content_stream_queue, asyncio.Queue):
+                    text = _message_content_to_text(getattr(chunk, "content", ""))
+                    if text:
+                        await content_stream_queue.put(text)
+        if response_chunk is not None:
+            return {"messages": [message_chunk_to_message(response_chunk)]}
+
+    # Non-streaming adapters and an empty initial stream require an invocation.
+    with model_round():
+        response = await llm.ainvoke(messages, config=config)
     return {"messages": [response]}
 
 

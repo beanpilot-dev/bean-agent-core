@@ -1,8 +1,10 @@
 """Compatibility façade for focused agent-core operation handlers."""
 
 import tempfile as _stdlib_tempfile
+from contextlib import aclosing
 from typing import AsyncGenerator
 
+from .chat_metrics import measure_chat
 from .onboarding import SetupOperation
 from .operations.cache import CacheWarmupOperationHandler, safe_git_message
 from .operations.chat import ChatOperationHandler
@@ -76,7 +78,7 @@ class AgentOrchestrator:
         messages: list[dict],
         ledger_config: LedgerConfig | None = None,
     ) -> AsyncGenerator[dict, None]:
-        async for chunk in self._chat.run(
+        stream = self._chat.run(
             workspace_path=workspace_path,
             repo_url=repo_url,
             token=token,
@@ -89,8 +91,10 @@ class AgentOrchestrator:
             conversation_meta=conversation_meta,
             messages=messages,
             ledger_config=ledger_config,
-        ):
-            yield chunk
+        )
+        async with aclosing(measure_chat(stream, agent_run_id)) as measured:
+            async for chunk in measured:
+                yield chunk
 
     async def run_stats(
         self,

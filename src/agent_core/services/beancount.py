@@ -28,6 +28,7 @@ from beancount.core import data
 from beancount.ops.balance import BalanceError
 from beancount.parser import printer
 
+from .chat_metrics import ledger_parse
 from .types import DEFAULT_LEDGER_CONFIG, LedgerConfig
 
 logger = logging.getLogger(__name__)
@@ -286,7 +287,8 @@ class Beancount:
         with slot.lock:
             fingerprint = Beancount._workspace_fingerprint(workspace)
             if slot.snapshot is None or slot.snapshot.fingerprint != fingerprint:
-                slot.snapshot = _parse_snapshot(_repo_path(*key), fingerprint)
+                with ledger_parse():
+                    slot.snapshot = _parse_snapshot(_repo_path(*key), fingerprint)
             return slot.snapshot
 
     @staticmethod
