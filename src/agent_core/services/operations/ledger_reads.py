@@ -1,6 +1,7 @@
 """Read-only stats and account-listing operation handlers."""
 
 import logging
+import re
 import time
 
 from ..beancount import Beancount
@@ -67,36 +68,32 @@ class LedgerReadOperationHandler:
                 prefix="bean_stats_",
             ) as prepared:
                 tag_clean = tag.lstrip("#")
+                if not re.fullmatch(r"[\w./-]{1,100}", tag_clean):
+                    return {
+                        "status": "error",
+                        "error": {"code": "INVALID_TAG", "message": "Invalid conversation tag."},
+                    }
+                snapshot = Beancount.parsed_ledger(prepared.path, ledger_config)
                 bql = (
-                    f"SELECT account, sum(position) AS total "
-                    f'WHERE tags("{tag_clean}") GROUP BY account ORDER BY total DESC'
+                    "SELECT account, sum(position) AS total "
+                    f'WHERE "{tag_clean}" IN tags '
+                    "GROUP BY account ORDER BY total DESC"
                 )
-                rows, error = Beancount.run_bql_rows(prepared.path, bql, ledger_config)
-                if error:
-                    bql = (
-                        f"SELECT account, sum(position) AS total "
-                        f'WHERE narration ~ "{tag}" GROUP BY account ORDER BY total DESC'
-                    )
-                    rows, error = Beancount.run_bql_rows(
-                        prepared.path,
-                        bql,
-                        ledger_config,
-                    )
-
+                rows, error = snapshot.query(bql)
                 if error:
                     return {
                         "status": "error",
-                        "error": {"code": "INTERNAL_ERROR", "message": error},
+                        "error": {"code": "INTERNAL_ERROR", "message": "Statistics unavailable."},
                         "tag": tag,
-                        "usage": {
-                            "duration_ms": int((time.monotonic() - start_time) * 1000),
-                        },
+                        "usage": {"duration_ms": int((time.monotonic() - start_time) * 1000)},
                     }
 
+                # Compare the configured root literally, outside the query language.
+                prefix = snapshot.options["name_expenses"] + ":"
                 return {
                     "status": "ok",
                     "tag": tag,
-                    "rows": rows,
+                    "rows": [row for row in rows if row["account"].startswith(prefix)],
                     "usage": {"duration_ms": int((time.monotonic() - start_time) * 1000)},
                 }
 

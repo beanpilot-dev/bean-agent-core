@@ -1,0 +1,48 @@
+2026-09-01 * "Opening balances"
+  Assets:Bank                  24000 CNY
+  Assets:Cash                    500 CNY
+  Equity:OpeningBalances      -24500 CNY
+
+2026-09-02 * "September rent"
+  Expenses:Home:Rent   4200 CNY
+  Assets:Bank         -4200 CNY
+
+2026-09-24 * "September household spending"
+  Expenses:Food:Dining   1860 CNY
+  Expenses:Transport      540 CNY
+  Expenses:Other         1220 CNY
+  Assets:Bank           -3620 CNY
+
+2026-09-28 * "September salary"
+  Assets:Bank      16000 CNY
+  Income:Salary   -16000 CNY
+
+2026-10-02 * "October rent"
+  Expenses:Home:Rent   4200 CNY
+  Assets:Bank         -4200 CNY
+
+2026-10-24 * "October household spending"
+  Expenses:Food:Dining   2010 CNY
+  Expenses:Transport      690 CNY
+  Expenses:Other         1280 CNY
+  Assets:Bank           -3980 CNY
+
+2026-10-28 * "October salary"
+  Assets:Bank      16000 CNY
+  Income:Salary   -16000 CNY
+
+2026-11-01 balance Assets:Bank 40000 CNY
+
+2026-11-02 * "November rent"
+  Expenses:Home:Rent   4200 CNY
+  Assets:Bank         -4200 CNY
+
+2026-11-24 * "November household spending"
+  Expenses:Food:Dining   1850 CNY
+  Expenses:Transport      480 CNY
+  Expenses:Other          950 CNY
+  Assets:Bank           -3280 CNY
+
+2026-11-28 * "November salary"
+  Assets:Bank      16000 CNY
+  Income:Salary   -16000 CNY

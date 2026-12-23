@@ -11,6 +11,7 @@ The agent accepts per-request credentials (repo URL + short-lived token) and
 executes ledger operations in an ephemeral workspace. No persistent state.
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -19,7 +20,7 @@ import os
 import time
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,7 @@ from agent_core.provider import (
     generate_conversation_title,
     validate_model_name,
 )
+from agent_core.services.demo_git import DemoGitService, prepare_example
 from agent_core.services.operations.blocking import run_blocking
 from agent_core.services.operations.lifecycle import RequestWorkspaceLifecycle
 from agent_core.services.orchestrator import AgentOrchestrator
@@ -66,8 +68,9 @@ from agent_core.services.workspace import CachedWorkspaceManager, GitService
 
 # Load environment from project root (agent-core/).  .env.local overrides .env.
 _project_root = Path(__file__).resolve().parent.parent.parent
-load_dotenv(_project_root / ".env")
-load_dotenv(_project_root / ".env.local", override=True)
+if os.environ.get("AGENT_MODE") != "demo":
+    load_dotenv(_project_root / ".env")
+    load_dotenv(_project_root / ".env.local", override=True)
 
 logging.basicConfig(level=logging.INFO)
 configure_provider_logging()
@@ -76,7 +79,53 @@ logger = logging.getLogger(__name__)
 if os.environ.get("AGENT_MODE") == "cloud" and not os.environ.get("OPENAI_API_KEY"):
     logger.warning("OPENAI_API_KEY is not set (AGENT_MODE=cloud)")
 
-app = FastAPI(title="Agent Core", version="0.2.0")
+_demo = os.environ.get("AGENT_MODE") == "demo"
+_git_service = (
+    DemoGitService()
+    if _demo
+    else GitService.from_environment(
+        os.environ.get("AGENT_MODE", ""),
+        os.environ.get("LOCAL_REPO_URL", ""),
+    )
+)
+_cache_manager = CachedWorkspaceManager(
+    _git_service,
+    ttl_seconds=3600 if _demo else WORKSPACE_TTL_SECONDS,
+    read_freshness_seconds=0 if _demo else WORKSPACE_READ_FRESHNESS_SECONDS,
+)
+if isinstance(_git_service, DemoGitService):
+    _cache_manager.CACHE_ROOT = str(_git_service.root / "cache")
+
+
+async def _prune_guests(git: DemoGitService) -> None:
+    while True:
+        await asyncio.sleep(300)
+        try:
+            await run_blocking(git.cleanup)
+            await run_blocking(_cache_manager.cleanup_expired)
+        except Exception:
+            logger.warning("demo cleanup failed")
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+    cleanup = (
+        asyncio.create_task(_prune_guests(_git_service))
+        if isinstance(_git_service, DemoGitService)
+        else None
+    )
+    try:
+        yield
+    finally:
+        if cleanup:
+            cleanup.cancel()
+            await asyncio.gather(cleanup, return_exceptions=True)
+        await run_blocking(_cache_manager.close)
+        if isinstance(_git_service, DemoGitService):
+            await run_blocking(_git_service.close)
+
+
+app = FastAPI(title="Agent Core", version="0.2.0", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -84,15 +133,23 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_git_service = GitService.from_environment(
-    os.environ.get("AGENT_MODE", ""),
-    os.environ.get("LOCAL_REPO_URL", ""),
-)
-_cache_manager = CachedWorkspaceManager(
-    _git_service,
-    ttl_seconds=WORKSPACE_TTL_SECONDS,
-    read_freshness_seconds=WORKSPACE_READ_FRESHNESS_SECONDS,
-)
+if isinstance(_git_service, DemoGitService):
+    demo_git = _git_service
+
+    @app.post("/demo/start", response_model=None)
+    async def start_demo(workspace_id: str, request: Request) -> dict[str, object] | JSONResponse:
+        try:
+            return await run_blocking(prepare_example, demo_git, workspace_id)
+        except Exception as error:
+            request_id = request.headers.get("x-request-id", "")
+            logger.warning(
+                "demo setup failed request_id=%s error_type=%s",
+                request_id
+                if request_id.replace("-", "").isalnum() and len(request_id) <= 64
+                else "-",
+                type(error).__name__,
+            )
+            return _error_envelope("DEMO_UNAVAILABLE", "Demo unavailable.", 503)
 
 
 class _LazyAgentOrchestrator:
@@ -1047,11 +1104,6 @@ async def agent_run(req: AgentRunRequest):
 def main(host: str, port: int):
     logger.info(f"Starting agent-core at http://{host}:{port}")
     uvicorn.run(app, host=host, port=port)
-
-
-@app.on_event("shutdown")
-async def close_workspace_background_refresh() -> None:
-    await run_blocking(_cache_manager.close)
 
 
 if __name__ == "__main__":

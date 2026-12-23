@@ -501,7 +501,7 @@ class CachedWorkspaceManager:
     Token is never persisted — passed fresh on every acquire() call.
     """
 
-    CACHE_ROOT = "/tmp/bean_cache"
+    CACHE_ROOT: str = "/tmp/bean_cache"
 
     def __init__(self, git_service: GitService, ttl_seconds: int, read_freshness_seconds: int = 0):
         self._git_service = git_service
@@ -804,17 +804,13 @@ class CachedWorkspaceManager:
             if not entry.is_dir():
                 continue
             key = entry.name
-            meta = Path(self._meta_path(key))
-            if not meta.exists():
-                logger.info("Removing orphaned cache dir %s (no .meta)", key)
-                shutil.rmtree(str(entry), ignore_errors=True)
+            # A concurrent first clone has a directory but no metadata yet.
+            try:
+                with FileLock(f"{entry}.lock", timeout=0):
+                    meta = Path(self._meta_path(key))
+                    if not meta.exists() or now - meta.stat().st_mtime >= self._ttl_seconds:
+                        shutil.rmtree(str(entry), ignore_errors=True)
+                        meta.unlink(missing_ok=True)
+                        Path(f"{meta}.state").unlink(missing_ok=True)
+            except TimeoutError:
                 continue
-            if now - meta.stat().st_mtime >= self._ttl_seconds:
-                logger.info(
-                    "Removing expired cache dir %s (age=%.0fs)",
-                    key,
-                    now - meta.stat().st_mtime,
-                )
-                shutil.rmtree(str(entry), ignore_errors=True)
-                meta.unlink(missing_ok=True)
-                Path(f"{self._meta_path(key)}.state").unlink(missing_ok=True)

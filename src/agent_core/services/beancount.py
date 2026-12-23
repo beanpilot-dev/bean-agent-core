@@ -94,6 +94,11 @@ class _ParsedLedger:
     account_directives: Mapping[str, tuple[_Lifecycle, ...]]
     options: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
+    def query(self, bql: str) -> tuple[list[dict[str, str]], str | None]:
+        if self.errors and not self.balance_errors_only:
+            return [], "Ledger unavailable for queries"
+        return query_rows(self.entries, self.options, bql)
+
     @property
     def balance_errors_only(self) -> bool:
         # BalanceError also covers invalid currencies and unknown accounts.
@@ -365,7 +370,4 @@ class Beancount:
     def run_bql_rows(
         workspace: str, bql: str, ledger_config: LedgerConfig | None = None
     ) -> tuple[list[dict[str, str]], str | None]:
-        snapshot = Beancount.parsed_ledger(workspace, ledger_config)
-        if snapshot.errors and not snapshot.balance_errors_only:
-            return [], "Ledger unavailable for queries"
-        return query_rows(snapshot.entries, snapshot.options, bql)
+        return Beancount.parsed_ledger(workspace, ledger_config).query(bql)

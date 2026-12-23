@@ -1,0 +1,17 @@
+2026-11-07 * "Return flights" #trip
+  Expenses:Travel    1260 CNY
+  Assets:Bank       -1260 CNY
+
+2026-11-09 * "Hotel for two" #trip
+  Expenses:Travel              840 CNY
+  Assets:Receivable:Travel     840 CNY
+  Assets:Bank                -1680 CNY
+
+2026-11-10 * "Car for two" #trip
+  Expenses:Travel              360 CNY
+  Assets:Receivable:Travel     360 CNY
+  Assets:Bank                 -720 CNY
+
+2026-11-14 * "Partial repayment" #trip
+  Assets:Bank                  400 CNY
+  Assets:Receivable:Travel    -400 CNY

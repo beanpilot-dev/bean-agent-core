@@ -357,3 +357,21 @@ def test_non_chat_entry_points_keep_keyword_only_contracts() -> None:
             assert parameter.kind is Parameter.KEYWORD_ONLY
             assert parameter.annotation == expected[name]
             assert parameter.default is (None if name in optional else Parameter.empty)
+
+
+@pytest.mark.asyncio
+async def test_stats_use_ledger_expense_root_and_exact_tag(tmp_path: Path) -> None:
+    lifecycle, _, _, workspace = _lifecycle(tmp_path)
+    (workspace / "data").mkdir(parents=True)
+    (workspace / "data/main.beancount").write_text(
+        'option "name_expenses" "Costs"\n'
+        "2025-01-01 open Costs:Food USD\n"
+        "2025-01-01 open Assets:Cash USD\n"
+        '2025-01-02 * "Fixture" #trip\n  Costs:Food  5 USD\n  Assets:Cash -5 USD\n'
+        '2025-01-03 * "trip" #trips\n  Costs:Food  7 USD\n  Assets:Cash -7 USD\n'
+    )
+    result = await LedgerReadOperationHandler(lifecycle).run_stats(
+        repo_url="repo", token=None, user_id="test", request_id="read", tag="#trip",
+    )
+    assert result["status"] == "ok"
+    assert result["rows"] == [{"account": "Costs:Food", "total": "5 USD"}]
