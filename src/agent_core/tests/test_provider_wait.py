@@ -12,7 +12,7 @@ import pytest
 from agent_core import provider
 from agent_core.agent import PersonalFinanceAgent
 from agent_core.tests.test_agent_failure import chunk
-from agent_core.tests.test_runtime_contract import calls
+from agent_core.tests.test_runtime_contract import Provider, calls
 
 
 def frame(delta, reason=None):
@@ -20,7 +20,7 @@ def frame(delta, reason=None):
 
 
 @asynccontextmanager
-async def scripted(scenario):
+async def scripted(scenario, *, demo=False):
     connections = []
     reached = asyncio.Event()
 
@@ -38,7 +38,7 @@ async def scripted(scenario):
             writer.write(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
             )
-            if number == 1:
+            if number == 1 and not demo:
                 if scenario != "fallback":
                     writer.write(frame(calls(("attachment_read", {"attachment_id": "x"}))))
                     writer.write(frame({}, "tool_calls"))
@@ -66,14 +66,9 @@ async def scripted(scenario):
                     )
                 )
             reached.set()
-            count = 0
-            while not reader.at_eof():
-                if scenario in ("long", "active"):
+            for _ in range(8):
+                if scenario == "active":
                     writer.write(frame({"content": "ok"}))
-                    count += 1
-                    if scenario == "long" and count == 6:
-                        writer.write(frame({}, "stop") + b"data: [DONE]\n\n")
-                        return
                 elif scenario == "spaces":
                     writer.write(frame({"content": "  "}))
                 elif scenario == "role":
@@ -82,6 +77,10 @@ async def scripted(scenario):
                     writer.write(b": ping\n\n")
                 await writer.drain()
                 await asyncio.sleep(0.035)
+            if scenario in ("partial", "stopped"):
+                await reader.read()
+                return
+            writer.write(frame({"content": "ok"}) + frame({}, "stop") + b"data: [DONE]\n\n")
         except ConnectionError:
             pass
         finally:
@@ -90,25 +89,25 @@ async def scripted(scenario):
 
     async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
         endpoint = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
-        agent = PersonalFinanceAgent(model_factory=provider.ModelFactory(endpoint))
+        agent = PersonalFinanceAgent(model_factory=provider.ModelFactory(endpoint, demo=demo))
 
         async def consume():
             return [event async for event in agent.stream("test", [], api_key="dummy")]
 
         async with asyncio.timeout(4):
             yield consume, reached
-            assert len(connections) == 2
+            assert len(connections) == (1 if demo else 2)
             for closed in connections:
                 await closed.wait()
 
 
 @pytest.mark.parametrize(
     "scenario",
-    ["headers", "silent", "ping", "role", "spaces", "partial", "active", "fallback", "long"],
+    ["headers", "silent", "ping", "role", "spaces", "partial", "active", "fallback", "stopped"],
 )
-async def test_followup_deadlines(monkeypatch, caplog, scenario):
-    monkeypatch.setattr(provider, "PROGRESS_TIMEOUT", 0.14)
-    monkeypatch.setattr(provider, "CALL_TIMEOUT", 0.25 if scenario == "active" else 2)
+async def test_followup_idle_timeout(monkeypatch, caplog, scenario):
+    monkeypatch.setattr(provider, "FIRST_BYTE_TIMEOUT", 0.18)
+    monkeypatch.setattr(provider, "READ_IDLE_TIMEOUT", 0.18)
     caplog.set_level(logging.INFO, logger=provider.__name__)
     token = provider.agent_request_id.set("private\nhttps://private.invalid")
     try:
@@ -120,16 +119,26 @@ async def test_followup_deadlines(monkeypatch, caplog, scenario):
     assert len(metrics) == 2
     assert "private" not in str(metrics)
     assert metrics[-1]["duration_ms"] >= 125
-    if scenario == "long":
+    if scenario in ("ping", "spaces", "role", "active"):
         assert events[-1]["type"] == "history_snapshot"
         assert metrics[-1]["outcome"] == "completed"
+        if scenario != "active":
+            assert metrics[-1]["first_usable_ms"] >= 250
     else:
         assert [event["type"] for event in events if "type" in event] == ["fatal"]
+        assert events[-1]["code"] == "MODEL_TIMEOUT"
         assert "private" not in str(events)
         assert metrics[-1]["outcome"] == "timeout"
-    assert (metrics[-1]["first_usable_ms"] is not None) == (
-        scenario in ("long", "active", "partial")
-    )
+        if scenario in ("stopped", "partial"):
+            assert metrics[-1]["duration_ms"] >= 390
+        assert (metrics[-1]["first_usable_ms"] is not None) == (scenario == "partial")
+
+
+async def test_demo_heartbeat_is_live(monkeypatch):
+    monkeypatch.setattr(provider, "READ_IDLE_TIMEOUT", 0.18)
+    async with scripted("ping", demo=True) as (consume, _):
+        events = await consume()
+    assert events[-1]["type"] == "history_snapshot"
 
 
 async def test_user_cancellation_closes_followup():
@@ -141,11 +150,23 @@ async def test_user_cancellation_closes_followup():
             await task
 
 
-async def test_turn_deadline_survives_round_change(monkeypatch):
-    monkeypatch.setattr(provider, "TURN_TIMEOUT", 0.28)
-    async with scripted("active") as (consume, _):
-        events = await consume()
-    assert events[-1]["type"] == "fatal"
+async def test_eight_calls_can_outlive_previous_turn_limit(monkeypatch):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+
+    def respond(number, payload):
+        nonlocal elapsed
+        elapsed += 20
+        if number == 8:
+            return {"content": "ok"}
+        return calls(("attachment_read", {"attachment_id": f"missing-{number}"}))
+
+    fixture = Provider(monkeypatch, respond)
+    events = [e async for e in PersonalFinanceAgent().stream("test", [], api_key="dummy")]
+    assert len(fixture.sent) == 8
+    assert events[-1]["type"] == "history_snapshot"
 
 
 @pytest.mark.parametrize("compressed", [True, False])

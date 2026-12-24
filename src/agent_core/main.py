@@ -32,7 +32,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from starlette.types import Send
+from starlette.types import Message, Send
 
 from agent_core.agent import PersonalFinanceAgent
 from agent_core.config import WORKSPACE_READ_FRESHNESS_SECONDS, WORKSPACE_TTL_SECONDS
@@ -308,7 +308,43 @@ class RepoInfo(BaseModel):
 class ChatStreamResponse(StreamingResponse):
     """Close the generator in its owning task even when ASGI send is interrupted."""
 
+    heartbeat_seconds = 15
+
     async def stream_response(self, send: Send) -> None:
+        # Keep the HTTP connection alive while tools run or the SDK consumes
+        # provider comments. Never feed these local pulses to the provider.
+        lock = asyncio.Lock()
+        streaming = False
+
+        async def write(message: Message) -> None:
+            nonlocal streaming
+            async with lock:
+                await send(message)
+                streaming = message["type"] == "http.response.start" or message.get(
+                    "more_body", False
+                )
+
+        task = asyncio.create_task(self._send_events(write))
+        try:
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=self.heartbeat_seconds)
+                if done:
+                    break
+                async with lock:
+                    if streaming and not task.done():
+                        await send({
+                            "type": "http.response.body",
+                            "body": b": keep-alive\n\n",
+                            "more_body": True,
+                        })
+            await task
+        finally:
+            if not task.done():
+                task.cancel()
+                with CancelScope(shield=True):
+                    await asyncio.gather(task, return_exceptions=True)
+
+    async def _send_events(self, send: Send) -> None:
         try:
             await super().stream_response(send)
         finally:

@@ -238,7 +238,8 @@ async def test_failure_after_streaming(monkeypatch, failure):
     ]
     assert len(sent) == 1
     assert [e.get("type") for e in events].count("fatal") == 1
-    assert events[-1]["code"] == "INTERNAL_ERROR"
+    expected = "MODEL_TIMEOUT" if failure == "timeout" else "INTERNAL_ERROR"
+    assert events[-1]["code"] == expected
     assert all(e.get("type") not in {"history_snapshot", "approval_required"} for e in events)
     assert "previous answer" not in str(events)
     assert "private marker" not in str(events)
@@ -582,3 +583,68 @@ async def test_cumulative_usage_and_serializer_hygiene(monkeypatch, recwarn, usa
     else:
         assert events[-1]["usage"]["tokens"] == expected
     assert all("private-marker" not in str(w.message) for w in recwarn)
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_chat_heartbeat_without_events(monkeypatch, disconnect):
+    monkeypatch.setenv("AGENT_MODE", "cloud")
+    from agent_core.main import ChatStreamResponse
+
+    released = asyncio.Event()
+    closed = asyncio.Event()
+    bodies = []
+
+    async def events():
+        try:
+            await released.wait()
+            yield "data: [DONE]\n\n"
+        finally:
+            closed.set()
+
+    async def send(message):
+        if body := message.get("body"):
+            bodies.append(body)
+            if disconnect:
+                raise BrokenPipeError()
+            released.set()
+
+    response = ChatStreamResponse(events())
+    response.heartbeat_seconds = 0.02
+    async with asyncio.timeout(2):
+        if disconnect:
+            with pytest.raises(BrokenPipeError):
+                await response.stream_response(send)
+        else:
+            await response.stream_response(send)
+            assert bodies[-1] == b"data: [DONE]\n\n"
+        assert bodies[0] == b": keep-alive\n\n"
+        assert closed.is_set()
+
+
+async def test_streaming_http_error_closes_before_read_without_retry(monkeypatch):
+    attempts = []
+
+    class ErrorBody(httpx.AsyncByteStream):
+        closed = False
+        read = False
+
+        async def __aiter__(self):
+            self.read = True
+            yield b": heartbeat\n\n"
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            self.closed = True
+
+    async def send(client, request, **kwargs):
+        body = ErrorBody()
+        attempts.append(body)
+        return httpx.Response(429, request=request, stream=body)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    async with asyncio.timeout(2):
+        events = [e async for e in PersonalFinanceAgent().stream("test", [], api_key="dummy")]
+    assert len(attempts) == 1
+    assert attempts[0].closed and not attempts[0].read
+    assert events[-1]["type"] == "fatal"
+    assert events[-1]["code"] == "INTERNAL_ERROR"

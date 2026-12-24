@@ -30,33 +30,24 @@ from pydantic_ai.settings import ModelSettings
 from .context import agent_request_id
 
 FIRST_BYTE_TIMEOUT = 35
-PROGRESS_TIMEOUT = 35
-CALL_TIMEOUT = 90
-TURN_TIMEOUT = 110
+READ_IDLE_TIMEOUT = 35
 logger = logging.getLogger(__name__)
+
+
+class ModelTimeoutError(TimeoutError):
+    """The provider timed out while opening or reading a chat response."""
 
 
 @dataclass
 class _Call:
     attempt: int
     start: float
-    deadline: float
-    progress: float | None = None
     first: float | None = None
     outcome: str | None = None
 
-    def check(self) -> float:
-        deadline = min(self.deadline, (self.progress or self.start) + PROGRESS_TIMEOUT)
-        if asyncio.get_running_loop().time() >= deadline:
-            self.finish("timeout")
-            raise TimeoutError("Provider deadline exceeded")
-        return deadline
-
-    def advance(self) -> None:
-        self.check()
-        self.progress = asyncio.get_running_loop().time()
+    def mark_usable(self) -> None:
         if self.first is None:
-            self.first = self.progress
+            self.first = asyncio.get_running_loop().time()
 
     def finish(self, outcome: str) -> None:
         if self.outcome is not None:
@@ -85,6 +76,13 @@ class _Call:
         )
 
 
+async def _next_block(blocks: AsyncIterator[bytes]) -> bytes | None:
+    async for block in blocks:
+        if block:
+            return block
+    return None
+
+
 @dataclass(repr=False)
 class _PrefetchedBody(httpx.AsyncByteStream):
     """Pass the first raw block and the same iterator on to the SDK unchanged."""
@@ -98,12 +96,11 @@ class _PrefetchedBody(httpx.AsyncByteStream):
         if self.first is not None:
             yield self.first
             while True:
-                # Bound each pull, including SDK peek, comments and incomplete
-                # frames. Never cancel a consumer suspended at our yield.
+                # SSE comments are live traffic even when the SDK discards
+                # them. Only time the read, never downstream processing.
                 try:
-                    async with asyncio.timeout_at(self.call.check()):
-                        block = await anext(self.blocks, None)
-                    self.call.check()
+                    async with asyncio.timeout(READ_IDLE_TIMEOUT):
+                        block = await _next_block(self.blocks)
                 except (TimeoutError, httpx.TimeoutException):
                     self.call.finish("timeout")
                     raise
@@ -165,7 +162,6 @@ class _ChatClient(DefaultAsyncHttpxClient):
         self.retry_initial = retry_initial
         self.attempts = 0
         self.retried = False
-        self.deadline: float | None = None
         self.current: _Call | None = None
 
     async def send(
@@ -180,29 +176,29 @@ class _ChatClient(DefaultAsyncHttpxClient):
         while True:
             response = None
             now = asyncio.get_running_loop().time()
-            if self.deadline is None:
-                self.deadline = now + TURN_TIMEOUT
-            if now >= self.deadline:
-                raise TimeoutError("Provider turn deadline exceeded")
             self.attempts += 1
-            call = self.current = _Call(self.attempts, now, min(now + CALL_TIMEOUT, self.deadline))
+            call = self.current = _Call(self.attempts, now)
             try:
-                async with asyncio.timeout_at(min(call.check(), now + FIRST_BYTE_TIMEOUT)):
-                    response = await super().send(request, stream=stream, **kwargs)
-                    if stream and not response.is_stream_consumed and not response.is_success:
-                        # The SDK reads HTTP errors outside send(). Bound that
-                        # read here and never replay an error status.
-                        try:
-                            await response.aread()
-                        finally:
-                            await response.aclose()
-                    if stream and response.is_success:
-                        _guard_sse_eof(response)
-                        if not response.is_stream_consumed:
-                            await self._prefetch(response, call)
-                    elif not response.is_success:
+                # Stream even the JSON fallback so it uses the same per-read
+                # idle protection without a deadline for the entire response.
+                async with asyncio.timeout(FIRST_BYTE_TIMEOUT):
+                    response = await super().send(request, stream=True, **kwargs)
+                    if not response.is_success:
+                        # The status is terminal. An error body can itself
+                        # stream indefinitely and must never trigger replay.
                         call.finish("incomplete")
-                    return response
+                        await response.aclose()
+                        return response
+                    if not response.is_stream_consumed:
+                        await self._prefetch(response, call)
+                if stream:
+                    _guard_sse_eof(response)
+                else:
+                    try:
+                        await response.aread()
+                    finally:
+                        await response.aclose()
+                return response
             except (httpx.ConnectTimeout, httpx.ReadTimeout, TimeoutError):
                 call.finish("timeout")
                 if not (
@@ -228,7 +224,7 @@ class _ChatClient(DefaultAsyncHttpxClient):
             if not isinstance(body, httpx.AsyncByteStream):
                 raise TypeError("Expected async provider stream")
             blocks = body.__aiter__()
-            response.stream = _PrefetchedBody(body, blocks, await anext(blocks, None), call)
+            response.stream = _PrefetchedBody(body, blocks, await _next_block(blocks), call)
         except BaseException:
             await response.aclose()
             raise
@@ -308,7 +304,7 @@ class ChatStream(OpenAIStreamedResponse):
                         for tool in choice.delta.tool_calls or []
                     )
                 ):
-                    self.call.advance()
+                    self.call.mark_usable()
                 if choice.finish_reason:
                     finished = True
                     if choice.finish_reason != ("tool_calls" if indices else "stop"):
@@ -387,7 +383,7 @@ class ChatModel(OpenAIChatModel):
             include_unmapped_response_data=include_unmapped_response_data,
         )
         if self.transport and self.transport.current:
-            self.transport.current.advance()
+            self.transport.current.mark_usable()
             self.transport.current.finish("completed")
         return result
 
@@ -454,6 +450,11 @@ class ModelFactory:
             chat.transport = transport
             try:
                 yield chat
+            except Exception:
+                # The SDK may wrap socket timeouts in several exception types.
+                if transport and transport.current and transport.current.outcome == "timeout":
+                    raise ModelTimeoutError() from None
+                raise
             finally:
                 if transport and transport.current:
                     transport.current.finish("incomplete")

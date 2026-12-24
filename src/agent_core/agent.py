@@ -10,7 +10,7 @@ from pydantic_ai import Agent, DeferredToolRequests, messages
 from pydantic_ai.exceptions import ModelEmptyResponseError
 from pydantic_ai.usage import UsageLimits
 
-from agent_core.provider import ChatModel, ModelFactory
+from agent_core.provider import ChatModel, ModelFactory, ModelTimeoutError
 from agent_core.services.activity import ActivityEmitter
 from agent_core.services.mutations.batches import (
     IncompatibleChangeSetError,
@@ -226,13 +226,14 @@ class PersonalFinanceAgent:
                 },
             }
         except Exception as error:
+            timeout = isinstance(error, ModelTimeoutError)
             logger.error("Agent turn failed error_type=%s", type(error).__name__)
             if emitter:
                 yield emitter.node("agent", "failed")
             yield {
                 "type": "fatal",
-                "code": "INTERNAL_ERROR",
-                "message": "Agent request failed.",
+                "code": "MODEL_TIMEOUT" if timeout else "INTERNAL_ERROR",
+                "message": "Model response timed out." if timeout else "Agent request failed.",
                 "is_task_complete": True,
                 "require_user_input": False,
             }
