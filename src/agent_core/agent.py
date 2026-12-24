@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 from pydantic_ai import Agent, DeferredToolRequests, messages
-from pydantic_ai.exceptions import ModelEmptyResponseError
+from pydantic_ai.exceptions import ModelEmptyResponseError, UsageLimitExceeded
 from pydantic_ai.usage import UsageLimits
 
 from agent_core.provider import ChatModel, ModelFactory, ModelTimeoutError
@@ -132,9 +132,11 @@ class PersonalFinanceAgent:
                         capabilities=[policy],
                     )
                     agent.instrument = False
+                    # Explicit None disables the SDK default. The provider still
+                    # validates the size of each individual tool batch.
                     limits = UsageLimits(
                         request_limit=self._model_factory.request_limit,
-                        tool_calls_limit=32,
+                        tool_calls_limit=32 if self._model_factory.demo else None,
                     )
                     visible = False
                     if emitter:
@@ -226,14 +228,19 @@ class PersonalFinanceAgent:
                 },
             }
         except Exception as error:
-            timeout = isinstance(error, ModelTimeoutError)
+            if isinstance(error, ModelTimeoutError):
+                code, message = "MODEL_TIMEOUT", "Model response timed out."
+            elif isinstance(error, UsageLimitExceeded):
+                code, message = "AGENT_USAGE_LIMIT", "Agent usage limit reached."
+            else:
+                code, message = "INTERNAL_ERROR", "Agent request failed."
             logger.error("Agent turn failed error_type=%s", type(error).__name__)
             if emitter:
                 yield emitter.node("agent", "failed")
             yield {
                 "type": "fatal",
-                "code": "MODEL_TIMEOUT" if timeout else "INTERNAL_ERROR",
-                "message": "Model response timed out." if timeout else "Agent request failed.",
+                "code": code,
+                "message": message,
                 "is_task_complete": True,
                 "require_user_input": False,
             }

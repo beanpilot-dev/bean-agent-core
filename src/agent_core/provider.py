@@ -15,6 +15,7 @@ import httpx2 as httpx
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient, omit
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.openai import (
@@ -156,7 +157,7 @@ def _guard_sse_eof(response: httpx.Response) -> None:
 class _ChatClient(DefaultAsyncHttpxClient):
     """Count physical sends, including the SDK's empty-stream fallback."""
 
-    def __init__(self, limit: int, retry_initial: bool):
+    def __init__(self, limit: int | None, retry_initial: bool):
         super().__init__()
         self.limit = limit
         self.retry_initial = retry_initial
@@ -167,8 +168,8 @@ class _ChatClient(DefaultAsyncHttpxClient):
     async def send(
         self, request: httpx.Request, *, stream: bool = False, **kwargs
     ) -> httpx.Response:
-        if self.attempts >= self.limit:
-            raise RuntimeError("Provider request limit reached")
+        if self.limit is not None and self.attempts >= self.limit:
+            raise UsageLimitExceeded("Provider request limit reached")
         # Empty-stream fallback is a separate non-streaming replay. Never
         # stack it on top of a timeout recovery for the same model request.
         if self.retried and not stream:
@@ -205,7 +206,7 @@ class _ChatClient(DefaultAsyncHttpxClient):
                     self.retry_initial
                     and stream
                     and self.attempts == 1
-                    and self.limit > 1
+                    and (self.limit is None or self.limit > 1)
                     and (response is None or response.is_success)
                 ):
                     raise
@@ -398,8 +399,8 @@ class ModelFactory:
     demo: bool = False
 
     @property
-    def request_limit(self) -> int:
-        return 6 if self.demo else 13
+    def request_limit(self) -> int | None:
+        return 6 if self.demo else None
 
     @classmethod
     def from_environment(cls) -> "ModelFactory":

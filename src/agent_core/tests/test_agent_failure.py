@@ -194,17 +194,20 @@ async def test_cancellation_before_first_byte_closes_without_retry(monkeypatch):
     assert len(streams) == 1 and streams[0].closed
 
 
-async def test_timeout_counts_toward_physical_request_limit(monkeypatch):
+async def test_initial_timeout_retry_allows_more_than_thirteen_sends(monkeypatch):
     def respond(n, payload):
         if n == 1:
             raise httpx.ReadTimeout("private marker")
+        if n == 15:
+            return {"content": "finished"}
         return calls(("attachment_read", {"attachment_id": f"missing-{n}"}))
 
     provider = Provider(monkeypatch, respond)
     agent = PersonalFinanceAgent(model_factory=ModelFactory(None))
     events = [e async for e in agent.stream("query", [], api_key="dummy")]
-    assert len(provider.sent) == 13
-    assert events[-1]["type"] == "fatal"
+    assert len(provider.sent) == 15
+    assert events[-1]["type"] == "history_snapshot"
+    assert events[-1]["usage"]["tokens"] is None
 
 
 @pytest.mark.parametrize("failure", [400, 401, 429, "bad_frame", "timeout", "length"])
