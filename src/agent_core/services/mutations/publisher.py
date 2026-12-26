@@ -10,7 +10,7 @@ attempting another publish.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 _ACTION_MARKER = "Beanpilot-Pending-Action"
 _PLAN_MARKER = "Beanpilot-Mutation-Plan"
@@ -151,7 +151,8 @@ class RepositoryPublisher(Protocol):
         repo_url: str,
         github_token: str | None = None,
         paths: Sequence[str] | None = None,
-    ) -> dict: ...
+        /,
+    ) -> dict[str, Any]: ...
 
 
 class ReconciledRepositoryPublisher(Protocol):

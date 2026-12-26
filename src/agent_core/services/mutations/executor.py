@@ -1,7 +1,8 @@
 """Approved mutation replay, final validation, formatting, and publication."""
 
+import os
 import subprocess
-from typing import Protocol
+from typing import Any, Protocol
 
 from ..beancount import Beancount, LedgerFormatError, _cfg, _repo_path
 from ..timing import stage_timer
@@ -57,7 +58,7 @@ class MutationExecutor:
         git_service: RepositoryPublisher,
         github_token: str | None = None,
         config: LedgerConfig | None = None,
-    ) -> tuple[tuple[str, ...], dict, str]:
+    ) -> tuple[tuple[str, ...], dict[str, Any], str]:
         resolved = _cfg(config)
         # Direct coordinator callers may execute an unsealed plan in tests or
         # internal workflows. Once preconditions exist, however, replay must
@@ -126,8 +127,9 @@ class MutationExecutor:
     @staticmethod
     def _reset_index(workspace: str, paths: tuple[str, ...]) -> None:
         subprocess.run(
-            ["git", "reset", "--", *paths],
+            ["git", "--literal-pathspecs", "reset", "--", *paths],
             cwd=workspace,
+            env={"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
             capture_output=True,
             check=False,
         )

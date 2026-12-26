@@ -78,7 +78,7 @@ Each request uses an isolated workspace. A disposable clone cache can survive be
 
 ## Dedicated standalone ledger service
 
-Use [the standalone protocol](docs/standalone.md) for a single Linux process bound to one local bare Git repository, branch and ledger layout. It exposes health and the authenticated private ledger endpoint. The host owns authentication, explicit approval and receipts. This mode needs no model key or GitHub App. Browser onboarding and a public MCP endpoint require a separate host.
+Use [the standalone protocol](docs/standalone.md) for a Linux process bound to one local bare repository or [fixed SSH origin](docs/standalone.md#bind-an-ssh-origin), branch and ledger layout. It exposes health and the authenticated private ledger endpoint. The host owns authentication, explicit approval and receipts. This mode needs no model key or GitHub App. Browser onboarding and a public MCP endpoint require a separate host.
 
 ## Single-loop chat workflow
 
@@ -243,7 +243,7 @@ The direct confirmation modules under `agent_core.ledger` have been retired. Use
 - Repository setup has a separate preview and confirmation for adding the include directive.
 - Apply verifies the approved write set and runs `bean-check` before publication.
 - Formatting errors stop publication. Agent Core revalidates rewritten files before committing.
-- Git receives the request token through a `GIT_ASKPASS` helper.
+- Hosted Git receives a temporary token through a `GIT_ASKPASS` helper. A standalone SSH deployment uses its own signing agent and pinned host key.
 - Request workspace cleaned after each operation. A disposable clone cache may survive within its TTL.
 
 ---

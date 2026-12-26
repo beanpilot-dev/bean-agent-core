@@ -13,6 +13,8 @@ and can be tested in isolation.
 import io
 import logging
 import os
+import subprocess
+import sys
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -250,15 +252,27 @@ class Beancount:
     _cache_lock = Lock()
 
     @staticmethod
-    def _bean_bin(workspace: str, name: str) -> str:
-        import sys
-        candidate = os.path.join(workspace, ".venv", "bin", name)
-        if os.path.exists(candidate):
-            return candidate
-        candidate = os.path.join(os.path.dirname(sys.executable), name)
-        if os.path.exists(candidate):
-            return candidate
-        return name
+    def _bean_bin(_workspace: str, name: str) -> str:
+        # A ledger is data. Resolve tools next to the runtime interpreter,
+        # never from a checkout or its PATH. Do not pass runtime credentials.
+        return os.path.join(os.path.dirname(sys.executable), name)
+
+    @staticmethod
+    def _run_cli(workspace: str, name: str, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [Beancount._bean_bin(workspace, name), *args],
+            cwd=workspace,
+            env={
+                "PATH": os.defpath,
+                "PYTHONNOUSERSITE": "1",
+                "PYTHONSAFEPATH": "1",
+                "PYTHONUTF8": "1",
+            },
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+        )
 
     @staticmethod
     def bean_check(
@@ -274,12 +288,8 @@ class Beancount:
     def _bean_check_cli(
         workspace: str, ledger_config: LedgerConfig | None = None
     ) -> tuple[bool, str]:
-        import subprocess
         main = _repo_path(workspace, _cfg(ledger_config).entry_path)
-        result = subprocess.run(
-            [Beancount._bean_bin(workspace, "bean-check"), main],
-            cwd=workspace, capture_output=True, text=True,
-        )
+        result = Beancount._run_cli(workspace, "bean-check", main)
         return result.returncode == 0, result.stdout + result.stderr
 
     @staticmethod
@@ -346,12 +356,8 @@ class Beancount:
 
     @staticmethod
     def bean_format(workspace: str, file_path: str) -> None:
-        import subprocess
         try:
-            result = subprocess.run(
-                [Beancount._bean_bin(workspace, "bean-format"), file_path],
-                cwd=workspace, capture_output=True, text=True, timeout=30,
-            )
+            result = Beancount._run_cli(workspace, "bean-format", file_path)
             if result.returncode != 0:
                 logger.warning("bean-format failed exit_code=%s", result.returncode)
                 raise LedgerFormatError("Ledger formatting failed")

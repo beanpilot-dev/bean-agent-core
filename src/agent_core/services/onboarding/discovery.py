@@ -146,27 +146,14 @@ class OnboardingDiscoveryService:
 
     @staticmethod
     def bean_check(workspace: str, entry_path: str) -> tuple[bool, str]:
-        result = subprocess.run(
-            [Beancount._bean_bin(workspace, "bean-check"), str(Path(workspace, entry_path))],
-            cwd=workspace,
-            capture_output=True,
-            text=True,
-        )
+        result = Beancount._run_cli(workspace, "bean-check", str(Path(workspace, entry_path)))
         return result.returncode == 0, result.stdout + result.stderr
 
     @staticmethod
     def account_count(workspace: str, entry_path: str) -> tuple[bool, int]:
-        result = subprocess.run(
-            [
-                Beancount._bean_bin(workspace, "bean-query"),
-                "-f",
-                "csv",
-                str(Path(workspace, entry_path)),
-                "SELECT DISTINCT account ORDER BY account",
-            ],
-            cwd=workspace,
-            capture_output=True,
-            text=True,
+        result = Beancount._run_cli(
+            workspace, "bean-query", "-f", "csv", str(Path(workspace, entry_path)),
+            "SELECT DISTINCT account ORDER BY account",
         )
         if result.returncode != 0:
             return False, 0

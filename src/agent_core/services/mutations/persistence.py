@@ -66,6 +66,6 @@ class SidecarMutationStore(Protocol):
     def restore(
         self,
         workspace: str,
-        snapshot: SidecarSnapshot,
+        captured: SidecarSnapshot,
         config: LedgerConfig | None = None,
     ) -> None: ...

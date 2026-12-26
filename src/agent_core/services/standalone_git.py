@@ -1,4 +1,4 @@
-"""One deployment-selected local Git origin for the private ledger runtime."""
+"""One deployment-selected Git origin for the private ledger runtime."""
 
 from __future__ import annotations
 
@@ -7,12 +7,13 @@ import json
 import os
 import subprocess
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 from .runtime_protocol import DeploymentBinding
+from .standalone_ssh import SshOrigin
 from .types import LedgerConfig
 from .workspace import GitService, PushRejectedError, RepoAuthFailedError, RepoUnreachableError
 
@@ -61,42 +62,61 @@ def _layout() -> LedgerConfig:
 
 
 class StandaloneGitService(GitService):
-    """Pin one bare repository. Never read a remote from a request or cache."""
+    """Pin one Git origin. Never read a remote from a request or cache."""
 
     explicit_fetch = True
 
     @classmethod
     def from_deployment(cls) -> StandaloneGitService:
+        path = os.environ.get("STANDALONE_REPO_PATH", "")
+        ssh = any(
+            os.environ.get("STANDALONE_SSH_" + name)
+            for name in ("URL", "HOST_KEY", "PUBLIC_KEY", "AGENT_SOCKET")
+        )
+        if bool(path) == ssh:
+            raise ValueError("Select exactly one standalone Git origin")
+        try:
+            origin = SshOrigin.from_deployment() if ssh else Path(path)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise ValueError("Invalid standalone SSH configuration") from None
         return cls(
-            Path(os.environ.get("STANDALONE_REPO_PATH", "")),
+            origin,
             os.environ.get("STANDALONE_SOURCE_ID", ""),
             os.environ.get("STANDALONE_BRANCH", ""),
             _layout(),
         )
 
-    def __init__(self, path: Path, source_id: str, branch: str, config: LedgerConfig):
+    def __init__(self, path: Path | SshOrigin, source_id: str, branch: str, config: LedgerConfig):
         try:
-            if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
-                raise ValueError
+            self._ssh = path if isinstance(path, SshOrigin) else None
+            if isinstance(path, Path):
+                if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
+                    raise ValueError
+                self._path = path
+                self._stat = path.stat()
+                identity = _fingerprint([source_id, self._stat.st_dev, self._stat.st_ino])
+            else:
+                # Rotating the client grant preserves the source. A change to
+                # the trusted host key, endpoint, or operator UUID requires rebind.
+                identity = _fingerprint(["ssh", source_id, path.endpoint, path.host_key.decode()])
             source_uuid = UUID(source_id)
             if str(source_uuid) != source_id or not source_uuid.int:
                 raise ValueError
             if len(branch) > 255 or self._validate_branch(branch) != branch:
                 raise ValueError
-            self._path = path
             self._source = source_id
-            self._stat = path.stat()
             self._ref = "refs/heads/" + branch
             self.config = config
             self.binding = DeploymentBinding(
-                source_id=_fingerprint([source_id, self._stat.st_dev, self._stat.st_ino]),
+                source_id=identity,
                 branch=branch,
                 config_version=_fingerprint(asdict(config)),
             )
             # No inherited Git config, credentials, service secrets or network transport.
             self._local_git_env = {
-                "PATH": os.environ.get("PATH", os.defpath),
-                "GIT_ALLOW_PROTOCOL": "file",
+                "PATH": os.defpath,
+                "LC_ALL": "C",
+                "GIT_ALLOW_PROTOCOL": "" if self._ssh else "file",
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_NO_REPLACE_OBJECTS": "1",
@@ -106,28 +126,71 @@ class StandaloneGitService(GitService):
                 "GIT_COMMITTER_NAME": "Finance Agent",
                 "GIT_COMMITTER_EMAIL": "agent@local",
             }
-            self._git(path, "check-ref-format", "--branch", branch)
+            self._git("/", "check-ref-format", "--branch", branch)
             self.validate_request_credentials(self.cache_identity, None)
         except (OSError, ValueError, RepoUnreachableError):
-            raise ValueError("Invalid standalone bare repository, source ID or branch") from None
+            raise ValueError("Invalid standalone Git origin, source ID or branch") from None
 
     @property
     def cache_identity(self) -> str:
         return "standalone:" + self.binding.source_id + ":" + self.binding.config_version
 
+    @property
+    def local_git_env(self) -> dict[str, str]:
+        """Minimal environment for local review, hashing and validation only."""
+        assert self._local_git_env is not None
+        return self._local_git_env.copy()
+
     def _git(self, cwd: Path | str, *args: str) -> str:
+        transport = self._ssh if args[0] in {"fetch", "push", "ls-remote"} else None
+        if transport and args[-2] != transport.endpoint:
+            raise RepoAuthFailedError("Standalone SSH target mismatch")
+        environment = (
+            transport.environment(self.local_git_env)
+            if transport
+            else nullcontext(self.local_git_env)
+        )
         try:
-            result = subprocess.run(
-                ["git", *args],
-                cwd=cwd,
-                env=self._local_git_env,
-                capture_output=True,
-                timeout=60,
-                check=True,
-            )
+            with environment as env:
+                result = subprocess.run(
+                    ["git", *args],
+                    cwd=cwd,
+                    env=env,
+                    capture_output=True,
+                    timeout=60,
+                )
+            if result.returncode:
+                if args[0] == "push":
+                    self._check_rejection(result.stdout, result.stderr)
+                if args[0] == "fetch" and b"fatal: couldn't find remote ref " in result.stderr:
+                    raise BranchUnavailableError("Standalone branch is unavailable")
+                if transport and b"Permission denied (publickey" in result.stderr:
+                    raise RepoAuthFailedError("Dedicated identity was refused")
+                raise RepoUnreachableError("Standalone Git operation failed")
             return result.stdout.decode("utf-8").strip()
         except (OSError, subprocess.SubprocessError, UnicodeError):
             raise RepoUnreachableError("Standalone Git operation failed") from None
+
+    @staticmethod
+    def _check_rejection(output: bytes, diagnostic: bytes) -> None:
+        # Git --porcelain distinguishes a stale lease from explicit server
+        # refusal. A transport failure alone cannot prove non-publication.
+        for line in output.splitlines():
+            if line.startswith(b"!\t") and b"\t[rejected]" in line:
+                raise PushRejectedError("Branch changed", failure_code="PUBLICATION_CONFLICT")
+            if line.startswith(b"!\t") and b"\t[remote rejected]" in line:
+                raise PushRejectedError("Publication refused", failure_code="PUSH_REJECTED")
+        if b"fatal: Could not read from remote repository." in diagnostic and any(
+            message in diagnostic
+            for message in (
+                b"Permission denied (publickey",
+                b"denied to deploy key",
+                b"read only",
+                b"read-only",
+                b"Write access to repository not granted",
+            )
+        ):
+            raise PushRejectedError("Publication refused", failure_code="PUSH_REJECTED")
 
     @contextmanager
     def _origin(self, *, allow_missing_branch: bool = False) -> Iterator[Path]:
@@ -178,11 +241,22 @@ class StandaloneGitService(GitService):
 
     def validate_request_credentials(self, repo_url: str, token: str | None) -> None:
         self._resolve_credentials(repo_url, token)
+        if self._ssh:
+            # Only a successfully authenticated fetch can establish readiness.
+            return
         # A missing ref is repairable. Only identification of the bare origin
         # can proceed without it. Every fetch and push still requires that ref.
         with self._origin(allow_missing_branch=True) as origin:
             if self._git(origin, "--git-dir=.", "rev-parse", "--is-bare-repository") != "true":
                 raise SourceChangedError("Standalone source is not bare")
+
+    @contextmanager
+    def _remote(self) -> Iterator[str]:
+        if self._ssh:
+            yield self._ssh.endpoint
+        else:
+            with self._origin() as origin:
+                yield origin.as_uri()
 
     def _resolve_credentials(self, repo_url: str, token: str | None) -> tuple[str, None]:
         if repo_url != self.cache_identity or token is not None:
@@ -212,13 +286,13 @@ class StandaloneGitService(GitService):
         self._resolve_credentials(repo_url, token)
         if branch != self.binding.branch:
             raise RepoAuthFailedError("Standalone branch mismatch")
-        with self._origin() as origin:
+        with self._remote() as remote:
             self._git(
                 workspace,
                 "fetch",
                 "--no-tags",
                 "--no-recurse-submodules",
-                origin.as_uri(),
+                remote,
                 self._ref,
             )
         self._git(workspace, "reset", "--hard", "FETCH_HEAD")
@@ -244,18 +318,35 @@ class StandaloneGitService(GitService):
         # rejects a branch deletion or rewind after the fresh comparison.
         base = self._git(workspace, "rev-parse", "--verify", "HEAD^")
         try:
-            with self._origin() as origin:
+            with self._remote() as remote:
                 self._git(
                     workspace,
                     "push",
+                    "--porcelain",
                     "--no-follow-tags",
                     "--recurse-submodules=no",
                     f"--force-with-lease={self._ref}:{base}",
-                    origin.as_uri(),
+                    remote,
                     f"HEAD:{self._ref}",
                 )
         except SourceChangedError:
             raise
+        except BranchUnavailableError:
+            raise PushRejectedError("Branch changed", failure_code="PUBLICATION_CONFLICT") from None
+        except RepoAuthFailedError:
+            raise PushRejectedError("Publication refused", failure_code="PUSH_REJECTED") from None
         except RepoUnreachableError:
-            raise PushRejectedError("Standalone publication failed") from None
+            # The receive side may have committed before the connection died.
+            # Ask for the same pinned ref exactly once. Never send another push.
+            try:
+                commit = self._git(workspace, "rev-parse", "--verify", "HEAD")
+                with self._remote() as remote:
+                    tip = self._git(workspace, "ls-remote", "--refs", remote, self._ref)
+                if tip == f"{commit}\t{self._ref}":
+                    return "PUSHED: ok"
+            except (RepoUnreachableError, RepoAuthFailedError):
+                pass
+            raise PushRejectedError(
+                "Publication outcome unknown", failure_code="PUBLICATION_UNCONFIRMED"
+            ) from None
         return "PUSHED: ok"

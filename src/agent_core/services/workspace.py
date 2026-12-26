@@ -42,6 +42,10 @@ class RepoAuthFailedError(GitServiceError):
 class PushRejectedError(GitServiceError):
     """Push failed — remote conflict or permission issue."""
 
+    def __init__(self, message: str, *, failure_code: str | None = None):
+        super().__init__(message)
+        self.failure_code = failure_code
+
 
 class GitService(ABC):
     """Deterministic Git operations for ledger workspaces.
@@ -334,7 +338,7 @@ class GitService(ABC):
         repo_url: str,
         token: str | None = None,
         paths: Sequence[str] | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """Stage validated repository-relative paths, commit, and push.
 
         Callers that omit ``paths`` retain the legacy ``data/`` staging scope.
@@ -357,7 +361,10 @@ class GitService(ABC):
         )
         if stage.returncode != 0:
             logger.error("git add failed")
-            return {"ok": False, "error": stage.stderr.strip(), "push": None}
+            return {
+                "ok": False, "error": stage.stderr.strip(), "push": None,
+                "failure_code": "LOCAL_COMMIT_FAILED",
+            }
         started = time.monotonic()
         result = subprocess.run(
             ["git", "commit", "-m", message],
@@ -371,7 +378,10 @@ class GitService(ABC):
         )
         if result.returncode != 0:
             logger.error("git commit failed")
-            return {"ok": False, "error": result.stderr.strip(), "push": None}
+            return {
+                "ok": False, "error": result.stderr.strip(), "push": None,
+                "failure_code": "LOCAL_COMMIT_FAILED",
+            }
 
         logger.info("git commit ok")
         commit_sha_result = subprocess.run(
@@ -392,6 +402,7 @@ class GitService(ABC):
                 "error": None,
                 "push": f"PUSH_FAILED: {e}",
                 "commit_sha": commit_sha,
+                **({"failure_code": e.failure_code} if e.failure_code else {}),
             }
 
         return {
@@ -552,7 +563,7 @@ class CachedWorkspaceManager:
         meta.parent.mkdir(parents=True, exist_ok=True)
         meta.write_text(str(time.time()))
 
-    def _state(self, key: str) -> dict:
+    def _state(self, key: str) -> dict[str, object]:
         try:
             state = json.loads(Path(f"{self._meta_path(key)}.state").read_text())
             return state if isinstance(state, dict) else {}

@@ -68,6 +68,7 @@ from .standalone_git import (
     SourceChangedError,
     StandaloneGitService,
 )
+from .standalone_review import StandaloneReview
 from .types import InvariantViolation, LedgerConfig, ValidationFailed
 from .workspace import GitService
 
@@ -134,7 +135,7 @@ class PrivateLedgerRuntime:
         self._registry = MutationPreparationHandlerRegistry()
         git = getattr(lifecycle, "_git_service", None)
         self._standalone = git if isinstance(git, StandaloneGitService) else None
-        self._git_env = self._standalone._local_git_env if self._standalone else None
+        self._git_env = self._standalone.local_git_env if self._standalone else None
         # A standalone host can return an exact action, but cannot mint a new
         # action by recomputing public digests. Restart requires a new preview.
         self._seal_key = secrets.token_bytes(32)
@@ -201,14 +202,14 @@ class PrivateLedgerRuntime:
                 if self._standalone and inspecting:
                     if preflight is None or preflight.status != "CLEAN":
                         return unavailable("LEDGER_INVALID", "ledger preflight did not pass")
-                    response = {
+                    response: dict[str, Any] = {
                         "status": "ok",
                         "binding": self._standalone.binding.model_dump(),
                         "preflight": {"status": "CLEAN"},
                         "capabilities": list(get_args(LedgerOperation)),
                     }
                     if request.operation == "preflight":
-                        response.update(head_sha=head_sha, branch=branch)
+                        response.update(head_sha=head_sha, branch=branch, review_diff=True)
                     return response
                 if request.operation == "preflight":
                     return self._status(preflight, head_sha, branch, config)
@@ -444,11 +445,19 @@ class PrivateLedgerRuntime:
                 )
             if prepared.preflight is None or prepared.preflight.status != "CLEAN":
                 return runtime_error("LEDGER_INVALID", "ledger preflight did not pass")
+            publisher = self._lifecycle._git_service
+            if self._standalone:
+                approved = action.get("display", {}).get("review", {}).get("diff")
+                if not isinstance(approved, str) or not approved:
+                    raise RuntimeProtocolError("PROPOSAL_INTEGRITY_FAILED", "review is missing")
+                publisher = StandaloneReview(
+                    self._standalone.local_git_env, approved=approved, publisher=publisher
+                )
             touched, publication, validation_error = MutationExecutor().apply_and_publish(
                 prepared.path,
                 plan,
                 repo_url,
-                self._lifecycle._git_service,
+                publisher,
                 token,
                 config,
             )
@@ -457,6 +466,13 @@ class PrivateLedgerRuntime:
             if not publication.get("ok") or str(publication.get("push") or "").startswith(
                 "PUSH_FAILED"
             ):
+                if self._standalone:
+                    code = publication.get("failure_code")
+                    if code == "LOCAL_COMMIT_FAILED":
+                        return runtime_error(code, "local commit failed", retryable=False)
+                    if code not in {"PUSH_REJECTED", "PUBLICATION_CONFLICT"}:
+                        code = "PUBLICATION_UNCONFIRMED"
+                    return runtime_error(code, "publication requires verification", retryable=False)
                 return runtime_error(
                     "PUBLICATION_CONFLICT",
                     "approved mutation could not be published",
@@ -467,7 +483,7 @@ class PrivateLedgerRuntime:
                 return runtime_error(
                     "PUBLICATION_UNCONFIRMED",
                     "publication did not return a commit receipt",
-                    retryable=True,
+                    retryable=self._standalone is None,
                 )
             return {
                 "status": "ok",
@@ -544,7 +560,12 @@ class PrivateLedgerRuntime:
         branch: str = "",
         head_sha: str = "",
     ) -> dict[str, Any]:
-        argument_keys(arguments, {"operations", "commit_message", "whitelist"})
+        # Standalone review displays the file diff. Use fixed Git metadata so
+        # an assistant cannot publish unreviewed content outside that diff.
+        allowed = {"operations", "whitelist"}
+        if self._standalone is None:
+            allowed.add("commit_message")
+        argument_keys(arguments, allowed)
         operations = arguments.get("operations")
         if not isinstance(operations, list) or not operations or len(operations) > MAX_OPERATIONS:
             raise RuntimeProtocolError("INVALID_ARGUMENTS", "operations must contain 1 to 25 items")
@@ -584,7 +605,7 @@ class PrivateLedgerRuntime:
                             operation = bindings.rebase(operation, draft_workspace)
                         except RuntimeReferenceError as exc:
                             raise RuntimeProtocolError(
-                                exc.code,
+                                "VALIDATION_FAILED" if self._standalone else exc.code,
                                 "structured transaction binding is no longer valid",
                                 details={
                                     "path": f"operations[{operation_index}]",
@@ -639,7 +660,8 @@ class PrivateLedgerRuntime:
             )
         if not isinstance(validation, PlanValidation):
             raise RuntimeProtocolError("PREPARATION_FAILED", "change set validation failed")
-        sealed = MutationCoordinator.seal(workspace, plan, config).to_spec()
+        sealed_plan = MutationCoordinator.seal(workspace, plan, config)
+        sealed = sealed_plan.to_spec()
         base_head = head_sha or _head_sha(workspace, self._git_env)
         review = {
             "title": "Review ledger change set",
@@ -658,6 +680,16 @@ class PrivateLedgerRuntime:
                 | {sidecar_target_file(config)}
             ),
         }
+        if self._standalone:
+            # Use the same replay, formatting and final checks as approval.
+            # This request owns a disposable workspace. No Git ref is changed.
+            capture = StandaloneReview(self._standalone.local_git_env)
+            _, _, invalid = MutationExecutor().apply_and_publish(
+                workspace, sealed_plan, "", capture, config=config
+            )
+            if invalid or not capture.diff:
+                return runtime_error("VALIDATION_FAILED", "could not prepare exact changes")
+            review.update(diff=capture.diff, target_files=capture.paths)
         action_payload = asdict(
             PendingActionService.create_pending_action(
                 action_type="change_set",
@@ -703,7 +735,7 @@ class PrivateLedgerRuntime:
                 prepared.invariant if isinstance(prepared, InvariantViolation) else prepared.status
             )
             raise RuntimeProtocolError(
-                code,
+                "VALIDATION_FAILED" if self._standalone else code,
                 "structured operation failed deterministic policy",
                 details={
                     "path": f"operations[{operation_index}]",
@@ -715,6 +747,12 @@ class PrivateLedgerRuntime:
                     ),
                 },
             )
+        advisory = prepared.preview_fields.get("advisory")
+        if self._standalone and isinstance(advisory, dict) and advisory.get("warning") == "VALUE_CHANGED":
+            prepared = replace(prepared, display_fields={
+                **prepared.display_fields,
+                "warning": f"VALUE_CHANGED — {advisory['note']}",
+            })
         if command.review_reason is not None:
             prepared = replace(
                 prepared,

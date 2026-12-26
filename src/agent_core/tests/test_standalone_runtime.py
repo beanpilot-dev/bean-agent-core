@@ -7,6 +7,7 @@ import os
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
@@ -133,6 +134,36 @@ def _approved(
     )
 
 
+@pytest.mark.parametrize("name", ["bean-check", "bean-format"])
+def test_ledger_cli_uses_only_runtime_tools(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = Mock()
+    monkeypatch.setattr(subprocess, "run", call)
+    monkeypatch.setenv("LEDGER_RUNTIME_SECRET", "fixture")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "fixture")
+    Beancount._run_cli(str(tmp_path), name, "fixture.bean")
+    args, kwargs = call.call_args
+    assert args[0] == [str(Path(sys.executable).with_name(name)), "fixture.bean"]
+    assert set(kwargs["env"]) == {"PATH", "PYTHONSAFEPATH", "PYTHONNOUSERSITE", "PYTHONUTF8"}
+    assert kwargs["env"]["PATH"] == os.defpath
+    assert kwargs["stdin"] == subprocess.DEVNULL
+
+
+async def test_standalone_rejects_unreviewed_commit_text(origin: Path, runtime_factory) -> None:
+    runtime = runtime_factory()
+    binding = (await runtime.execute(_command("identify_binding")))["binding"]
+    with pytest.raises(RuntimeProtocolError) as caught:
+        await runtime.execute(
+            _command(
+                "prepare_change_set",
+                binding=binding,
+                arguments={"operations": OPERATIONS, "commit_message": "unreviewed"},
+            )
+        )
+    assert caught.value.code == "INVALID_ARGUMENTS"
+
+
 async def test_custom_layout_preview_approved_publication_and_replay(
     origin: Path, runtime_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -167,6 +198,10 @@ async def test_custom_layout_preview_approved_publication_and_replay(
     assert _git(origin, "rev-parse", "HEAD") == default
     paths = _git(origin, "diff", "--name-only", before, sha).splitlines()
     assert paths and all(path.startswith("books/sidecar/") for path in paths)
+    assert preview["review"]["target_files"] == sorted(paths)
+    assert preview["review"]["diff"].strip() == _git(
+        origin, "diff", "--text", "--full-index", "--no-renames", before, sha
+    )
     checkout = tmp_path / "checkout"
     _git(tmp_path, "clone", "-b", BRANCH, str(origin), str(checkout))
     assert Beancount.bean_check(str(checkout), runtime._standalone.config)[0]
@@ -174,8 +209,93 @@ async def test_custom_layout_preview_approved_publication_and_replay(
     assert _git(origin, "rev-parse", BRANCH) == sha
     current = await runtime.execute(_command("preflight", binding=binding))
     assert current["binding"] == binding and current["head_sha"] == sha
+    assert current["review_diff"] is True
     assert (await runtime.execute(_command("identify_binding")))["binding"] == binding
     assert not list(tmp_path.glob("bean_*"))
+
+
+async def test_update_warning_and_validation_index(
+    origin: Path, runtime_factory, tmp_path: Path
+) -> None:
+    from agent_core.services.transaction_index import TransactionIndex
+    from agent_core.services.types import LedgerConfig
+
+    runtime = runtime_factory()
+    binding, preview = await _prepare(runtime)
+    assert (await runtime.execute(_approved(binding, preview)))["status"] == "ok"
+    with pytest.raises(RuntimeProtocolError) as caught:
+        await runtime.execute(
+            _command("prepare_change_set", binding=binding, arguments={"operations": OPERATIONS})
+        )
+    assert caught.value.code == "VALIDATION_FAILED"
+    assert caught.value.details["operation_index"] == 0
+    checkout = tmp_path / "inspect"
+    _git(tmp_path, "clone", "--branch", BRANCH, str(origin), str(checkout))
+    index = TransactionIndex.build(str(checkout), LedgerConfig())
+    target = next(item for item in index.transactions if "Synthetic expense" in item.directive)
+    operation: dict[str, Any] = copy.deepcopy(OPERATIONS[1])
+    operation.update(
+        kind="update_transaction",
+        transaction_ref=target.transaction_ref,
+        revision_fingerprint=target.revision_fingerprint,
+    )
+    operation["transaction"]["postings"][0]["units"]["number"] = "20"
+    operation["transaction"]["postings"][1]["units"]["number"] = "-20"
+    change = await runtime.execute(
+        _command("prepare_change_set", binding=binding, arguments={"operations": [operation]})
+    )
+    assert change["review"]["operations"][0]["warning"].startswith("VALUE_CHANGED")
+    assert change["action"]["display"]["review"] == change["review"]
+    operation["revision_fingerprint"] = "sha256:" + "0" * 64
+    with pytest.raises(RuntimeProtocolError) as stale:
+        await runtime.execute(
+            _command("prepare_change_set", binding=binding, arguments={"operations": [operation]})
+        )
+    assert stale.value.code == "VALIDATION_FAILED"
+    assert stale.value.details["operation_index"] == 0
+
+
+@pytest.mark.parametrize("stage", ["add", "commit"])
+async def test_no_push_on_local_failure(
+    origin: Path, runtime_factory, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    runtime = runtime_factory()
+    binding, preview = await _prepare(runtime)
+    run = subprocess.run
+    resets = []
+
+    def fail_local(args, *rest, **kwargs):
+        if args[:2] == ["git", stage]:
+            return subprocess.CompletedProcess(args, 1, "", "fixture")
+        if args[:3] == ["git", "--literal-pathspecs", "reset"]:
+            resets.append(kwargs["env"])
+        return run(args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_local)
+    result = await runtime.execute(_approved(binding, preview))
+    assert result["error"]["code"] == "LOCAL_COMMIT_FAILED"
+    assert len(resets) == 1
+    assert set(resets[0]) == {"PATH", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"}
+    assert _git(origin, "rev-parse", BRANCH) == preview["base_head_sha"]
+
+
+async def test_formatter_drift_cannot_publish_unreviewed_bytes(
+    origin: Path, runtime_factory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = runtime_factory()
+    binding, preview = await _prepare(runtime)
+    formatter = Beancount.bean_format
+
+    def changed_format(workspace: str, file_path: str) -> None:
+        formatter(workspace, file_path)
+        with open(file_path, "a", encoding="utf-8") as handle:
+            handle.write("\n; unreviewed output\n")
+
+    monkeypatch.setattr(Beancount, "bean_format", changed_format)
+    with pytest.raises(RuntimeProtocolError) as failure:
+        await runtime.execute(_approved(binding, preview))
+    assert failure.value.code == "PROPOSAL_INTEGRITY_FAILED"
+    assert _git(origin, "rev-parse", BRANCH) == preview["base_head_sha"]
 
 
 async def test_physical_copy_same_head_same_path_requires_rebind(
@@ -588,7 +708,7 @@ async def test_origin_rejection_never_returns_a_local_commit_as_published(
     hook.write_text("#!/bin/sh\necho private-rejection >&2\nexit 1\n")
     hook.chmod(0o700)
     result = await runtime.execute(_approved(binding, preview))
-    assert result["error"]["code"] == "PUBLICATION_CONFLICT"
+    assert result["error"]["code"] == "PUSH_REJECTED"
     assert "receipt" not in result
     assert "private-rejection" not in json.dumps(result) + caplog.text
     assert _git(origin, "rev-parse", BRANCH) == preview["base_head_sha"]
