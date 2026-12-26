@@ -32,11 +32,13 @@ jobs:
   validate:
     name: Lint, test, and build agent-core
     if: github.event.pull_request.draft == false
-    runs-on: [self-hosted, linux, x64, saas-dev]
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Lint and test in Python 3.13
         run: |

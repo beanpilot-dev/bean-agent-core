@@ -355,17 +355,19 @@ def test_last_model_request_keeps_real_approval_boundary(replay, case_id, succes
             if n == 12 and successful_last_attempt:
                 yield proposal(preview)
             else:
-                # Each failed attempt is distinct so this exercises the absolute
-                # request limit independently of the duplicate-repair guard.
+                # Distinct failures reach BeanBench's provider attempt limit
+                # without triggering the duplicate-repair guard.
                 yield proposal(f'2026-06-23 * "attempt {n}"\n  Expenses:Unknown  1 USD')
 
     result, messages = replay(case_id, script)
     assert len(messages) == 13
     (turn,) = result.details["turns"]
     assert len(turn["metrics"]["provider_attempts"]) == 13
+    assert turn["metrics"]["provider_limit"] is (not successful_last_attempt)
     assert turn["approvals"] == int(successful_last_attempt)
     assert result.passed == successful_last_attempt
-    assert result.details["violations"] == ([] if successful_last_attempt else ["fatal"])
+    expected_violations = [] if successful_last_attempt else ["provider_attempt_limit"]
+    assert result.details["violations"] == expected_violations
 
 
 @pytest.mark.parametrize("case_id", ["T1-11", "T1-19"])

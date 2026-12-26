@@ -9,34 +9,21 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
-  group: beanpilot-dev-agent-core
+  group: agent-core-release-${{ github.sha }}
   cancel-in-progress: false
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAMESPACE: beanpilot-dev
-  IMAGE_NAME: beanpilot-agent-core
-  DEPLOY_DIR: /opt/beanpilot/dev
-
 jobs:
-  build-push-deploy:
-    name: Test, publish, and deploy agent-core to dev
-    runs-on: [self-hosted, linux, x64, saas-dev]
+  validate:
+    if: ${{ !github.event.deleted }}
+    name: Lint and test agent-core
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Set image tags
-        id: images
-        run: |
-          echo "agent_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
-          echo "agent_image=${REGISTRY}/${IMAGE_NAMESPACE}/${IMAGE_NAME}:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            echo "version_image=${REGISTRY}/${IMAGE_NAMESPACE}/${IMAGE_NAME}:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
+        with:
+          persist-credentials: false
 
       - name: Lint and test in Python 3.13
         run: |
@@ -63,31 +50,75 @@ jobs:
               uv run pytest
             '
 
+  publish:
+    name: Publish verified agent-core image
+    needs: validate
+    if: >-
+      github.repository == 'beanpilot-dev/bean-agent-core' && github.ref_protected &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/beanpilot-dev/beanpilot-agent-core
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check release inputs
+        run: |
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9_.-]{0,127}$ ]]
+          fi
+
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ github.token }}
 
-      - name: Build image
+      - name: Publish and verify the commit digest
+        shell: bash
         run: |
-          docker build -t "${{ steps.images.outputs.agent_image }}" .
-          if [[ -n "${{ steps.images.outputs.version_image }}" ]]; then
-            docker tag "${{ steps.images.outputs.agent_image }}" "${{ steps.images.outputs.version_image }}"
+          set -euo pipefail
+          commit_image="$IMAGE:sha-$GITHUB_SHA"
+          source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          manifest_digest() {
+            docker buildx imagetools inspect --format '{{json .Manifest}}' "$1" |
+              jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))'
+          }
+
+          # A new version tag or a repeat run must preserve a registered commit digest.
+          if ! digest=$(manifest_digest "$commit_image" 2>"$RUNNER_TEMP/lookup.err"); then
+            grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$RUNNER_TEMP/lookup.err" || {
+              echo 'Cannot establish whether the commit image exists.' >&2
+              exit 1
+            }
+            docker buildx build --push --tag "$commit_image" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.source=$source_url" \
+              --metadata-file "$RUNNER_TEMP/build.json" .
+            digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/build.json")
           fi
 
-      - name: Push image
-        run: |
-          docker push "${{ steps.images.outputs.agent_image }}"
-          if [[ -n "${{ steps.images.outputs.version_image }}" ]]; then
-            docker push "${{ steps.images.outputs.version_image }}"
-          fi
+          published=$(manifest_digest "$commit_image")
+          [[ "$published" == "$digest" ]]
+          docker buildx imagetools inspect --format '{{json .Image}}' "$IMAGE@$digest" |
+            jq -e --arg sha "$GITHUB_SHA" --arg source "$source_url" '
+              (.config.Labels // .["linux/amd64"].config.Labels) |
+              .["org.opencontainers.image.revision"] == $sha and
+              .["org.opencontainers.image.source"] == $source
+            ' >/dev/null
 
-      - name: Deploy agent-core to dev
-        if: github.ref_type == 'branch' && github.ref_name == 'main'
-        run: |
-          "${DEPLOY_DIR}/scripts/update-dev-component.sh" \
-            agent \
-            "${{ steps.images.outputs.agent_sha }}" \
-            "${{ steps.images.outputs.agent_image }}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version_image="$IMAGE:$GITHUB_REF_NAME"
+            docker buildx imagetools create --prefer-index=false --tag "$version_image" "$IMAGE@$digest"
+            alias_digest=$(manifest_digest "$version_image")
+            [[ "$alias_digest" == "$digest" ]]
+          fi
+          printf 'Verified image %s@%s\n\n    %s %s %s\n' \
+            "$IMAGE" "$digest" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$digest" >> "$GITHUB_STEP_SUMMARY"
