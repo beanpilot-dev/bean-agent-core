@@ -62,7 +62,12 @@ from .runtime_protocol import (
     runtime_error,
 )
 from .runtime_references import RuntimeReferenceError, RuntimeTransactionBindings
-from .standalone_git import SourceChangedError, StandaloneGitService
+from .standalone_git import (
+    BranchUnavailableError,
+    LayoutError,
+    SourceChangedError,
+    StandaloneGitService,
+)
 from .types import InvariantViolation, LedgerConfig, ValidationFailed
 from .workspace import GitService
 
@@ -165,6 +170,18 @@ class PrivateLedgerRuntime:
         if len(json.dumps(request.arguments, ensure_ascii=False, default=str)) > MAX_ARGUMENT_BYTES:
             raise RuntimeProtocolError("INPUT_TOO_LARGE", "arguments exceed the request limit")
         branch, config, repo_url, token = self._target(request)
+        inspecting = request.operation in {"identify_binding", "preflight"}
+
+        def unavailable(code: str, message: str) -> dict[str, Any]:
+            result = runtime_error(code, message)
+            if self._standalone and inspecting:
+                result.update(
+                    binding=self._standalone.binding.model_dump(),
+                    preflight={"status": "ERROR"},
+                    capabilities=[],
+                )
+            return result
+
         try:
             if request.operation == "apply_sealed_plan":
                 return self._apply_sealed(request, branch, config)
@@ -181,13 +198,14 @@ class PrivateLedgerRuntime:
             ) as prepared:
                 head_sha = _head_sha(prepared.path, self._git_env)
                 preflight = prepared.preflight
-                if self._standalone and request.operation in {"identify_binding", "preflight"}:
-                    clean = preflight is not None and preflight.status == "CLEAN"
+                if self._standalone and inspecting:
+                    if preflight is None or preflight.status != "CLEAN":
+                        return unavailable("LEDGER_INVALID", "ledger preflight did not pass")
                     response = {
-                        "status": "ok" if clean else "error",
+                        "status": "ok",
                         "binding": self._standalone.binding.model_dump(),
-                        "preflight": {"status": "CLEAN" if clean else "ERROR"},
-                        "capabilities": list(get_args(LedgerOperation)) if clean else [],
+                        "preflight": {"status": "CLEAN"},
+                        "capabilities": list(get_args(LedgerOperation)),
                     }
                     if request.operation == "preflight":
                         response.update(head_sha=head_sha, branch=branch)
@@ -216,8 +234,12 @@ class PrivateLedgerRuntime:
                 return result
         except WorkspacePluginError as exc:
             return runtime_error("PLUGIN_REJECTED", str(exc))
+        except LayoutError as exc:
+            if exc.missing_sidecar:
+                return unavailable("LEDGER_SETUP_REQUIRED", "ledger sidecar setup is incomplete")
+            return unavailable("LAYOUT_INVALID", "configured ledger layout is unavailable")
         except WorkspaceSetupRequiredError:
-            return runtime_error("LEDGER_SETUP_REQUIRED", "ledger sidecar setup is incomplete")
+            return unavailable("LEDGER_SETUP_REQUIRED", "ledger sidecar setup is incomplete")
         except WorkspaceCacheBusyError:
             return runtime_error(
                 "RUNTIME_BUSY", "ledger runtime workspace is busy", retryable=True
@@ -225,6 +247,8 @@ class PrivateLedgerRuntime:
         except WorkspaceGitError as exc:
             if isinstance(exc.__cause__, SourceChangedError):
                 return runtime_error("BINDING_MISMATCH", "deployment source changed")
+            if isinstance(exc.__cause__, BranchUnavailableError):
+                return unavailable("BRANCH_UNAVAILABLE", "configured branch is unavailable")
             return runtime_error(exc.code, "repository is unavailable", retryable=True)
         except SourceChangedError:
             return runtime_error("BINDING_MISMATCH", "deployment source changed")

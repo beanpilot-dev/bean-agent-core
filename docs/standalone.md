@@ -64,6 +64,23 @@ operation names in `capabilities`. Identification omits the revision, repository
 location, layout paths, account list and ledger text. A failed preflight or
 unavailable source blocks access. Correct the mount, branch or ledger manually.
 
+If the bare repository identity is verified, `identify_binding` and a matching
+`preflight` can also return HTTP 200 with `status: "error"`, the same `binding`,
+`preflight: {"status": "ERROR"}`, an empty `capabilities` list and a safe
+`error.code`. These responses let the owner record the initial binding and
+see what needs repair. They grant no ledger operations.
+
+| Code | Operator action |
+| --- | --- |
+| `BRANCH_UNAVAILABLE` | Restore the exact branch. A descendant with the same prefix does not count. |
+| `LAYOUT_INVALID` | Check the entry and sidecar paths, file types and symbolic links. |
+| `LEDGER_SETUP_REQUIRED` | Create the sidecar main file and include it from the entry. |
+| `LEDGER_INVALID` | Fix the ledger with Beancount and publish the correction to the bound branch. |
+
+Retry preflight after repair. Invalid configuration, an unverified origin
+or an identity mismatch cannot establish a binding. Require a successful
+preflight and operator confirmation before switching an existing binding.
+
 1. Bind the exact returned `binding` to the owner's workspace. Supply it as
    a top-level object on every other operation. Never substitute a newly
    discovered binding during an existing request. The connection survives a

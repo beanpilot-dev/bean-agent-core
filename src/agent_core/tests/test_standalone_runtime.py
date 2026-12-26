@@ -287,7 +287,6 @@ def test_invalid_deployment_fails_closed(origin: Path, monkeypatch: pytest.Monke
         ("REPO_PATH", str(symlink)),
         ("SOURCE_ID", ""),
         ("SOURCE_ID", str(uuid4())),
-        ("BRANCH", "absent"),
         ("BRANCH", "alias"),
         ("BRANCH", "refs/heads/" + BRANCH),
         ("BRANCH", "--upload-pack=bad"),
@@ -306,6 +305,72 @@ def test_invalid_deployment_fails_closed(origin: Path, monkeypatch: pytest.Monke
     _git(origin, "config", "--unset", "beanpilot.sourceId")
     with pytest.raises(ValueError):
         StandaloneGitService.from_deployment()
+
+
+@pytest.mark.parametrize("has_child", [False, True])
+async def test_missing_branch_is_identifiable_but_never_created(
+    origin: Path, runtime_factory, monkeypatch: pytest.MonkeyPatch, has_child: bool
+) -> None:
+    if has_child:
+        _git(origin, "branch", "absent/child", BRANCH)
+    monkeypatch.setenv("STANDALONE_BRANCH", "absent")
+    runtime = runtime_factory()
+    result = await runtime.execute(_command("identify_binding"))
+    assert result["error"]["code"] == "BRANCH_UNAVAILABLE"
+    binding = result["binding"]
+    assert binding["branch"] == "absent"
+    assert result["capabilities"] == []
+    for operation in ("preflight", "search_accounts", "prepare_change_set"):
+        failed = await runtime.execute(_command(operation, binding=binding))
+        assert failed["error"]["code"] == "BRANCH_UNAVAILABLE"
+        assert "head_sha" not in failed
+    assert not _git(origin, "branch", "--list", "absent")
+    if has_child:
+        _git(origin, "branch", "-D", "absent/child")
+    _git(origin, "branch", "absent", BRANCH)
+    repaired = await runtime.execute(_command("preflight", binding=binding))
+    assert repaired["status"] == "ok" and repaired["binding"] == binding
+
+
+@pytest.mark.parametrize(
+    ("issue", "code"),
+    [
+        ("entry", "LAYOUT_INVALID"),
+        ("symbolic", "LAYOUT_INVALID"),
+        ("sidecar", "LEDGER_SETUP_REQUIRED"),
+        ("include", "LEDGER_SETUP_REQUIRED"),
+        ("syntax", "LEDGER_INVALID"),
+    ],
+)
+async def test_owner_checks_classify_repairable_failures_without_ledger_data(
+    origin: Path, runtime_factory, issue: str, code: str
+) -> None:
+    seed = origin.parent / "seed"
+    entry = seed / "data/main.beancount"
+    sidecar = seed / "data/agent_inc/main.beancount"
+    if issue == "entry":
+        entry.unlink()
+    elif issue == "symbolic":
+        entry.unlink()
+        entry.symlink_to("agent_inc/main.beancount")
+    elif issue == "sidecar":
+        sidecar.unlink()
+    elif issue == "include":
+        entry.write_text("; missing include\n")
+    else:
+        entry.write_text(entry.read_text() + "\nprivate-fixture-syntax-error\n")
+    _git(seed, "commit", "-am", "needs owner repair")
+    _git(seed, "push", "origin", "HEAD:" + BRANCH)
+    before = _git(origin, "rev-parse", BRANCH)
+    runtime = runtime_factory()
+    identified = await runtime.execute(_command("identify_binding"))
+    checked = await runtime.execute(_command("preflight", binding=identified["binding"]))
+    assert identified == checked
+    assert checked["status"] == "error" and checked["error"]["code"] == code
+    assert checked["capabilities"] == [] and checked["preflight"] == {"status": "ERROR"}
+    for private in (str(origin), "main.beancount", "private-fixture", before):
+        assert private not in json.dumps(checked)
+    assert _git(origin, "rev-parse", BRANCH) == before
 
 
 async def test_mode_separation_and_binding_only_inputs(origin: Path, runtime_factory) -> None:

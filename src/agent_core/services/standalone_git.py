@@ -21,6 +21,18 @@ class SourceChangedError(RepoUnreachableError):
     """The deployed mount or its operator-assigned identity has changed."""
 
 
+class BranchUnavailableError(RepoUnreachableError):
+    """The verified origin does not currently have the configured branch."""
+
+
+class LayoutError(ValueError):
+    """The configured entry or sidecar is missing or unsafe to open."""
+
+    def __init__(self, *, missing_sidecar: bool = False):
+        self.missing_sidecar = missing_sidecar
+        super().__init__("Standalone ledger layout is unavailable")
+
+
 def _fingerprint(value: object) -> str:
     payload = json.dumps(value, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
@@ -118,7 +130,7 @@ class StandaloneGitService(GitService):
             raise RepoUnreachableError("Standalone Git operation failed") from None
 
     @contextmanager
-    def _origin(self) -> Iterator[Path]:
+    def _origin(self, *, allow_missing_branch: bool = False) -> Iterator[Path]:
         # A pathname check alone leaves a gap between stat() and Git opening the
         # mount. Use the checked directory descriptor for the whole transport.
         try:
@@ -145,22 +157,30 @@ class StandaloneGitService(GitService):
                 raise SourceChangedError("Standalone source changed")
             # A symbolic ref can otherwise redirect an approved push to a
             # different branch without changing the commit or the marker.
-            target = self._git(
+            refs = self._git(
                 origin,
                 "--git-dir=.",
                 "for-each-ref",
                 "--format=%(refname) %(objecttype) %(symref)",
                 self._ref,
             )
-            if target != f"{self._ref} commit":
-                raise RepoUnreachableError("Standalone branch is unavailable")
+            # for-each-ref also returns descendants (e.g. topic/sub for topic).
+            target = next(
+                (line for line in refs.splitlines() if line.startswith(self._ref + " ")), ""
+            )
+            if not target and not allow_missing_branch:
+                raise BranchUnavailableError("Standalone branch is unavailable")
+            if target and target != f"{self._ref} commit":
+                raise RepoUnreachableError("Invalid standalone branch target")
             yield origin
         finally:
             os.close(fd)
 
     def validate_request_credentials(self, repo_url: str, token: str | None) -> None:
         self._resolve_credentials(repo_url, token)
-        with self._origin() as origin:
+        # A missing ref is repairable. Only identification of the bare origin
+        # can proceed without it. Every fetch and push still requires that ref.
+        with self._origin(allow_missing_branch=True) as origin:
             if self._git(origin, "--git-dir=.", "rev-parse", "--is-bare-repository") != "true":
                 raise SourceChangedError("Standalone source is not bare")
 
@@ -202,6 +222,20 @@ class StandaloneGitService(GitService):
                 self._ref,
             )
         self._git(workspace, "reset", "--hard", "FETCH_HEAD")
+        # The plugin guard also checks included files. Distinguish a missing
+        # sidecar from a rejected plugin without ever opening the ledger here.
+        for relative in (self.config.entry_path, self.config.sidecar_main_path):
+            if not relative:
+                raise LayoutError()
+            path = Path(workspace)
+            for part in PurePosixPath(relative).parts:
+                path /= part
+                if path.is_symlink():
+                    raise LayoutError()
+            if not path.is_file():
+                raise LayoutError(
+                    missing_sidecar=relative == self.config.sidecar_main_path and not path.exists()
+                )
         return "REFRESHED"
 
     def push(self, workspace: str, repo_url: str, token: str | None = None) -> str:
