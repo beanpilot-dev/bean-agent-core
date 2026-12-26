@@ -22,7 +22,7 @@ except ValueError:
 - 900 (default): SaaS, 15 min — short TTL to limit disk exposure
 - 86400: self-hosted, 24h — long TTL for better UX
 - 0: always fresh clone, no caching
-- -1: infinite TTL, caches never expire (self-hosted only)
+- -1: infinite TTL in legacy modes (standalone requires a finite TTL)
 """
 
 try:

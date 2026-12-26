@@ -76,6 +76,10 @@ Set `AGENT_MODE` at startup. In either mode the caller supplies the model key fo
 
 Each request uses an isolated workspace. A disposable clone cache can survive between requests until its configured expiry. The caller owns durable state, including conversation history and pending actions. The separate demo mode uses a disposable ledger and a restricted tool set.
 
+## Dedicated standalone ledger service
+
+Use [the standalone protocol](docs/standalone.md) for a single Linux process bound to one local bare Git repository, branch and ledger layout. It exposes health and the authenticated private ledger endpoint. The host owns authentication, explicit approval and receipts. This mode needs no model key or GitHub App. Browser onboarding and a public MCP endpoint require a separate host.
+
 ## Single-loop chat workflow
 
 A Pydantic AI agent handles each turn. It can use read tools and propose changes. After user approval, the host submits the proposal in a separate apply request.
@@ -112,6 +116,7 @@ Run the service behind a trusted application or on loopback. The host authentica
 | Method | Path | Response | Description |
 |--------|------|----------|-------------|
 | `GET` | `/health` | JSON | Liveness check with version info |
+| `POST` | `/ledger/v1/execute` | JSON | Authenticated private reads, preparation and application of approved actions. See the [standalone contract](docs/standalone.md) for deployment binding. |
 | `POST` | `/agent/chat` | **SSE** (text/event-stream) | Chat runs preflight, model and tools. Writes require separate approval and apply. Streams `data:` chunks ending with `[DONE]`. |
 | `POST` | `/agent/actions/check-batch` | JSON | Check a group of pending actions without publishing |
 | `POST` | `/agent/actions/apply` | JSON | Verify and apply a previously approved pending action |
@@ -151,14 +156,14 @@ Send a JSON body to `POST /agent/chat`. For local mode, keep the required `repo`
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `AGENT_MODE` | **Yes** | — | `local` or `cloud` |
+| `AGENT_MODE` | **Yes** | — | `local`, `cloud`, `demo` or [`standalone`](docs/standalone.md) |
 | `LOCAL_REPO_URL` | Local only | — | Path to local Git repository (required when `AGENT_MODE=local`) |
 | `AGENT_HOST` | No | `0.0.0.0` | Server bind address |
 | `AGENT_PORT` | No | `8000` | Server bind port |
 | `OPENAI_API_KEY` | Legacy route only | — | The deprecated `/agent/run` reads this key. Chat and title requests supply `api_key` directly. |
 | `OPENAI_MODEL` | No | `gpt-4o` | Default LLM model name (overridable per-request) |
 | `OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
-| `WORKSPACE_TTL_SECONDS` | No | `900` | Clone cache TTL in seconds. `0` = no caching (fresh clone every request). `-1` = unlimited TTL (self-hosted). Recommended: `86400` (24h) for local mode, `900` (15m) for cloud mode. |
+| `WORKSPACE_TTL_SECONDS` | No | `900` | Clone cache TTL in seconds. Zero forces fresh clones. Legacy modes support `-1` for unlimited retention. Standalone requires a finite TTL and sweeps idle entries every five minutes. |
 | `LANGFUSE_ENABLED` | No | `false` | Enable Langfuse LLM observability tracing |
 | `LANGFUSE_HOST` | No | — | Langfuse host URL |
 | `LANGFUSE_PUBLIC_KEY` | No | — | Langfuse public key |
@@ -185,7 +190,7 @@ docker run -d \
   agent-core
 ```
 
-### Run (local mode, standalone)
+### Run (developer-local mode)
 
 ```bash
 docker run -d \

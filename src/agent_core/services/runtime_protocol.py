@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MAX_QUERY_LIMIT = 100
 
@@ -34,31 +34,81 @@ class RuntimeLedger(BaseModel):
     sidecar_write_dir: str = Field(default="data/agent_inc", max_length=300)
 
 
-class RuntimeExecuteRequest(BaseModel):
-    """Versioned private execution request; never exposed as an MCP schema."""
-
+class _RuntimeCommand(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     protocol_version: Literal["ledger.v1"] = "ledger.v1"
     execution_id: str = Field(min_length=1, max_length=128)
-    operation: Literal[
-        "preflight",
-        "search_accounts",
-        "search_transactions",
-        "get_transaction",
-        "run_report",
-        "prepare_change_set",
-        "apply_sealed_plan",
-        "inspect_publication_marker",
-    ]
-    repo: RuntimeRepo
     user_id: str = Field(min_length=1, max_length=200)
     request_id: str | None = Field(default=None, max_length=128)
-    branch: str = Field(min_length=1, max_length=255)
-    ledger: RuntimeLedger = RuntimeLedger()
     arguments: dict[str, Any] = Field(default_factory=dict)
     sealed_action: dict[str, Any] | None = None
     expected_head_sha: str | None = Field(default=None, max_length=128)
+
+
+LedgerOperation = Literal[
+    "preflight",
+    "search_accounts",
+    "search_transactions",
+    "get_transaction",
+    "run_report",
+    "prepare_change_set",
+    "apply_sealed_plan",
+]
+
+
+class RuntimeExecuteRequest(_RuntimeCommand):
+    """Existing private protocol for hosted and developer-local execution."""
+
+    operation: LedgerOperation | Literal["inspect_publication_marker"]
+    repo: RuntimeRepo
+    branch: str = Field(min_length=1, max_length=255)
+    ledger: RuntimeLedger = RuntimeLedger()
+
+
+class DeploymentBinding(BaseModel):
+    """Public identity of a deployment, independent of the current commit."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source_id: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    branch: str = Field(min_length=1, max_length=255)
+    config_version: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
+class StandaloneExecuteRequest(_RuntimeCommand):
+    """An authenticated host can assert a binding but cannot select a source."""
+
+    # Only bounded correlation IDs can reach the metadata-only stage timers.
+    execution_id: str = Field(pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
+    request_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
+    operation: LedgerOperation | Literal["identify_binding"]
+    binding: DeploymentBinding | None = None
+
+    @model_validator(mode="after")
+    def check_operation(self) -> "StandaloneExecuteRequest":
+        if (self.operation == "identify_binding") != (self.binding is None):
+            raise ValueError("A binding is required after identification")
+        if self.operation in {"identify_binding", "preflight", "apply_sealed_plan"}:
+            if self.arguments:
+                raise ValueError("This operation takes no arguments")
+        if self.operation == "apply_sealed_plan":
+            if (
+                not self.expected_head_sha
+                or self.sealed_action is None
+                or set(self.sealed_action)
+                != {
+                    "owner_user_id",
+                    "branch",
+                    "base_head_sha",
+                    "payload_digest",
+                    "canonical_action",
+                }
+            ):
+                raise ValueError("An exact sealed action and expected head are required")
+        elif self.sealed_action is not None or self.expected_head_sha is not None:
+            raise ValueError("Only approved apply accepts an action or expected head")
+        return self
 
 
 def argument_keys(arguments: dict[str, Any], allowed: set[str], *, path: str | None = None) -> None:

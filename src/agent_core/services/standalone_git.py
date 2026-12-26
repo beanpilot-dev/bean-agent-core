@@ -1,0 +1,227 @@
+"""One deployment-selected local Git origin for the private ledger runtime."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path, PurePosixPath
+from uuid import UUID
+
+from .runtime_protocol import DeploymentBinding
+from .types import LedgerConfig
+from .workspace import GitService, PushRejectedError, RepoAuthFailedError, RepoUnreachableError
+
+
+class SourceChangedError(RepoUnreachableError):
+    """The deployed mount or its operator-assigned identity has changed."""
+
+
+def _fingerprint(value: object) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _layout() -> LedgerConfig:
+    entry = os.environ.get("STANDALONE_ENTRY_PATH", "data/main.beancount")
+    directory = os.environ.get("STANDALONE_SIDECAR_WRITE_DIR", "data/agent_inc")
+    main = os.environ.get("STANDALONE_SIDECAR_MAIN_PATH", directory + "/main.beancount")
+    for path in (entry, directory, main):
+        if (
+            not path
+            or len(path) > 300
+            or path != path.strip()
+            or any(ord(char) < 32 or char == "\\" for char in path)
+            or any(part in {"", ".", "..", ".git"} for part in path.split("/"))
+        ):
+            raise ValueError("Invalid standalone ledger path")
+    if (
+        main != directory + "/main.beancount"
+        or PurePosixPath(entry).is_relative_to(directory)
+        or PurePosixPath(directory).is_relative_to(entry)
+    ):
+        raise ValueError("Standalone entry and sidecar must be separate")
+    return LedgerConfig(entry, main, directory)
+
+
+class StandaloneGitService(GitService):
+    """Pin one bare repository. Never read a remote from a request or cache."""
+
+    explicit_fetch = True
+
+    @classmethod
+    def from_deployment(cls) -> StandaloneGitService:
+        return cls(
+            Path(os.environ.get("STANDALONE_REPO_PATH", "")),
+            os.environ.get("STANDALONE_SOURCE_ID", ""),
+            os.environ.get("STANDALONE_BRANCH", ""),
+            _layout(),
+        )
+
+    def __init__(self, path: Path, source_id: str, branch: str, config: LedgerConfig):
+        try:
+            if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
+                raise ValueError
+            source_uuid = UUID(source_id)
+            if str(source_uuid) != source_id or not source_uuid.int:
+                raise ValueError
+            if len(branch) > 255 or self._validate_branch(branch) != branch:
+                raise ValueError
+            self._path = path
+            self._source = source_id
+            self._stat = path.stat()
+            self._ref = "refs/heads/" + branch
+            self.config = config
+            self.binding = DeploymentBinding(
+                source_id=_fingerprint([source_id, self._stat.st_dev, self._stat.st_ino]),
+                branch=branch,
+                config_version=_fingerprint(asdict(config)),
+            )
+            # No inherited Git config, credentials, service secrets or network transport.
+            self._local_git_env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "GIT_ALLOW_PROTOCOL": "file",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_NO_REPLACE_OBJECTS": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_AUTHOR_NAME": "Finance Agent",
+                "GIT_AUTHOR_EMAIL": "agent@local",
+                "GIT_COMMITTER_NAME": "Finance Agent",
+                "GIT_COMMITTER_EMAIL": "agent@local",
+            }
+            self._git(path, "check-ref-format", "--branch", branch)
+            self.validate_request_credentials(self.cache_identity, None)
+        except (OSError, ValueError, RepoUnreachableError):
+            raise ValueError("Invalid standalone bare repository, source ID or branch") from None
+
+    @property
+    def cache_identity(self) -> str:
+        return "standalone:" + self.binding.source_id + ":" + self.binding.config_version
+
+    def _git(self, cwd: Path | str, *args: str) -> str:
+        try:
+            result = subprocess.run(
+                ["git", *args],
+                cwd=cwd,
+                env=self._local_git_env,
+                capture_output=True,
+                timeout=60,
+                check=True,
+            )
+            return result.stdout.decode("utf-8").strip()
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise RepoUnreachableError("Standalone Git operation failed") from None
+
+    @contextmanager
+    def _origin(self) -> Iterator[Path]:
+        # A pathname check alone leaves a gap between stat() and Git opening the
+        # mount. Use the checked directory descriptor for the whole transport.
+        try:
+            fd = os.open(self._path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            raise SourceChangedError("Standalone source unavailable") from None
+        try:
+            origin = Path(f"/proc/{os.getpid()}/fd/{fd}")
+            if not os.path.samestat(self._stat, os.fstat(fd)):
+                raise SourceChangedError("Standalone source changed")
+            try:
+                marker = self._git(
+                    origin,
+                    "--git-dir=.",
+                    "config",
+                    "--local",
+                    "--no-includes",
+                    "--get-all",
+                    "beanpilot.sourceId",
+                )
+            except RepoUnreachableError:
+                raise SourceChangedError("Standalone source unavailable") from None
+            if marker != self._source:
+                raise SourceChangedError("Standalone source changed")
+            # A symbolic ref can otherwise redirect an approved push to a
+            # different branch without changing the commit or the marker.
+            target = self._git(
+                origin,
+                "--git-dir=.",
+                "for-each-ref",
+                "--format=%(refname) %(objecttype) %(symref)",
+                self._ref,
+            )
+            if target != f"{self._ref} commit":
+                raise RepoUnreachableError("Standalone branch is unavailable")
+            yield origin
+        finally:
+            os.close(fd)
+
+    def validate_request_credentials(self, repo_url: str, token: str | None) -> None:
+        self._resolve_credentials(repo_url, token)
+        with self._origin() as origin:
+            if self._git(origin, "--git-dir=.", "rev-parse", "--is-bare-repository") != "true":
+                raise SourceChangedError("Standalone source is not bare")
+
+    def _resolve_credentials(self, repo_url: str, token: str | None) -> tuple[str, None]:
+        if repo_url != self.cache_identity or token is not None:
+            raise RepoAuthFailedError("Standalone mode only accepts the configured binding")
+        return self.cache_identity, None
+
+    def clone(
+        self,
+        workspace: str,
+        repo_url: str,
+        token: str | None = None,
+        branch: str | None = None,
+    ) -> str:
+        # No local clone hardlinks, persisted remote or upstream inference.
+        Path(workspace).mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._git(workspace, "init", "--template=", "-b", self.binding.branch)
+        self.fetch_reset(workspace, repo_url, token, branch)
+        return "CLONED"
+
+    def fetch_reset(
+        self,
+        workspace: str,
+        repo_url: str,
+        token: str | None = None,
+        branch: str | None = None,
+    ) -> str:
+        self._resolve_credentials(repo_url, token)
+        if branch != self.binding.branch:
+            raise RepoAuthFailedError("Standalone branch mismatch")
+        with self._origin() as origin:
+            self._git(
+                workspace,
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                origin.as_uri(),
+                self._ref,
+            )
+        self._git(workspace, "reset", "--hard", "FETCH_HEAD")
+        return "REFRESHED"
+
+    def push(self, workspace: str, repo_url: str, token: str | None = None) -> str:
+        self._resolve_credentials(repo_url, token)
+        # One validated commit over the approved base. An exact lease also
+        # rejects a branch deletion or rewind after the fresh comparison.
+        base = self._git(workspace, "rev-parse", "--verify", "HEAD^")
+        try:
+            with self._origin() as origin:
+                self._git(
+                    workspace,
+                    "push",
+                    "--no-follow-tags",
+                    "--recurse-submodules=no",
+                    f"--force-with-lease={self._ref}:{base}",
+                    origin.as_uri(),
+                    f"HEAD:{self._ref}",
+                )
+        except SourceChangedError:
+            raise
+        except RepoUnreachableError:
+            raise PushRejectedError("Standalone publication failed") from None
+        return "PUSHED: ok"

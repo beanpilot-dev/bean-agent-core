@@ -17,6 +17,7 @@ import hmac
 import json
 import logging
 import os
+import tempfile
 import time
 import uuid
 from collections.abc import AsyncGenerator
@@ -28,7 +29,9 @@ import click
 import uvicorn
 from anyio import CancelScope
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -56,7 +59,9 @@ from agent_core.services.runtime import (
     PrivateLedgerRuntime,
     RuntimeExecuteRequest,
     RuntimeProtocolError,
+    StandaloneExecuteRequest,
 )
+from agent_core.services.standalone_git import StandaloneGitService
 from agent_core.services.tool_ports import create_workflow_tool_dependencies
 from agent_core.services.types import LedgerConfig
 from agent_core.services.uploaded_files import (
@@ -68,7 +73,7 @@ from agent_core.services.workspace import CachedWorkspaceManager, GitService
 
 # Load environment from project root (agent-core/).  .env.local overrides .env.
 _project_root = Path(__file__).resolve().parent.parent.parent
-if os.environ.get("AGENT_MODE") != "demo":
+if os.environ.get("AGENT_MODE", "").strip().lower() not in {"demo", "standalone"}:
     load_dotenv(_project_root / ".env")
     load_dotenv(_project_root / ".env.local", override=True)
 
@@ -79,39 +84,47 @@ logger = logging.getLogger(__name__)
 if os.environ.get("AGENT_MODE") == "cloud" and not os.environ.get("OPENAI_API_KEY"):
     logger.warning("OPENAI_API_KEY is not set (AGENT_MODE=cloud)")
 
-_demo = os.environ.get("AGENT_MODE") == "demo"
-_git_service = (
-    DemoGitService()
-    if _demo
-    else GitService.from_environment(
-        os.environ.get("AGENT_MODE", ""),
-        os.environ.get("LOCAL_REPO_URL", ""),
-    )
-)
+_mode = os.environ.get("AGENT_MODE", "").strip().lower()
+_demo = _mode == "demo"
+_standalone = _mode == "standalone"
+_git_service: GitService
+if _standalone:
+    if WORKSPACE_TTL_SECONDS < 0:
+        raise ValueError("Standalone mode requires a finite workspace TTL")
+    _git_service = StandaloneGitService.from_deployment()
+elif _demo:
+    _git_service = DemoGitService()
+else:
+    _git_service = GitService.from_environment(_mode, os.environ.get("LOCAL_REPO_URL", ""))
 _cache_manager = CachedWorkspaceManager(
     _git_service,
     ttl_seconds=3600 if _demo else WORKSPACE_TTL_SECONDS,
-    read_freshness_seconds=0 if _demo else WORKSPACE_READ_FRESHNESS_SECONDS,
+    read_freshness_seconds=0 if _demo or _standalone else WORKSPACE_READ_FRESHNESS_SECONDS,
 )
+_standalone_cache = tempfile.TemporaryDirectory(prefix="bean_standalone_") if _standalone else None
+if _standalone_cache:
+    # Keep active request copies out of the cache sweeper's orphan scan.
+    _cache_manager.CACHE_ROOT = str(Path(_standalone_cache.name) / "cache")
 if isinstance(_git_service, DemoGitService):
     _cache_manager.CACHE_ROOT = str(_git_service.root / "cache")
 
 
-async def _prune_guests(git: DemoGitService) -> None:
+async def _prune_workspaces(interval: float = 300) -> None:
     while True:
-        await asyncio.sleep(300)
+        await asyncio.sleep(interval)
         try:
-            await run_blocking(git.cleanup)
-            await run_blocking(_cache_manager.cleanup_expired)
+            if isinstance(_git_service, DemoGitService):
+                await run_blocking(_git_service.cleanup)
+            await run_blocking(_cache_manager.cleanup_expired, idle_only=True)
         except Exception:
-            logger.warning("demo cleanup failed")
+            logger.warning("workspace cleanup failed")
 
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     cleanup = (
-        asyncio.create_task(_prune_guests(_git_service))
-        if isinstance(_git_service, DemoGitService)
+        asyncio.create_task(_prune_workspaces())
+        if _standalone or isinstance(_git_service, DemoGitService)
         else None
     )
     try:
@@ -121,17 +134,24 @@ async def _lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
             cleanup.cancel()
             await asyncio.gather(cleanup, return_exceptions=True)
         await run_blocking(_cache_manager.close)
+        if _standalone_cache:
+            await run_blocking(_standalone_cache.cleanup)
         if isinstance(_git_service, DemoGitService):
             await run_blocking(_git_service.close)
 
 
-app = FastAPI(title="Agent Core", version="0.2.0", lifespan=_lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+app = FastAPI(
+    title="Agent Core", version="0.2.0", lifespan=_lifespan,
+    openapi_url=None if _standalone else "/openapi.json",
 )
+_agent_routes = APIRouter()
+if not _standalone:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 if isinstance(_git_service, DemoGitService):
     demo_git = _git_service
@@ -173,11 +193,20 @@ class _LazyAgentOrchestrator:
 
 
 _orchestrator = _LazyAgentOrchestrator(_cache_manager, _git_service)
+
+
+def _ledger_workspace(prefix: str) -> str:
+    # GitService.copy recreates the leaf directory. Keep standalone snapshots
+    # beneath a private parent throughout copying, replay and cleanup.
+    parent = _standalone_cache.name if _standalone_cache else None
+    return tempfile.mkdtemp(prefix=prefix, dir=parent)
+
+
 _runtime = PrivateLedgerRuntime(
     RequestWorkspaceLifecycle(
         _cache_manager,
         _git_service,
-        workspace_factory=lambda prefix: f"/tmp/{prefix}{uuid.uuid4().hex[:12]}",
+        workspace_factory=_ledger_workspace,
     )
 )
 
@@ -496,30 +525,47 @@ async def health():
     }
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    if request.url.path == "/ledger/v1/execute":
+        # FastAPI's default validation response includes rejected input values.
+        return _error_envelope("INVALID_REQUEST", "Invalid private ledger request", 422)
+    return await request_validation_exception_handler(request, exc)
+
+
 @app.post("/ledger/v1/execute")
-async def ledger_runtime_execute(req: RuntimeExecuteRequest, request: Request):
+async def ledger_runtime_execute(
+    req: StandaloneExecuteRequest | RuntimeExecuteRequest, request: Request,
+):
     """Execute one authenticated, deterministic private ledger command.
 
     This endpoint is intentionally not an MCP endpoint.  The control plane
-    authenticates to it with a dedicated service secret and supplies resolved
-    repository coordinates; public clients never see this contract.
+    authenticates with a dedicated service secret. A standalone process only
+    accepts the deployment binding contract.
     """
-    configured_secret = os.environ.get("LEDGER_RUNTIME_SECRET") or os.environ.get(
-        "AGENT_CORE_PRIVATE_SHARED_SECRET", ""
-    )
+    configured_secret = os.environ.get("LEDGER_RUNTIME_SECRET", "")
+    if not configured_secret and not _standalone:
+        configured_secret = os.environ.get("AGENT_CORE_PRIVATE_SHARED_SECRET", "")
     presented_secret = request.headers.get("x-agent-core-secret", "")
-    if not configured_secret:
+    if not configured_secret.strip():
         return _error_envelope(
             "PRIVATE_RUNTIME_UNAVAILABLE",
             "Private ledger runtime is not configured",
             503,
         )
-    if not presented_secret or not hmac.compare_digest(presented_secret, configured_secret):
+    if not presented_secret or not hmac.compare_digest(
+        presented_secret.encode(), configured_secret.encode()
+    ):
         return _error_envelope("UNAUTHORIZED", "Private ledger runtime authentication failed", 401)
+    if _standalone != isinstance(req, StandaloneExecuteRequest):
+        return _error_envelope("INVALID_REQUEST", "Request does not match deployment mode", 400)
     try:
         result = await _runtime.execute(req)
     except RuntimeProtocolError as error:
-        return _error_envelope(error.code, str(error), 400, error.details)
+        details = error.details
+        if _standalone:
+            details = {key: value for key, value in details.items() if key != "fields"}
+        return _error_envelope(error.code, str(error), 400, details)
     except Exception as error:
         logger.error(
             "ledger-runtime failed execution_id=%s operation=%s error_type=%s",
@@ -536,7 +582,7 @@ async def ledger_runtime_execute(req: RuntimeExecuteRequest, request: Request):
 # ---------------------------------------------------------------------------
 
 
-@app.post("/agent/chat")
+@_agent_routes.post("/agent/chat")
 async def agent_chat(req: ChatRequest):
     start_time = time.monotonic()
     workspace_path = f"/tmp/bean_workspace_{uuid.uuid4().hex[:12]}"
@@ -663,7 +709,7 @@ async def agent_chat(req: ChatRequest):
 # ---------------------------------------------------------------------------
 
 
-@app.post("/agent/actions/check-batch")
+@_agent_routes.post("/agent/actions/check-batch")
 async def agent_check_pending_action_batch(req: CheckPendingActionBatchRequest):
     from .services.mutations.batches import check_independent_batch
 
@@ -683,7 +729,7 @@ async def agent_check_pending_action_batch(req: CheckPendingActionBatchRequest):
     }
 
 
-@app.post("/agent/actions/apply")
+@_agent_routes.post("/agent/actions/apply")
 async def agent_apply_pending_action(req: ApplyPendingActionRequest):
     start_time = time.monotonic()
     try:
@@ -737,7 +783,7 @@ async def agent_apply_pending_action(req: ApplyPendingActionRequest):
     return result
 
 
-@app.post("/agent/conversation-title")
+@_agent_routes.post("/agent/conversation-title")
 async def agent_conversation_title(req: ConversationTitleRequest):
     start_time = time.monotonic()
     try:
@@ -785,7 +831,7 @@ async def agent_conversation_title(req: ConversationTitleRequest):
 # ---------------------------------------------------------------------------
 
 
-@app.post("/agent/stats")
+@_agent_routes.post("/agent/stats")
 async def agent_stats(req: StatsRequest):
     start_time = time.monotonic()
     try:
@@ -853,7 +899,7 @@ async def agent_stats(req: StatsRequest):
 # ---------------------------------------------------------------------------
 
 
-@app.post("/agent/accounts")
+@_agent_routes.post("/agent/accounts")
 async def agent_accounts(req: AccountsRequest):
     start_time = time.monotonic()
     try:
@@ -912,7 +958,7 @@ async def agent_accounts(req: AccountsRequest):
 # ---------------------------------------------------------------------------
 
 
-@app.post("/agent/cache/warm")
+@_agent_routes.post("/agent/cache/warm")
 async def agent_cache_warm(req: CacheWarmRequest):
     start_time = time.monotonic()
     try:
@@ -958,7 +1004,7 @@ async def agent_cache_warm(req: CacheWarmRequest):
 # ---------------------------------------------------------------------------
 
 
-@app.post("/agent/onboarding/discover")
+@_agent_routes.post("/agent/onboarding/discover")
 async def agent_onboarding_discover(req: OnboardingDiscoveryRequest):
     start_time = time.monotonic()
     logger.info(
@@ -997,7 +1043,7 @@ def _valid_setup_operation(operation: str) -> bool:
     return operation in {"initialize_ledger", "install_sidecar"}
 
 
-@app.post("/agent/onboarding/setup/preview")
+@_agent_routes.post("/agent/onboarding/setup/preview")
 async def agent_onboarding_setup_preview(req: OnboardingSetupRequest):
     start_time = time.monotonic()
     if not _valid_setup_operation(req.operation):
@@ -1040,7 +1086,7 @@ async def agent_onboarding_setup_preview(req: OnboardingSetupRequest):
     )
 
 
-@app.post("/agent/onboarding/setup/confirm")
+@_agent_routes.post("/agent/onboarding/setup/confirm")
 async def agent_onboarding_setup_confirm(req: OnboardingSetupRequest):
     start_time = time.monotonic()
     if not _valid_setup_operation(req.operation):
@@ -1107,7 +1153,7 @@ class AgentRunRequest(BaseModel):
     model: str = os.environ.get("OPENAI_MODEL", "gpt-4o")
 
 
-@app.post("/agent/run")
+@_agent_routes.post("/agent/run")
 async def agent_run(req: AgentRunRequest):
     """DEPRECATED — use POST /agent/chat instead. Forwards internally."""
     logger.warning(
@@ -1127,6 +1173,10 @@ async def agent_run(req: AgentRunRequest):
         messages=req.messages,
     )
     return await agent_chat(chat_req)
+
+
+if not _standalone:
+    app.include_router(_agent_routes)
 
 
 # ---------------------------------------------------------------------------

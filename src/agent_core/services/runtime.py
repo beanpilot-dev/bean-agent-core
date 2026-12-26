@@ -9,15 +9,17 @@ turning the execution plane into an agent host.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import subprocess
 import tempfile
 import time
 from dataclasses import asdict, replace
 from datetime import date
-from typing import Any
+from typing import Any, get_args
 
 from ..context import agent_request_id
 from .approvals.contracts import PendingActionService, digest_payload
@@ -46,10 +48,12 @@ from .runtime_operations import STRUCTURED_OPERATION_KEYS, operation_arguments
 from .runtime_operations import _render_transaction as _render_transaction
 from .runtime_protocol import (
     MAX_QUERY_LIMIT,
+    LedgerOperation,
     RuntimeExecuteRequest,
     RuntimeLedger,
     RuntimeProtocolError,
     RuntimeRepo,
+    StandaloneExecuteRequest,
     argument_keys,
     bounded_limit,
     iso_date,
@@ -58,6 +62,7 @@ from .runtime_protocol import (
     runtime_error,
 )
 from .runtime_references import RuntimeReferenceError, RuntimeTransactionBindings
+from .standalone_git import SourceChangedError, StandaloneGitService
 from .types import InvariantViolation, LedgerConfig, ValidationFailed
 from .workspace import GitService
 
@@ -73,6 +78,7 @@ __all__ = [
     "RuntimeLedger",
     "RuntimeProtocolError",
     "RuntimeRepo",
+    "StandaloneExecuteRequest",
 ]
 
 MAX_ARGUMENT_BYTES = 64_000
@@ -121,44 +127,80 @@ class PrivateLedgerRuntime:
         self._lifecycle = lifecycle
         self._preparation = MutationPreparationService()
         self._registry = MutationPreparationHandlerRegistry()
+        git = getattr(lifecycle, "_git_service", None)
+        self._standalone = git if isinstance(git, StandaloneGitService) else None
+        self._git_env = self._standalone._local_git_env if self._standalone else None
+        # A standalone host can return an exact action, but cannot mint a new
+        # action by recomputing public digests. Restart requires a new preview.
+        self._seal_key = secrets.token_bytes(32)
 
-    async def execute(self, request: RuntimeExecuteRequest) -> dict[str, Any]:
+    async def execute(
+        self, request: RuntimeExecuteRequest | StandaloneExecuteRequest
+    ) -> dict[str, Any]:
         rid_token = agent_request_id.set(request.request_id or request.execution_id)
         try:
             return await run_blocking(self._execute_sync, request, time.time())
         finally:
             agent_request_id.reset(rid_token)
 
+    def _target(
+        self, request: RuntimeExecuteRequest | StandaloneExecuteRequest
+    ) -> tuple[str, LedgerConfig, str, str | None]:
+        if self._standalone and isinstance(request, StandaloneExecuteRequest):
+            git = self._standalone
+            if request.operation != "identify_binding" and request.binding != git.binding:
+                raise RuntimeProtocolError("BINDING_MISMATCH", "deployment binding changed")
+            return git.binding.branch, git.config, git.cache_identity, None
+        if not self._standalone and isinstance(request, RuntimeExecuteRequest):
+            return (
+                _safe_branch(request.branch), _config(request.ledger),
+                request.repo.url, request.repo.token,
+            )
+        raise RuntimeProtocolError("INVALID_REQUEST", "request does not match deployment mode")
+
     def _execute_sync(
-        self, request: RuntimeExecuteRequest, admitted_at: float | None = None
+        self, request: RuntimeExecuteRequest | StandaloneExecuteRequest,
+        admitted_at: float | None = None,
     ) -> dict[str, Any]:
         if len(json.dumps(request.arguments, ensure_ascii=False, default=str)) > MAX_ARGUMENT_BYTES:
             raise RuntimeProtocolError("INPUT_TOO_LARGE", "arguments exceed the request limit")
-        branch = _safe_branch(request.branch)
-        config = _config(request.ledger)
+        branch, config, repo_url, token = self._target(request)
         try:
             if request.operation == "apply_sealed_plan":
                 return self._apply_sealed(request, branch, config)
             with self._lifecycle.open(
-                repo_url=request.repo.url,
-                token=request.repo.token,
+                repo_url=repo_url,
+                token=token,
                 user_id=request.user_id,
                 branch=branch,
                 prefix="bean_runtime_",
-                read_recent=request.operation != "preflight",
+                read_recent=self._standalone is None and request.operation != "preflight",
                 admitted_at=admitted_at,
                 preflight_mode=PreflightMode.VALIDATE,
                 ledger_config=config,
             ) as prepared:
-                head_sha = _head_sha(prepared.path)
+                head_sha = _head_sha(prepared.path, self._git_env)
                 preflight = prepared.preflight
+                if self._standalone and request.operation in {"identify_binding", "preflight"}:
+                    clean = preflight is not None and preflight.status == "CLEAN"
+                    response = {
+                        "status": "ok" if clean else "error",
+                        "binding": self._standalone.binding.model_dump(),
+                        "preflight": {"status": "CLEAN" if clean else "ERROR"},
+                        "capabilities": list(get_args(LedgerOperation)) if clean else [],
+                    }
+                    if request.operation == "preflight":
+                        response.update(head_sha=head_sha, branch=branch)
+                    return response
                 if request.operation == "preflight":
                     return self._status(preflight, head_sha, branch, config)
                 if preflight is None or preflight.status != "CLEAN":
                     return runtime_error(
                         "LEDGER_INVALID",
                         "ledger preflight did not pass",
-                        details={"preflight": asdict(preflight) if preflight else {}},
+                        details=None if self._standalone else {
+                            "preflight": asdict(preflight) if preflight else {}
+                        },
                     )
                 result = self._domain(
                     request.operation,
@@ -181,7 +223,11 @@ class PrivateLedgerRuntime:
                 "RUNTIME_BUSY", "ledger runtime workspace is busy", retryable=True
             )
         except WorkspaceGitError as exc:
+            if isinstance(exc.__cause__, SourceChangedError):
+                return runtime_error("BINDING_MISMATCH", "deployment source changed")
             return runtime_error(exc.code, "repository is unavailable", retryable=True)
+        except SourceChangedError:
+            return runtime_error("BINDING_MISMATCH", "deployment source changed")
 
     @staticmethod
     def _status(preflight: Any, head_sha: str, branch: str, config: LedgerConfig) -> dict[str, Any]:
@@ -263,8 +309,14 @@ class PrivateLedgerRuntime:
             "UNSUPPORTED_OPERATION", "operation is not available in this runtime"
         )
 
+    def _action_seal(self, action: dict[str, Any]) -> str:
+        return "hmac-sha256:" + hmac.digest(
+            self._seal_key, digest_payload(action).encode("ascii"), "sha256"
+        ).hex()
+
     def _apply_sealed(
-        self, request: RuntimeExecuteRequest, branch: str, config: LedgerConfig
+        self, request: RuntimeExecuteRequest | StandaloneExecuteRequest,
+        branch: str, config: LedgerConfig,
     ) -> dict[str, Any]:
         """Replay one authenticated, browser-approved sealed mutation plan.
 
@@ -297,7 +349,10 @@ class PrivateLedgerRuntime:
             raise RuntimeProtocolError(
                 "PROPOSAL_INTEGRITY_FAILED", "sealed action digest does not match"
             )
-        integrity = PendingActionService.verify_pending_action(canonical)
+        _, _, repo_url, token = self._target(request)
+        action = canonical.copy()
+        seal = action.pop("runtime_seal", None) if self._standalone else None
+        integrity = PendingActionService.verify_pending_action(action)
         if integrity is not None:
             raise RuntimeProtocolError(
                 "PROPOSAL_INTEGRITY_FAILED", "sealed action approval contract is invalid"
@@ -320,7 +375,18 @@ class PrivateLedgerRuntime:
             raise RuntimeProtocolError(
                 "PROPOSAL_BINDING_MISMATCH", "sealed action target does not match request"
             )
-        if binding.get("ledger") != asdict(config):
+        if self._standalone:
+            if binding.get("deployment") != self._standalone.binding.model_dump():
+                raise RuntimeProtocolError(
+                    "PROPOSAL_BINDING_MISMATCH", "sealed action deployment changed"
+                )
+            if not isinstance(seal, str) or not hmac.compare_digest(
+                seal.encode(), self._action_seal(action).encode()
+            ):
+                raise RuntimeProtocolError(
+                    "PROPOSAL_INTEGRITY_FAILED", "sealed action is invalid or expired"
+                )
+        elif "deployment" in binding or binding.get("ledger") != asdict(config):
             raise RuntimeProtocolError(
                 "PROPOSAL_BINDING_MISMATCH",
                 "sealed action ledger configuration does not match request",
@@ -329,13 +395,15 @@ class PrivateLedgerRuntime:
             from .mutations.plans import MutationPlan
 
             plan = MutationPlan.from_spec(execution_spec["mutation_plan"])
+            if self._standalone and not plan.preconditions:
+                raise ValueError("Missing sealed write set")
         except (TypeError, ValueError) as exc:
             raise RuntimeProtocolError(
                 "INVALID_SEALED_ACTION", "sealed mutation plan is invalid"
             ) from exc
         with self._lifecycle.open(
-            repo_url=request.repo.url,
-            token=request.repo.token,
+            repo_url=repo_url,
+            token=token,
             user_id=request.user_id,
             branch=branch,
             prefix="bean_apply_",
@@ -343,7 +411,7 @@ class PrivateLedgerRuntime:
             preflight_mode=PreflightMode.VALIDATE,
             ledger_config=config,
         ) as prepared:
-            current_head = _head_sha(prepared.path)
+            current_head = _head_sha(prepared.path, self._git_env)
             if current_head != base_head:
                 return runtime_error(
                     "CONCURRENT_REVISION",
@@ -355,9 +423,9 @@ class PrivateLedgerRuntime:
             touched, publication, validation_error = MutationExecutor().apply_and_publish(
                 prepared.path,
                 plan,
-                request.repo.url,
+                repo_url,
                 self._lifecycle._git_service,
-                request.repo.token,
+                token,
                 config,
             )
             if validation_error:
@@ -542,17 +610,18 @@ class PrivateLedgerRuntime:
                 details={
                     "path": "operations",
                     "remediation": failure.remediation,
-                    "validation": asdict(validation.validation),
+                    **({} if self._standalone else {"validation": asdict(validation.validation)}),
                 },
             )
         if not isinstance(validation, PlanValidation):
             raise RuntimeProtocolError("PREPARATION_FAILED", "change set validation failed")
         sealed = MutationCoordinator.seal(workspace, plan, config).to_spec()
+        base_head = head_sha or _head_sha(workspace, self._git_env)
         review = {
             "title": "Review ledger change set",
             "owner": owner,
             "branch": branch,
-            "base_head_sha": head_sha or _head_sha(workspace),
+            "base_head_sha": base_head,
             "operations": [item.display_fields for item in prepared_items],
             "validation": asdict(validation.validation),
             "target_files": sorted(
@@ -573,20 +642,25 @@ class PrivateLedgerRuntime:
                     "runtime_binding": {
                         "owner": owner,
                         "branch": branch,
-                        "ledger": asdict(config),
-                        "base_head_sha": head_sha or _head_sha(workspace),
+                        **(
+                            {"deployment": self._standalone.binding.model_dump()}
+                            if self._standalone else {"ledger": asdict(config)}
+                        ),
+                        "base_head_sha": base_head,
                     },
                 },
                 display={"kind": "change_set_preview", "review": review},
                 validation=asdict(validation.validation),
             )
         )
+        if self._standalone:
+            action_payload["runtime_seal"] = self._action_seal(action_payload)
         return {
             "status": "approval_required",
             "action": action_payload,
             "review": review,
             "plan_digest": _canonical_digest(sealed),
-            "base_head_sha": _head_sha(workspace),
+            "base_head_sha": base_head,
         }
 
     def _build_operation(
@@ -630,9 +704,9 @@ def _escape_bql(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _head_sha(workspace: str) -> str:
+def _head_sha(workspace: str, env: dict[str, str] | None = None) -> str:
     result = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=workspace, capture_output=True, text=True, check=False
+        ["git", "rev-parse", "HEAD"], cwd=workspace, env=env, capture_output=True, text=True, check=False
     )
     if result.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", result.stdout.strip()):
         raise RuntimeProtocolError("REPOSITORY_HEAD_UNAVAILABLE", "repository head is unavailable")

@@ -50,6 +50,9 @@ class GitService(ABC):
     never inspect environment variables or infer mode from missing credentials.
     """
 
+    _local_git_env: dict[str, str] | None = None
+    explicit_fetch = False
+
     @classmethod
     def from_environment(cls, mode: str, local_repo_url: str) -> "GitService":
         mode = mode.strip().lower()
@@ -348,6 +351,7 @@ class GitService(ABC):
         stage = subprocess.run(
             ["git", "add", "--all", "--", *[f":(literal){path}" for path in stage_paths]],
             cwd=workspace,
+            env=self._local_git_env,
             capture_output=True,
             text=True,
         )
@@ -358,6 +362,7 @@ class GitService(ABC):
         result = subprocess.run(
             ["git", "commit", "-m", message],
             cwd=workspace,
+            env=self._local_git_env,
             capture_output=True,
             text=True,
         )
@@ -372,6 +377,7 @@ class GitService(ABC):
         commit_sha_result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
             cwd=workspace,
+            env=self._local_git_env,
             capture_output=True,
             text=True,
             check=False,
@@ -644,6 +650,10 @@ class CachedWorkspaceManager:
         branch: str | None = None,
     ) -> None:
         """Pull latest, falling back to fetch+reset on fast-forward failure."""
+        if branch and self._git_service.explicit_fetch:
+            # A deployment-bound cache never follows a configured upstream.
+            self._git_service.fetch_reset(cache_path, repo_url, token, branch)
+            return
         _, effective_token = self._git_service._resolve_credentials(repo_url, token)
         askpass = None
         try:
@@ -772,18 +782,19 @@ class CachedWorkspaceManager:
         self._touch(key)
         self._save_state(key, observed)
 
-    def cleanup_expired(self) -> None:
+    def cleanup_expired(self, *, idle_only: bool = False) -> None:
         """Remove all expired cache entries from /tmp/bean_cache/.
 
         An entry is removed if its .meta timestamp is past TTL.
         Also removes orphaned cache dirs without a .meta file.
-        TTL=0 removes everything. TTL=-1 removes nothing.
+        TTL=0 removes everything at startup. A running sweep must always
+        take the per-entry lock, even at TTL=0. TTL=-1 removes nothing.
         """
         cache_root = Path(self.CACHE_ROOT)
         if not cache_root.is_dir():
             return
 
-        if self._ttl_seconds == 0:
+        if self._ttl_seconds == 0 and not idle_only:
             logger.info("TTL=0, removing all cached workspaces")
             for entry in cache_root.iterdir():
                 if entry.is_dir():
