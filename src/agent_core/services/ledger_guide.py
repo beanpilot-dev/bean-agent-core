@@ -286,12 +286,14 @@ class GuideChange:
     command: dict[str, str]
     old: bytes | None
     new: bytes | None
+    undo_parent_sha: str | None = None
 
     @property
     def plan(self) -> dict[str, Any]:
         return {
             "kind": "guide_change",
             "target_file": self.target,
+            **({"undo_parent_sha": self.undo_parent_sha} if self.undo_parent_sha else {}),
             **self.command,
             "old_digest": _digest(self.old),
             "new_digest": _digest(self.new),
@@ -376,18 +378,43 @@ def prepare_guide(
     arguments: dict[str, Any],
     env: dict[str, str] | None,
 ) -> GuideChange | None:
-    command = parse_change(arguments)
+    args = arguments.copy()
+    undo_parent = args.pop("undo_parent_sha", None)
+    command = parse_change(args)
     try:
         target = _target(workspace, config)
         original = _blob(workspace, target, head, env)
-        updated = _edit(original, command)
+        if undo_parent is None:
+            updated = _edit(original, command)
+        else:
+            # Only the immediate parent may be restored. Replaying the original
+            # one-rule edit must reproduce today's file byte for byte. A normal
+            # add would move a removed exception to the general rules section.
+            if (
+                not isinstance(undo_parent, str)
+                or not re.fullmatch(r"[a-f0-9]{40}", undo_parent)
+                or command["action"] == "clear"
+                or _git(workspace, env, "rev-list", "--parents", "-1", head).split()
+                != [head.encode(), undo_parent.encode()]
+            ):
+                raise _GuideError("invalid_file")
+            updated = _blob(workspace, target, undo_parent, env)
+            inverse = {"action": {"add": "remove", "remove": "add", "replace": "replace"}[
+                command["action"]
+            ]}
+            if "after" in command:
+                inverse["before"] = command["after"]
+            if "before" in command:
+                inverse["after"] = command["before"]
+            if _edit(updated, inverse) != original:
+                raise _GuideError("invalid_file")
     except _GuideError:
         raise RuntimeProtocolError(
             "GUIDE_UNAVAILABLE", "ledger memory cannot be edited"
         ) from None
     if updated == original:
         return None
-    return GuideChange(target, command, original, updated)
+    return GuideChange(target, command, original, updated, undo_parent)
 
 
 def guide_review(

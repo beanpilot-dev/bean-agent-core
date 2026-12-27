@@ -530,7 +530,8 @@ class PrivateLedgerRuntime:
             if (self._standalone or guide) and (not isinstance(approved, str) or not approved):
                 raise RuntimeProtocolError("PROPOSAL_INTEGRITY_FAILED", "review is missing")
             if guide:
-                command = {k: spec[k] for k in ("action", "before", "after") if k in spec}
+                fields = ("action", "before", "after", "undo_parent_sha")
+                command = {k: spec[k] for k in fields if k in spec}
                 change = prepare_guide(prepared.path, config, current_head, command, self._git_env)
                 if change is None or change.plan != spec:
                     raise RuntimeProtocolError("PROPOSAL_INTEGRITY_FAILED", "guide write set changed")

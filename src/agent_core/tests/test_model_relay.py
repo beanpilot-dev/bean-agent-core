@@ -335,19 +335,19 @@ async def test_hosted_transaction_bound_to_guide_snapshot(
         "ledger_import_transactions",
         {"transactions_text": transaction, "commit_message": "synthetic"},
     )))
+    ledger = {"entry_path": "data/main.beancount", "sidecar_write_dir": "data/agent_inc"}
     target = {
-        "user_id": TURN["user_id"], "repo": {"url": "local", "token": "ignored"},
-        "ledger": {"entry_path": "data/main.beancount", "sidecar_write_dir": "data/agent_inc"},
+        "user_id": TURN["user_id"], "repo": {"url": "local", "token": "ignored"}, "ledger": ledger,
+    }
+    context = {
+        "branch": _git(seed, "branch", "--show-current"),
+        "head_sha": head, "digest": hashlib.sha256(raw).hexdigest(),
     }
     chat = {
-        **TURN, **target, "conversation": {"id": "test-chat"},
-        "guide_context": {
-            "branch": _git(seed, "branch", "--show-current"),
-            "head_sha": head, "digest": hashlib.sha256(raw).hexdigest(),
-        },
+        **TURN, **target, "conversation": {"id": "test-chat"}, "guide_context": context,
     }
     async with deployment(monkeypatch) as client:
-        stale = {**chat["guide_context"], "branch": "other-branch"}
+        stale = {**context, "branch": "other-branch"}
         conflict = await client.post("/agent/v1/chat", headers=AUTH, json={
             **chat, "guide_context": stale,
         })
@@ -362,7 +362,7 @@ async def test_hosted_transaction_bound_to_guide_snapshot(
         assert binding["owner"] == target["user_id"]
         assert binding["branch"] == _git(seed, "branch", "--show-current")
         assert binding["source_digest"] == hashlib.sha256(b"local").hexdigest()
-        assert binding["ledger"]["entry_path"] == target["ledger"]["entry_path"]
+        assert binding["ledger"]["entry_path"] == ledger["entry_path"]
         apply = {
             **target, "opaque_payload": action, "pending_action_id": action["pending_action_id"],
             "payload_digest": digest_payload(action), "integrity_digest": action["digest"],
@@ -371,6 +371,7 @@ async def test_hosted_transaction_bound_to_guide_snapshot(
             rejected = await client.post("/agent/actions/apply", json={**apply, **mismatch})
             assert rejected.status_code == 409
             assert rejected.json()["publication_outcome"] == "not_published"
+        updated = head
         if advance == "default_branch":
             # Keep the old branch live at the exact same SHA. An ordinary
             # cached git pull would still follow that branch.
@@ -378,12 +379,11 @@ async def test_hosted_transaction_bound_to_guide_snapshot(
 
             cache = CachedWorkspaceManager(LocalGitService(str(bare_ledger_repo)), 900)
             try:
-                cache.acquire(target["user_id"], "local")
+                cache.acquire(TURN["user_id"], "local")
             finally:
                 cache.close()
             _git(bare_ledger_repo, "branch", "next", head)
             _git(bare_ledger_repo, "symbolic-ref", "HEAD", "refs/heads/next")
-            updated = head
         elif advance:
             updated = commit_guide(seed, raw + b"- New preference\n")
             _git(seed, "push", "origin", "HEAD")
@@ -398,3 +398,48 @@ async def test_hosted_transaction_bound_to_guide_snapshot(
             assert response.status_code == 200
             assert _git(bare_ledger_repo, "rev-parse", "HEAD^") == head
         assert len(sent) == 1
+
+
+async def test_chat_auto_save_requires_exact_current_owner_request(
+    monkeypatch, bare_ledger_repo, tmp_path,
+):
+    import base64
+
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "agent_core.services.workspace.CachedWorkspaceManager.CACHE_ROOT", str(tmp_path / "cache")
+    )
+    monkeypatch.setenv("AGENT_MODE", "local")
+    monkeypatch.setenv("LOCAL_REPO_URL", str(bare_ledger_repo))
+    head = _git(bare_ledger_repo, "rev-parse", "HEAD")
+    branch = _git(bare_ledger_repo, "branch", "--show-current")
+    query = "Remember: Track fuel separately."
+    rule = {"action": "add", "after": "Track fuel separately."}
+    suggestion = ("prepare_guide_change", rule)
+    transaction = ("ledger_open_account", {
+        "account_name": "Expenses:Review", "open_date": "2026-05-01", "currency": "CNY",
+    })
+    responses = [
+        calls(suggestion), calls(suggestion), calls(suggestion),
+        calls(suggestion, transaction), calls(("prepare_guide_change", {"action": "clear"})),
+    ]
+    collect(monkeypatch, lambda index, _: responses[index - 1])
+    chat = {
+        **TURN, "conversation": {"id": "test-chat"}, "query": query,
+        "repo": {"url": "local", "token": "ignored"},
+        "ledger": {"entry_path": "data/main.beancount", "sidecar_write_dir": "data/agent_inc"},
+        "guide_context": {"branch": branch, "head_sha": head},
+    }
+    file = {"filename": "fixture.txt", "content_base64": base64.b64encode(query.encode()).decode()}
+    async with deployment(monkeypatch) as client:
+        for i, patch in enumerate([
+            {}, {"query": "Summarize my ledger"}, {"uploaded_files": [file]}, {},
+            {"query": "Clear all bookkeeping preferences"},
+        ]):
+            result = events(await client.post(
+                "/agent/v1/chat", headers=AUTH, json={**chat, **patch},
+            ))
+            [item] = [row for row in result if row.get("type") == "guide_suggestion"]
+            assert item["auto_save"] is (i == 0)
+            assert any(row.get("type") == "approval_required" for row in result) == (i == 3)
+            assert _git(bare_ledger_repo, "rev-parse", "HEAD") == head

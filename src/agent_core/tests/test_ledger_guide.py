@@ -284,3 +284,19 @@ async def test_two_phase_portable_guide(
             assert guide["state"] == "absent"
     assert ADD["after"] not in caplog.text
     assert _git(origin, "rev-list", "--count", external + ".." + BRANCH) == str(len(cases))
+
+
+def test_direct_undo_restores_exact_section_and_requires_the_receipt_parent(
+    tmp_path, bare_ledger_repo,
+):
+    seed = tmp_path / "seed"
+    raw = f"{MARKER}\r\n# Rules\r\n- Normal\r\n## Exceptions\r\n- Sunday\r\n- Other".encode()
+    parent = commit_guide(seed, raw)
+    head = commit_guide(seed, raw.replace(b"- Sunday\r\n", b""))
+    args = {"action": "add", "after": "Sunday", "undo_parent_sha": parent}
+    change = prepare_guide(str(seed), LedgerConfig(), head, args, None)
+    assert change and change.new == raw and change.plan["undo_parent_sha"] == parent
+    assert "undo_parent_sha" not in change.summary
+    for bad in [{"after": "Other"}, {"undo_parent_sha": head}, {"undo_parent_sha": "HEAD^"}]:
+        with pytest.raises(RuntimeProtocolError):
+            prepare_guide(str(seed), LedgerConfig(), head, {**args, **bad}, None)

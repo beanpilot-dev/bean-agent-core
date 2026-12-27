@@ -26,6 +26,7 @@ from agent_core.services.tool_ports import (
 from agent_core.services.types import LedgerConfig, PreflightResult
 from agent_core.tracing import AgentTrace, get_tracing_manager
 from agent_core.workflow.guide import GUIDE_TOOL, INSTRUCTIONS
+from agent_core.workflow.guide_intent import allows_auto_save
 from agent_core.workflow.history import model_history, model_input, snapshot
 from agent_core.workflow.language import detect_preferred_language
 from agent_core.workflow.policy import TurnPolicy
@@ -235,6 +236,12 @@ class PersonalFinanceAgent:
             if turn.guide_change and guide:
                 yield {
                     "type": "guide_suggestion",
+                    "auto_save": (
+                        not meta.get("attachment_blocks")
+                        and not turn.actions
+                        and policy.seen == {turn.guide_call}
+                        and allows_auto_save(query, turn.guide_change, meta.get("guide_text"))
+                    ),
                     "change": {**turn.guide_change, "expected_head_sha": guide["head_sha"]},
                     # Only the preview service can tell a no-op from a change.
                     "require_user_input": False,
