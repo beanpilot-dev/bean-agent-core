@@ -117,6 +117,10 @@ Run the service behind a trusted application or on loopback. The host authentica
 |--------|------|----------|-------------|
 | `GET` | `/health` | JSON | Liveness check with version info |
 | `POST` | `/ledger/v1/execute` | JSON | Authenticated private reads, preparation and application of approved actions. See the [standalone contract](docs/standalone.md) for deployment binding. |
+| `GET` | `/agent/v1/capabilities` | JSON | Authenticated [optional model relay](docs/standalone.md#optional-model-relay) version and deployment mode. |
+| `POST` | `/agent/v1/chat` | **SSE** | Authenticated, request-scoped chat grant. Standalone requests must assert their binding. |
+| `POST` | `/agent/v1/builtin/chat`, `/agent/v1/builtin/conversation-title` | SSE, JSON | Authenticated hosted choices. Require the confirmed `builtin_domain` and reject a changed recipient before dispatch. |
+| `POST` | `/agent/v1/conversation-title` | JSON | Authenticated tool-free title grant. |
 | `POST` | `/agent/chat` | **SSE** (text/event-stream) | Chat runs preflight, model and tools. Writes require separate approval and apply. Streams `data:` chunks ending with `[DONE]`. |
 | `POST` | `/agent/actions/check-batch` | JSON | Check a group of pending actions without publishing |
 | `POST` | `/agent/actions/apply` | JSON | Verify and apply a previously approved pending action |
@@ -161,6 +165,7 @@ Send a JSON body to `POST /agent/chat`. For local mode, keep the required `repo`
 | `AGENT_HOST` | No | `0.0.0.0` | Server bind address |
 | `AGENT_PORT` | No | `8000` | Server bind port |
 | `OPENAI_API_KEY` | Legacy route only | — | The deprecated `/agent/run` reads this key. Chat and title requests supply `api_key` directly. |
+| `AGENT_MODEL_RELAY_URL` | Optional | — | Enable the private model routes with a host-managed grant relay. Requires a separate service secret. |
 | `OPENAI_MODEL` | No | `gpt-4o` | Default LLM model name (overridable per-request) |
 | `OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
 | `WORKSPACE_TTL_SECONDS` | No | `900` | Clone cache TTL in seconds. Zero forces fresh clones. Legacy modes support `-1` for unlimited retention. Standalone requires a finite TTL and sweeps idle entries every five minutes. |

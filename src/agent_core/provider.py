@@ -8,7 +8,7 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx2 as httpx
@@ -37,6 +37,36 @@ logger = logging.getLogger(__name__)
 
 class ModelTimeoutError(TimeoutError):
     """The provider timed out while opening or reading a chat response."""
+
+
+RelayProvider = Literal["openai", "deepseek"]
+RELAY_MODELS = {"openai": "gpt-4o-mini", "deepseek": "deepseek-flash"}
+
+
+class ModelRelayError(RuntimeError):
+    """Only carry a bounded reason across the agent boundary."""
+
+    def __init__(self, status: int | None):
+        self.code = {
+            401: "MODEL_AUTH_FAILED",
+            429: "MODEL_RATE_LIMITED",
+            504: "MODEL_TIMEOUT",
+        }.get(status or 0, "MODEL_UNAVAILABLE")
+        super().__init__(self.code)
+
+
+def relay_url() -> str | None:
+    """The operator opts in to a private relay. Requests cannot supply an address."""
+    url = os.getenv("AGENT_MODEL_RELAY_URL")
+    if not url:
+        return None
+    if url not in {"http://srv:9011/v1", "http://relay:9011/v1"} and not re.fullmatch(
+        r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/v1", url
+    ):
+        raise ValueError("Invalid private model relay address")
+    if urlparse(url).port is None:
+        raise ValueError("Missing private model relay port")
+    return url
 
 
 @dataclass
@@ -157,8 +187,10 @@ def _guard_sse_eof(response: httpx.Response) -> None:
 class _ChatClient(DefaultAsyncHttpxClient):
     """Count physical sends, including the SDK's empty-stream fallback."""
 
-    def __init__(self, limit: int | None, retry_initial: bool):
-        super().__init__()
+    def __init__(self, limit: int | None, retry_initial: bool, *, grant: str | None = None):
+        super().__init__(trust_env=not grant, follow_redirects=False)
+        self._grant = grant
+        self.failure_status: int | None = None
         self.limit = limit
         self.retry_initial = retry_initial
         self.attempts = 0
@@ -170,6 +202,21 @@ class _ChatClient(DefaultAsyncHttpxClient):
     ) -> httpx.Response:
         if self.limit is not None and self.attempts >= self.limit:
             raise UsageLimitExceeded("Provider request limit reached")
+        if self._grant:
+            # The SDK reads custom headers, organization and project from the
+            # process environment. Never forward any of those to the relay.
+            request = httpx.Request(
+                "POST",
+                request.url,
+                headers={
+                    "Authorization": f"Bearer {self._grant}",
+                    "Content-Type": "application/json",
+                    "X-Request-Id": agent_request_id.get() or "",
+                },
+                content=request.content,
+                extensions=request.extensions,
+            )
+        kwargs["follow_redirects"] = False
         # Empty-stream fallback is a separate non-streaming replay. Never
         # stack it on top of a timeout recovery for the same model request.
         if self.retried and not stream:
@@ -185,6 +232,7 @@ class _ChatClient(DefaultAsyncHttpxClient):
                 async with asyncio.timeout(FIRST_BYTE_TIMEOUT):
                     response = await super().send(request, stream=True, **kwargs)
                     if not response.is_success:
+                        self.failure_status = response.status_code
                         # The status is terminal. An error body can itself
                         # stream indefinitely and must never trigger replay.
                         call.finish("incomplete")
@@ -397,10 +445,11 @@ class ChatModel(OpenAIChatModel):
 class ModelFactory:
     base_url: str | None
     demo: bool = False
+    relay_provider: RelayProvider | None = None
 
     @property
     def request_limit(self) -> int | None:
-        return 6 if self.demo else None
+        return 6 if self.demo else 32 if self.relay_provider else None
 
     @classmethod
     def from_environment(cls) -> "ModelFactory":
@@ -413,7 +462,12 @@ class ModelFactory:
         validate_model_name(model)
         if not key or not key.strip():
             raise ValueError("Missing model credentials")
-        endpoint = self.base_url or "https://api.openai.com/v1"
+        if self.relay_provider:
+            if not self.base_url or model != RELAY_MODELS[self.relay_provider]:
+                raise ValueError("Invalid relay model")
+            endpoint = self.base_url
+        else:
+            endpoint = self.base_url or "https://api.openai.com/v1"
         url = urlparse(endpoint)
         if (
             not url.hostname
@@ -425,6 +479,8 @@ class ModelFactory:
         ):
             raise ValueError("Invalid provider endpoint")
         settings = ModelSettings()
+        if self.relay_provider == "deepseek":
+            settings["extra_body"] = {"thinking": {"type": "disabled"}}
         if title:
             settings["temperature"] = 0
         if self.demo:
@@ -436,13 +492,18 @@ class ModelFactory:
         )
         # A per-request client must never fall back to a process API key or retry
         # a partially consumed stream. Only the configured host selects the profile.
-        transport = None if title else _ChatClient(self.request_limit, retry_initial=not self.demo)
+        transport = None if title and not self.relay_provider else _ChatClient(
+            1 if title else self.request_limit,
+            retry_initial=not self.demo and not self.relay_provider,
+            grant=key if self.relay_provider else None,
+        )
         async with AsyncOpenAI(
-            api_key=key, base_url=endpoint, max_retries=0, http_client=transport
+            api_key=key, base_url=endpoint, max_retries=0,
+            http_client=transport or DefaultAsyncHttpxClient(follow_redirects=False),
         ) as client:
-            if url.hostname.endswith(".deepseek.com"):
+            if self.relay_provider == "deepseek" or url.hostname.endswith(".deepseek.com"):
                 provider = DeepSeekProvider(openai_client=client)
-            elif url.hostname == "api.openai.com":
+            elif self.relay_provider == "openai" or url.hostname == "api.openai.com":
                 provider = OpenAIProvider(openai_client=client)
             else:
                 settings["extra_body"] = {"stream_options": omit}
@@ -455,6 +516,8 @@ class ModelFactory:
                 # The SDK may wrap socket timeouts in several exception types.
                 if transport and transport.current and transport.current.outcome == "timeout":
                     raise ModelTimeoutError() from None
+                if self.relay_provider and transport:
+                    raise ModelRelayError(transport.failure_status) from None
                 raise
             finally:
                 if transport and transport.current:

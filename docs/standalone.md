@@ -1,7 +1,7 @@
 # Standalone ledger binding
 
 Run one Linux Agent Core process per Git origin. Keep the service private.
-It exposes `GET /health` and `POST /ledger/v1/execute`. Only a trusted host
+By default it exposes `GET /health` and `POST /ledger/v1/execute`. Only a trusted host
 can call the latter. The host authenticates the owner, limits client scopes,
 obtains explicit approval for each exact proposal and retains the receipt.
 An assistant or browser must never receive the service secret or executable action.
@@ -108,6 +108,41 @@ Use canonical repository-relative paths. Keep the entry outside the sidecar.
 For the defaults, create the sidecar main file and add
 `include "agent_inc/main.beancount"` to the entry yourself. Commit both to the
 selected branch. The runtime never installs the include or initializes a repository.
+
+## Optional model relay
+
+Set `AGENT_MODEL_RELAY_URL=http://srv:9011/v1` only when the matching host
+and its restricted relay are available. The private network alias `relay` is
+also accepted. Local tests can use `http://127.0.0.1:<port>/v1`. Limit network
+access to the relay and any pinned Git target. Keep the relay and Agent Core
+private. Leave this setting unset for a model-free deployment.
+
+The host authenticates the following calls with `X-Agent-Core-Secret`.
+
+- `GET /agent/v1/capabilities` returns version 1 and the standalone flag.
+  A hosted instance also reports the built-in provider hostname.
+- `POST /agent/v1/chat` uses the ordinary chat event stream. Send `request_id`,
+  `user_id`, `query`, `conversation`, `messages`, `provider`, `model` and an
+  expiring `grant` for the turn. Supply only the pinned `binding` on a standalone
+  process. Hosted requests supply the usual `repo` and `ledger` instead.
+  Standalone chat excludes attachments and external price retrieval.
+- `POST /agent/v1/conversation-title` accepts `request_id`, `user_id`,
+  `query`, `provider`, `model` and a separate title `grant`. It has no tools.
+  Standalone deployments must also supply the pinned `binding`. Check the
+  binding with `preflight` before dispatching either chat or title generation.
+
+The host selects an allowed model and holds the personal credential. It can
+read the request and response. Core sends the grant only to the configured
+relay and disables automatic retries, redirects and turn tracing. There is no
+fallback to the built-in service. An unavailable title can be left blank.
+
+Standalone chat prepares a single exact diff on its isolated read snapshot.
+Use the `approval_required.pending_action` as the canonical action in the
+same `apply_sealed_plan` contract below. The base revision is recorded in
+`execution_spec.runtime_binding.base_head_sha`. Keep the sealed proposal in
+memory only and require explicit confirmation of the displayed changes.
+Unmergeable batches require new previews. Applying a matching proposal
+does not require a model. A process restart invalidates its seal.
 
 ## Private ledger.v1 contract
 

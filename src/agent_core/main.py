@@ -24,6 +24,7 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import click
 import uvicorn
@@ -34,7 +35,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.types import Message, Send
 
 from agent_core.agent import PersonalFinanceAgent
@@ -47,8 +48,12 @@ from agent_core.context import (
     agent_user_id,
 )
 from agent_core.provider import (
+    RELAY_MODELS,
+    ModelFactory,
+    RelayProvider,
     configure_provider_logging,
     generate_conversation_title,
+    relay_url,
     validate_model_name,
 )
 from agent_core.services.demo_git import DemoGitService, prepare_example
@@ -61,6 +66,7 @@ from agent_core.services.runtime import (
     RuntimeProtocolError,
     StandaloneExecuteRequest,
 )
+from agent_core.services.runtime_protocol import DeploymentBinding
 from agent_core.services.standalone_git import StandaloneGitService
 from agent_core.services.tool_ports import create_workflow_tool_dependencies
 from agent_core.services.types import LedgerConfig
@@ -87,6 +93,7 @@ if os.environ.get("AGENT_MODE") == "cloud" and not os.environ.get("OPENAI_API_KE
 _mode = os.environ.get("AGENT_MODE", "").strip().lower()
 _demo = _mode == "demo"
 _standalone = _mode == "standalone"
+_relay = None if _demo else relay_url()
 _git_service: GitService
 if _standalone:
     if WORKSPACE_TTL_SECONDS < 0:
@@ -230,7 +237,7 @@ def _mask_secret(value: str, prefix: str) -> str:
     return f"{value[: len(prefix)]}***...***{value[-4:]}"
 
 
-def sanitize_payload(body: dict | None) -> dict | None:
+def sanitize_payload(body: dict[str, Any] | None) -> dict[str, Any] | None:
     """Return a copy of the request body with sensitive fields masked.
 
     Masks api_key (sk-***...***) and repo.token (ghs_***...***) fields.
@@ -239,6 +246,7 @@ def sanitize_payload(body: dict | None) -> dict | None:
     if body is None:
         return None
     sanitized = json.loads(json.dumps(body))  # deep copy via JSON round-trip
+    sanitized.pop("grant", None)
     if "api_key" in sanitized and isinstance(sanitized["api_key"], str):
         sanitized["api_key"] = _mask_secret(sanitized["api_key"], "sk-")
     if "repo" in sanitized and isinstance(sanitized["repo"], dict):
@@ -254,7 +262,7 @@ def sanitize_payload(body: dict | None) -> dict | None:
 
 
 def _error_envelope(
-    code: str, message: str, status_code: int, details: dict | None = None
+    code: str, message: str, status_code: int, details: dict[str, Any] | None = None
 ) -> JSONResponse:
     """Build a standard error JSON response envelope."""
     err: dict[str, Any] = {"code": code, "message": message}
@@ -408,9 +416,52 @@ class ChatRequest(BaseModel):
     model: str = os.environ.get("OPENAI_MODEL", "gpt-4o")
     query: str
     conversation: ChatConversationMeta = ChatConversationMeta()
-    messages: list[dict] = []
+    messages: list[dict[str, Any]] = []
     ledger: LedgerPayload | None = None
     uploaded_files: list[dict[str, str]] = Field(default_factory=list)
+
+
+class RelayTitleRequest(BaseModel):
+    """A single-use title grant has no repository or history fields."""
+
+    model_config = ConfigDict(extra="forbid")
+    grant: str = Field(pattern=r"^[a-zA-Z0-9._~-]{1,2048}$", repr=False)
+    provider: RelayProvider
+    model: str
+    query: str
+    user_id: str = Field(pattern=r"^[a-zA-Z0-9._:-]{1,200}$")
+    request_id: str = Field(pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
+    binding: DeploymentBinding | None = None
+
+    @model_validator(mode="after")
+    def supported_model(self):
+        if self.model != RELAY_MODELS[self.provider]:
+            raise ValueError("Unsupported model")
+        if not _standalone and "binding" in self.model_fields_set:
+            raise ValueError("Hosted requests do not accept a standalone binding")
+        return self
+
+
+class RelayChatRequest(RelayTitleRequest):
+    agent_run_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
+    conversation: ChatConversationMeta
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    uploaded_files: list[dict[str, str]] = Field(default_factory=list)
+    repo: RepoInfo | None = None
+    ledger: LedgerPayload | None = None
+
+    @model_validator(mode="after")
+    def deployment_source(self):
+        if _standalone:
+            if (
+                self.binding is None
+                or {"repo", "ledger"} & self.model_fields_set
+                or self.uploaded_files
+            ):
+                raise ValueError("Standalone chat requires only a binding")
+        elif self.repo is None or self.ledger is None:
+            raise ValueError("Hosted chat requires repository and ledger")
+        return self
 
 
 class StatsRequest(BaseModel):
@@ -455,6 +506,14 @@ class ConversationTitleRequest(BaseModel):
     api_key: str
     model: str = os.environ.get("OPENAI_MODEL", "gpt-4o")
     query: str
+
+
+class BoundChatRequest(ChatRequest):
+    builtin_domain: str
+
+
+class BoundTitleRequest(ConversationTitleRequest):
+    builtin_domain: str
 
 
 class CheckPendingActionBatchRequest(BaseModel):
@@ -527,22 +586,13 @@ async def health():
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
-    if request.url.path == "/ledger/v1/execute":
+    if request.url.path == "/ledger/v1/execute" or request.url.path.startswith("/agent/v1/"):
         # FastAPI's default validation response includes rejected input values.
         return _error_envelope("INVALID_REQUEST", "Invalid private ledger request", 422)
     return await request_validation_exception_handler(request, exc)
 
 
-@app.post("/ledger/v1/execute")
-async def ledger_runtime_execute(
-    req: StandaloneExecuteRequest | RuntimeExecuteRequest, request: Request,
-):
-    """Execute one authenticated, deterministic private ledger command.
-
-    This endpoint is intentionally not an MCP endpoint.  The control plane
-    authenticates with a dedicated service secret. A standalone process only
-    accepts the deployment binding contract.
-    """
+def _private_auth(request: Request) -> JSONResponse | None:
     configured_secret = os.environ.get("LEDGER_RUNTIME_SECRET", "")
     if not configured_secret and not _standalone:
         configured_secret = os.environ.get("AGENT_CORE_PRIVATE_SHARED_SECRET", "")
@@ -557,6 +607,16 @@ async def ledger_runtime_execute(
         presented_secret.encode(), configured_secret.encode()
     ):
         return _error_envelope("UNAUTHORIZED", "Private ledger runtime authentication failed", 401)
+    return None
+
+
+@app.post("/ledger/v1/execute")
+async def ledger_runtime_execute(
+    req: StandaloneExecuteRequest | RuntimeExecuteRequest, request: Request,
+):
+    """Execute one authenticated, deterministic private ledger command."""
+    if error := _private_auth(request):
+        return error
     if _standalone != isinstance(req, StandaloneExecuteRequest):
         return _error_envelope("INVALID_REQUEST", "Request does not match deployment mode", 400)
     try:
@@ -577,6 +637,77 @@ async def ledger_runtime_execute(
     return result
 
 
+def _builtin_domain(factory: ModelFactory) -> str | None:
+    endpoint = factory.base_url or "https://api.openai.com/v1"
+    return urlparse(endpoint).hostname
+
+
+# Keep the built-in recipient discoverable after a hosted relay rollback.
+if _relay or (not _standalone and not _demo):
+    @app.get("/agent/v1/capabilities")
+    async def private_capabilities(request: Request):
+        if error := _private_auth(request):
+            return error
+        result: dict[str, Any] = {"version": int(bool(_relay)), "standalone": _standalone}
+        if not _standalone:
+            result["builtin_domain"] = _builtin_domain(ModelFactory.from_environment())
+        return result
+
+
+if not _standalone and not _demo:
+    # A previously confirmed recipient must still match on the actual worker,
+    # including when capabilities and inference hit different revisions.
+    @app.post("/agent/v1/builtin/chat")
+    async def bound_chat(req: BoundChatRequest, request: Request):
+        if error := _private_auth(request):
+            return error
+        factory = ModelFactory.from_environment()
+        if req.builtin_domain != _builtin_domain(factory):
+            return _error_envelope("MODEL_UNAVAILABLE", "Model recipient changed", 409)
+        return _stream_chat(req, factory)
+
+    @app.post("/agent/v1/builtin/conversation-title")
+    async def bound_title(req: BoundTitleRequest, request: Request):
+        if error := _private_auth(request):
+            return error
+        factory = ModelFactory.from_environment()
+        if req.builtin_domain != _builtin_domain(factory):
+            return _error_envelope("MODEL_UNAVAILABLE", "Model recipient changed", 409)
+        return await _generate_title(req, factory)
+
+
+if _relay:
+    @app.post("/agent/v1/chat")
+    async def private_chat(req: RelayChatRequest, request: Request):
+        if error := _private_auth(request):
+            return error
+        return _stream_chat(req)
+
+    @app.post("/agent/v1/conversation-title")
+    async def private_title(req: RelayTitleRequest, request: Request):
+        if error := _private_auth(request):
+            return error
+        # A restart may change the origin after the application's preflight.
+        if _standalone and (
+            not isinstance(_git_service, StandaloneGitService)
+            or req.binding != _git_service.binding
+        ):
+            return _error_envelope("BINDING_MISMATCH", "Deployment binding changed", 409)
+        rid_token = agent_request_id.set(req.request_id)
+        try:
+            title = await generate_conversation_title(
+                req.query, req.grant, req.model,
+                factory=ModelFactory(_relay, relay_provider=req.provider),
+            )
+        except Exception:
+            title = ""
+        finally:
+            agent_request_id.reset(rid_token)
+        if not title:
+            return _error_envelope("TITLE_UNAVAILABLE", "Title generation failed", 502)
+        return {"status": "ok", "title": title}
+
+
 # ---------------------------------------------------------------------------
 # POST /agent/chat — full agent loop, SSE streaming
 # ---------------------------------------------------------------------------
@@ -584,16 +715,60 @@ async def ledger_runtime_execute(
 
 @_agent_routes.post("/agent/chat")
 async def agent_chat(req: ChatRequest):
+    return _stream_chat(req)
+
+
+def _stream_chat(req: ChatRequest | RelayChatRequest, factory: ModelFactory | None = None):
     start_time = time.monotonic()
-    workspace_path = f"/tmp/bean_workspace_{uuid.uuid4().hex[:12]}"
+    workspace_path: str | None = f"/tmp/bean_workspace_{uuid.uuid4().hex[:12]}"
+    token: str | None
+    orchestrator = _orchestrator
+    if isinstance(req, RelayChatRequest):
+        if not _relay:
+            return _error_envelope("MODEL_UNAVAILABLE", "Model relay is unavailable", 503)
+        api_key = req.grant
+        git = _git_service if isinstance(_git_service, StandaloneGitService) else None
+        agent = PersonalFinanceAgent(
+            model_factory=ModelFactory(_relay, relay_provider=req.provider),
+            standalone=_standalone,
+        )
+        orchestrator = AgentOrchestrator(
+            agent, _cache_manager, _git_service, workspace_factory=_ledger_workspace,
+            branch=git.binding.branch if git else None,
+            seal_preview=_runtime.seal_chat_preview if git else None,
+        )
+    else:
+        api_key = req.api_key
+        if factory:
+            orchestrator = AgentOrchestrator(
+                PersonalFinanceAgent(
+                    model_factory=factory,
+                    tool_dependencies_factory=create_workflow_tool_dependencies,
+                ),
+                _cache_manager, _git_service,
+            )
+    if _standalone:
+        if (
+            not isinstance(_git_service, StandaloneGitService)
+            or not isinstance(req, RelayChatRequest)
+            or req.binding != _git_service.binding
+        ):
+            return _error_envelope("BINDING_MISMATCH", "Deployment binding changed", 409)
+        repo_url, token = _git_service.cache_identity, None
+        workspace_path = None
+        ledger_config = _git_service.config
+    else:
+        if req.repo is None:
+            return _error_envelope("INVALID_REQUEST", "Repository required", 400)
+        repo_url, token = req.repo.url, req.repo.token
+        try:
+            ledger_config = _ledger_config(req.ledger)
+        except ValueError:
+            return _error_envelope("INVALID_LEDGER_CONFIG", "Invalid ledger config", 400)
     try:
         uploaded_files: list[UploadedFile] = decode_uploaded_files(req.uploaded_files)
     except ValueError:
         return _error_envelope("INVALID_ATTACHMENT", "Uploaded file could not be processed", 400)
-    try:
-        ledger_config = _ledger_config(req.ledger)
-    except ValueError:
-        return _error_envelope("INVALID_LEDGER_CONFIG", "Invalid ledger config", 400)
     try:
         req.model = validate_model_name(req.model)
     except ValueError as e:
@@ -613,9 +788,9 @@ async def agent_chat(req: ChatRequest):
     )
 
     async def event_stream():
-        repo_tok = agent_repo_url.set(req.repo.url)
+        repo_tok = agent_repo_url.set(repo_url)
         model_tok = agent_model.set(req.model)
-        api_tok = agent_api_key.set(req.api_key)
+        api_tok = agent_api_key.set(api_key if isinstance(req, ChatRequest) else None)
         uid_tok = agent_user_id.set(req.user_id)
         rid_tok = agent_request_id.set(req.request_id)
         chunk_count = 0
@@ -626,14 +801,14 @@ async def agent_chat(req: ChatRequest):
 
         try:
             attachment_store = AttachmentStore(uploaded_files)
-            stream = _orchestrator.run(
+            stream = orchestrator.run(
                 workspace_path=workspace_path,
-                repo_url=req.repo.url,
-                token=req.repo.token,
+                repo_url=repo_url,
+                token=token,
                 agent_run_id=req.agent_run_id,
                 user_id=req.user_id,
                 request_id=req.request_id,
-                api_key=req.api_key,
+                api_key=api_key,
                 model=req.model,
                 query=req.query,
                 conversation_meta={
@@ -750,7 +925,7 @@ async def agent_apply_pending_action(req: ApplyPendingActionRequest):
     if apply_integrity_error:
         return JSONResponse(
             content={
-                **json.loads(apply_integrity_error.body),
+                **json.loads(bytes(apply_integrity_error.body)),
                 "publication_outcome": "not_published",
             },
             status_code=apply_integrity_error.status_code,
@@ -785,6 +960,10 @@ async def agent_apply_pending_action(req: ApplyPendingActionRequest):
 
 @_agent_routes.post("/agent/conversation-title")
 async def agent_conversation_title(req: ConversationTitleRequest):
+    return await _generate_title(req, None)
+
+
+async def _generate_title(req: ConversationTitleRequest, factory: ModelFactory | None):
     start_time = time.monotonic()
     try:
         model = validate_model_name(req.model)
@@ -800,7 +979,12 @@ async def agent_conversation_title(req: ConversationTitleRequest):
         len(req.query),
     )
     try:
-        title = await generate_conversation_title(req.query, req.api_key, model)
+        if factory:
+            title = await generate_conversation_title(
+                req.query, req.api_key, model, factory=factory
+            )
+        else:
+            title = await generate_conversation_title(req.query, req.api_key, model)
     except Exception:
         # Provider exceptions may include credentials or prompt text.
         title = ""
@@ -1149,7 +1333,7 @@ class AgentRunRequest(BaseModel):
     token: str
     query: str
     conversation: ConversationMeta = ConversationMeta()
-    messages: list[dict] = []
+    messages: list[dict[str, Any]] = []
     model: str = os.environ.get("OPENAI_MODEL", "gpt-4o")
 
 

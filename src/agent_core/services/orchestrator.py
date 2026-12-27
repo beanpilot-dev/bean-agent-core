@@ -3,7 +3,7 @@
 import tempfile
 from collections.abc import Callable
 from contextlib import aclosing
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator
 
 from .chat_metrics import measure_chat
 from .operations.cache import CacheWarmupOperationHandler
@@ -28,9 +28,13 @@ class AgentOrchestrator:
         git_service: GitService,
         *,
         workspace_factory: Callable[[str], str] = lambda prefix: tempfile.mkdtemp(prefix=prefix),
+        branch: str | None = None,
+        seal_preview: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         lifecycle = RequestWorkspaceLifecycle(cache_manager, git_service, workspace_factory)
-        self._chat = ChatOperationHandler(agent, lifecycle)
+        self._chat = ChatOperationHandler(
+            agent, lifecycle, branch=branch, seal_preview=seal_preview
+        )
         reads = LedgerReadOperationHandler(lifecycle)
         onboarding = OnboardingOperationHandler(lifecycle, git_service)
         self.run_stats = reads.run_stats
@@ -44,7 +48,7 @@ class AgentOrchestrator:
     async def run(
         self,
         *,
-        workspace_path: str,
+        workspace_path: str | None,
         repo_url: str,
         token: str | None,
         agent_run_id: str | None,
@@ -53,10 +57,10 @@ class AgentOrchestrator:
         api_key: str,
         model: str,
         query: str,
-        conversation_meta: dict | None,
-        messages: list[dict],
+        conversation_meta: dict[str, Any] | None,
+        messages: list[dict[str, Any]],
         ledger_config: LedgerConfig | None = None,
-    ) -> AsyncGenerator[dict, None]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         stream = self._chat.run(
             workspace_path=workspace_path,
             repo_url=repo_url,

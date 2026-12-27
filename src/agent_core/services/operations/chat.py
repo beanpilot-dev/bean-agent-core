@@ -2,6 +2,7 @@
 
 import logging
 import time
+from collections.abc import Callable
 from contextlib import aclosing
 from typing import Any, AsyncGenerator
 
@@ -58,14 +59,19 @@ class ChatOperationHandler:
         self,
         agent,
         lifecycle: RequestWorkspaceLifecycle,
+        *,
+        branch: str | None = None,
+        seal_preview: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self._agent = agent
         self._lifecycle = lifecycle
+        self._branch = branch
+        self._seal_preview = seal_preview
 
     async def run(
         self,
         *,
-        workspace_path: str,
+        workspace_path: str | None,
         repo_url: str,
         token: str | None,
         agent_run_id: str | None,
@@ -114,7 +120,8 @@ class ChatOperationHandler:
                 token=token,
                 user_id=user_id,
                 prefix="bean_workspace_",
-                read_recent=True,
+                branch=self._branch,
+                read_recent=self._branch is None,
                 preflight_mode=PreflightMode.NONE,
                 ledger_config=ledger_config,
                 workspace_path=workspace_path,
@@ -138,7 +145,8 @@ class ChatOperationHandler:
                 )
                 preflight = prepared.preflight
                 if preflight is None or (
-                    preflight.status != "CLEAN" and not preflight.balance_errors_only
+                    preflight.status != "CLEAN"
+                    and (self._branch is not None or not preflight.balance_errors_only)
                 ):
                     yield _validation(emitter, "failed", "Ledger validation failed")
                     yield _processing(run_id, "failed", "Ledger validation failed")
@@ -181,6 +189,11 @@ class ChatOperationHandler:
                         if chunk.get("type") == "history_snapshot":
                             pending_history_snapshot = {**chunk, "run_id": run_id}
                             continue
+                        if self._seal_preview and chunk.get("type") == "approval_required":
+                            action = await run_blocking(
+                                self._seal_preview, prepared.path, user_id, chunk["pending_action"]
+                            )
+                            chunk = {**chunk, "pending_action": action}
                         if chunk.get("require_user_input"):
                             last_requires_user_input = True
                         yield chunk

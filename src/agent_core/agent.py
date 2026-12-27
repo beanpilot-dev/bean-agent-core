@@ -4,13 +4,14 @@ import dataclasses
 import logging
 import time
 from collections.abc import AsyncGenerator
+from contextlib import nullcontext
 from typing import Any
 
 from pydantic_ai import Agent, DeferredToolRequests, messages
 from pydantic_ai.exceptions import ModelEmptyResponseError, UsageLimitExceeded
 from pydantic_ai.usage import UsageLimits
 
-from agent_core.provider import ChatModel, ModelFactory, ModelTimeoutError
+from agent_core.provider import ChatModel, ModelFactory, ModelRelayError, ModelTimeoutError
 from agent_core.services.activity import ActivityEmitter
 from agent_core.services.mutations.batches import (
     IncompatibleChangeSetError,
@@ -22,7 +23,7 @@ from agent_core.services.tool_ports import (
     create_workflow_tool_dependencies,
 )
 from agent_core.services.types import LedgerConfig, PreflightResult
-from agent_core.tracing import get_tracing_manager
+from agent_core.tracing import AgentTrace, get_tracing_manager
 from agent_core.workflow.history import model_history, model_input, snapshot
 from agent_core.workflow.language import detect_preferred_language
 from agent_core.workflow.policy import TurnPolicy
@@ -56,13 +57,15 @@ class PersonalFinanceAgent:
         ),
         *,
         model_factory: ModelFactory | None = None,
+        standalone: bool = False,
     ):
         self._tool_dependencies_factory = tool_dependencies_factory
         self._model_factory = model_factory or ModelFactory.from_environment()
+        self._standalone = standalone
         self.model_tools = [
             tool
             for tool in MODEL_TOOLS
-            if not self._model_factory.demo or tool.name not in _DEMO_DISABLED
+            if not (self._model_factory.demo or standalone) or tool.name not in _DEMO_DISABLED
         ]
 
     async def stream(
@@ -115,12 +118,15 @@ class PersonalFinanceAgent:
                     display_key="workflow.prepare.started",
                     fallback_text="Preparing a response",
                 )
-            with get_tracing_manager().trace(
-                conversation_id=meta.get("id"),
-                model=model,
-                agent_run_id=emitter.run_id if emitter else None,
-                workflow_id=meta.get("workflow_id"),
-            ) as trace:
+            trace_context = nullcontext(AgentTrace()) if self._model_factory.relay_provider else (
+                get_tracing_manager().trace(
+                    conversation_id=meta.get("id"),
+                    model=model,
+                    agent_run_id=emitter.run_id if emitter else None,
+                    workflow_id=meta.get("workflow_id"),
+                )
+            )
+            with trace_context as trace:
                 policy = TurnPolicy(trace, model)
                 async with self._model_factory.open(model, api_key) as llm:
                     agent = Agent(
@@ -161,6 +167,8 @@ class PersonalFinanceAgent:
                                     yield emitter.tool(event.part.tool_name, "completed")
                             result = stream.result
                     except ModelEmptyResponseError:
+                        if self._model_factory.relay_provider:
+                            raise
                         # Only an empty initial stream is safe to replay without streaming.
                         if visible or policy.rounds != 1 or policy.seen or policy.executions:
                             raise
@@ -182,6 +190,10 @@ class PersonalFinanceAgent:
                         actions = await run_blocking(
                             coordinate_prepared_actions, workspace, actions, ledger_config
                         )
+                        # The fixed-origin publisher approves exactly one revision
+                        # transition. Never issue sibling actions for the same base.
+                        if self._standalone and len(actions) > 1:
+                            raise IncompatibleChangeSetError("Separate previews required")
                     except IncompatibleChangeSetError:
                         actions = []
                         answer = (
@@ -230,6 +242,8 @@ class PersonalFinanceAgent:
         except Exception as error:
             if isinstance(error, ModelTimeoutError):
                 code, message = "MODEL_TIMEOUT", "Model response timed out."
+            elif isinstance(error, ModelRelayError):
+                code, message = error.code, "The selected model could not finish this request."
             elif isinstance(error, UsageLimitExceeded):
                 code, message = "AGENT_USAGE_LIMIT", "Agent usage limit reached."
             else:

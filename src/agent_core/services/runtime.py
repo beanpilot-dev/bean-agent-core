@@ -31,6 +31,7 @@ from .mutations.executor import MutationExecutor
 from .mutations.facts import capture_semantic_read_set
 from .mutations.handlers.contracts import PreparedMutation
 from .mutations.handlers.registry import MutationPreparationHandlerRegistry
+from .mutations.plans import MutationPlan
 from .mutations.preparation import MutationPreparationService
 from .mutations.sidecar import FilesystemSidecarMutationStore
 from .mutations.validator import PlanValidation
@@ -417,8 +418,6 @@ class PrivateLedgerRuntime:
                 "sealed action ledger configuration does not match request",
             )
         try:
-            from .mutations.plans import MutationPlan
-
             plan = MutationPlan.from_spec(execution_spec["mutation_plan"])
             if self._standalone and not plan.preconditions:
                 raise ValueError("Missing sealed write set")
@@ -638,8 +637,6 @@ class PrivateLedgerRuntime:
             tuple(fact for prepared in prepared_items for fact in prepared.plan.semantic_facts),
             config,
         )
-        from .mutations.plans import MutationPlan
-
         plan = MutationPlan(
             plan_operations,
             commit_message or "chore(ledger): apply change set",
@@ -660,21 +657,65 @@ class PrivateLedgerRuntime:
             )
         if not isinstance(validation, PlanValidation):
             raise RuntimeProtocolError("PREPARATION_FAILED", "change set validation failed")
-        sealed_plan = MutationCoordinator.seal(workspace, plan, config)
+        return self._review(
+            workspace, config, owner, branch, head_sha,
+            MutationCoordinator.seal(workspace, plan, config),
+            [item.display_fields for item in prepared_items], asdict(validation.validation),
+        )
+
+    def seal_chat_preview(
+        self, workspace: str, owner: str, action: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Bind a verified chat tool result to the same review contract as MCP.
+
+        Called while the read snapshot is still open. Never use an independently
+        fetched revision, model-selected commit label or publisher for preview.
+        """
+        git = self._standalone
+        if not git or PendingActionService.verify_pending_action(action):
+            raise RuntimeProtocolError("VALIDATION_FAILED", "invalid chat preview")
+        plan = MutationPlan.from_spec(action["execution_spec"]["mutation_plan"])
+        if not plan.preconditions or not 1 <= len(plan.operations) <= MAX_OPERATIONS:
+            raise RuntimeProtocolError("VALIDATION_FAILED", "invalid chat write set")
+        operations = [
+            {"kind": op.kind, "diff": op.text or op.old_text or op.kind}
+            for op in plan.operations
+        ]
+        result = self._review(
+            workspace, git.config, owner, git.binding.branch, "",
+            replace(plan, commit_message="chore(ledger): apply change set"),
+            operations, action["validation"], chat_action=action,
+        )
+        if result.get("status") != "approval_required":
+            raise RuntimeProtocolError("VALIDATION_FAILED", "cannot render chat preview")
+        return result["action"]
+
+    def _review(
+        self,
+        workspace: str,
+        config: LedgerConfig,
+        owner: str,
+        branch: str,
+        head_sha: str,
+        sealed_plan: MutationPlan,
+        operations: list[dict[str, Any]],
+        validation: dict[str, Any],
+        *,
+        chat_action: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         sealed = sealed_plan.to_spec()
         base_head = head_sha or _head_sha(workspace, self._git_env)
-        review = {
+        review: dict[str, Any] = {
             "title": "Review ledger change set",
             "owner": owner,
             "branch": branch,
             "base_head_sha": base_head,
-            "operations": [item.display_fields for item in prepared_items],
-            "validation": asdict(validation.validation),
+            "operations": operations,
+            "validation": validation,
             "target_files": sorted(
                 {
                     operation.target_file
-                    for item in prepared_items
-                    for operation in item.plan.operations
+                    for operation in sealed_plan.operations
                     if operation.target_file
                 }
                 | {sidecar_target_file(config)}
@@ -690,6 +731,10 @@ class PrivateLedgerRuntime:
             if invalid or not capture.diff:
                 return runtime_error("VALIDATION_FAILED", "could not prepare exact changes")
             review.update(diff=capture.diff, target_files=capture.paths)
+        display: dict[str, Any] = {"kind": "change_set_preview", "review": review}
+        if chat_action:
+            display.update(summary=review["title"], diff=review["diff"])
+        continuation = chat_action or {}
         action_payload = asdict(
             PendingActionService.create_pending_action(
                 action_type="change_set",
@@ -705,8 +750,11 @@ class PrivateLedgerRuntime:
                         "base_head_sha": base_head,
                     },
                 },
-                display={"kind": "change_set_preview", "review": review},
-                validation=asdict(validation.validation),
+                display=display,
+                validation=validation,
+                continue_after_approval=continuation.get("continue_after_approval", False),
+                continuation_reason=continuation.get("continuation_reason", ""),
+                next_intent_summary=continuation.get("next_intent_summary", ""),
             )
         )
         if self._standalone:
