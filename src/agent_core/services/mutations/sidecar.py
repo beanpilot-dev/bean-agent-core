@@ -14,13 +14,15 @@ from .persistence import SidecarSnapshot
 
 
 def _require_sidecar_path(
-    workspace: str, rel_path: str, ledger_config: LedgerConfig | None
+    workspace: str, rel_path: str, ledger_config: LedgerConfig | None, *, guide: bool = False
 ) -> str:
     """Return a sidecar path only when no symlink can redirect the write."""
     config = _cfg(ledger_config)
     normalized = PurePosixPath(rel_path).as_posix().strip("/")
     if not is_sidecar_path(normalized, config):
         raise ValueError("Sidecar mutation path must stay inside sidecar_write_dir")
+    if guide != (normalized == f"{config.sidecar_write_dir}/LEDGER.md"):
+        raise ValueError("Ledger memory and ledger transaction targets must be disjoint")
     workspace_root = Path(workspace).resolve()
     write_root = workspace_root.joinpath(*PurePosixPath(config.sidecar_write_dir).parts)
     candidate = workspace_root.joinpath(*PurePosixPath(normalized).parts)
@@ -42,6 +44,7 @@ def _require_sidecar_path(
 
 def ensure_sidecar(workspace: str, ledger_config: LedgerConfig | None = None) -> str:
     config = _cfg(ledger_config)
+    assert config.sidecar_main_path is not None  # Derived by LedgerConfig.__post_init__.
     target = sidecar_target_file(config)
     target_path = _repo_path(workspace, target)
     os.makedirs(os.path.dirname(target_path), exist_ok=True)
@@ -89,6 +92,7 @@ def open_directive(
 ) -> str:
     config = _cfg(ledger_config)
     ensure_sidecar(workspace, config)
+    assert config.sidecar_main_path is not None
     main_path = _repo_path(workspace, config.sidecar_main_path)
     with open(main_path) as handle:
         original = handle.read()
@@ -226,6 +230,7 @@ class FilesystemSidecarMutationStore:
         config: LedgerConfig | None = None,
     ) -> str:
         config = _cfg(config)
+        assert config.sidecar_main_path is not None
         _require_sidecar_path(workspace, config.sidecar_main_path, config)
         _require_sidecar_path(workspace, sidecar_target_file(config), config)
         return append(workspace, text, config)
@@ -238,6 +243,7 @@ class FilesystemSidecarMutationStore:
         config: LedgerConfig | None = None,
     ) -> str:
         config = _cfg(config)
+        assert config.sidecar_main_path is not None
         _require_sidecar_path(workspace, config.sidecar_main_path, config)
         _require_sidecar_path(workspace, sidecar_target_file(config), config)
         return open_directive(workspace, account_name, directive_text, config)

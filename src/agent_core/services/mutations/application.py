@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 from ..approvals.contracts import PendingActionService, verify_approval_proof
 from ..beancount import LedgerServiceError
+from ..ledger_guide import hosted_chat_binding
 from ..timing import stage_timer
 from ..types import (
     ApplyReceipt,
@@ -54,6 +55,8 @@ class PendingActionApplicationService:
         whitelist: list[str] | None = None,
         ledger_config: LedgerConfig | None = None,
         approval_proof: ApprovalProof | dict[str, object] | None = None,
+        *,
+        owner: str | None = None,
     ):
         with stage_timer("proposal_integrity"):
             integrity = PendingActionService.verify_pending_action(action)
@@ -71,6 +74,14 @@ class PendingActionApplicationService:
                 pending_action_id=pending_action_id,
                 error="Pending action execution spec is invalid.",
             )
+        if "guide_binding" in spec:
+            current = hosted_chat_binding(workspace, owner, repo_url, ledger_config)
+            if not current or spec["guide_binding"] != current:
+                return InvariantViolation(
+                    invariant="MUTATION_PRECONDITION_FAILED",
+                    severity="HARD",
+                    remediation="The ledger changed. Prepare and review a new action.",
+                )
         raw_plan = spec.get("mutation_plan")
         if not isinstance(raw_plan, dict):
             return IntegrityFailed(

@@ -535,7 +535,8 @@ class CachedWorkspaceManager:
 
     @staticmethod
     def _cache_key(user_id: str, repo_url: str, branch: str | None = None) -> str:
-        raw = f"{user_id}:{repo_url}:{branch or 'default'}"
+        # An explicit branch named "default" differs from the remote's HEAD.
+        raw = json.dumps([user_id, repo_url, branch], separators=(",", ":"))
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
     def _cache_path(self, key: str) -> str:

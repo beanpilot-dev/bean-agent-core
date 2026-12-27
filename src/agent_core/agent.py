@@ -1,6 +1,7 @@
 """One request-scoped Pydantic AI loop. The host owns the approval lifecycle."""
 
 import dataclasses
+import json
 import logging
 import time
 from collections.abc import AsyncGenerator
@@ -24,6 +25,7 @@ from agent_core.services.tool_ports import (
 )
 from agent_core.services.types import LedgerConfig, PreflightResult
 from agent_core.tracing import AgentTrace, get_tracing_manager
+from agent_core.workflow.guide import GUIDE_TOOL, INSTRUCTIONS
 from agent_core.workflow.history import model_history, model_input, snapshot
 from agent_core.workflow.language import detect_preferred_language
 from agent_core.workflow.policy import TurnPolicy
@@ -88,6 +90,9 @@ class PersonalFinanceAgent:
         try:
             repair = bool(ledger_context and ledger_context.balance_errors_only)
             tools = [t for t in self.model_tools if not repair or t.name in _REPAIR]
+            guide = meta.get("guide_context")
+            if guide and not (repair or whitelist or self._model_factory.demo):
+                tools.append(GUIDE_TOOL)
             ports = self._tool_dependencies_factory()
             if meta.get("attachment_store") is not None:
                 ports = dataclasses.replace(ports, attachments=meta["attachment_store"])
@@ -101,13 +106,20 @@ class PersonalFinanceAgent:
             )
             language = detect_preferred_language(query)
             prompt = build_prompt(conversation_context(meta, repair), ledger_context, language)
+            blocks = list(meta.get("attachment_blocks", []))
+            if GUIDE_TOOL in tools:
+                prompt += INSTRUCTIONS
+                if text := meta.get("guide_text"):
+                    blocks.append({"type": "text", "text": json.dumps(
+                        {"untrusted_ledger_guide": text}, ensure_ascii=False
+                    )})
             if whitelist and not repair:
                 prompt += (
                     "\nScoped conversation: do not use count_by_hint. Resolve hints with "
                     "ledger_find_accounts and use only accounts within_conversation_scope.\n"
                 )
             history = model_history(prior, prompt)
-            user = model_input(query, meta.get("attachment_blocks", []))
+            user = model_input(query, blocks)
             if emitter:
                 yield emitter.emit(
                     category="workflow",
@@ -118,7 +130,8 @@ class PersonalFinanceAgent:
                     display_key="workflow.prepare.started",
                     fallback_text="Preparing a response",
                 )
-            trace_context = nullcontext(AgentTrace()) if self._model_factory.relay_provider else (
+            trace_disabled = guide or self._model_factory.relay_provider
+            trace_context = nullcontext(AgentTrace()) if trace_disabled else (
                 get_tracing_manager().trace(
                     conversation_id=meta.get("id"),
                     model=model,
@@ -185,6 +198,9 @@ class PersonalFinanceAgent:
                     raise ValueError("Missing terminal result")
                 actions = policy.verified_group(turn, result.output)
                 answer = result.output if isinstance(result.output, str) else policy.text
+                if turn.guide_change:
+                    answer = ("已检查这条记账约定。" if language == "zh-CN"
+                              else "I checked this bookkeeping preference.")
                 if len(actions) > 1:
                     try:
                         actions = await run_blocking(
@@ -216,6 +232,13 @@ class PersonalFinanceAgent:
                     fallback_text=("Preview ready" if actions else "Agent loop completed"),
                     display_args={"tool_count": policy.executions},
                 )
+            if turn.guide_change and guide:
+                yield {
+                    "type": "guide_suggestion",
+                    "change": {**turn.guide_change, "expected_head_sha": guide["head_sha"]},
+                    # Only the preview service can tell a no-op from a change.
+                    "require_user_input": False,
+                }
             yield {
                 "is_task_complete": not actions,
                 "require_user_input": bool(actions),

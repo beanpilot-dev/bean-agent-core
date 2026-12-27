@@ -97,6 +97,7 @@ class RequestWorkspaceLifecycle:
         workspace_path: str | None = None,
         read_recent: bool = False,
         publish: bool = False,
+        fresh_default: bool = False,
         admitted_at: float | None = None,
     ) -> Iterator[PreparedWorkspace]:
         """Yield an isolated copy of the latest cached repository state."""
@@ -113,15 +114,22 @@ class RequestWorkspaceLifecycle:
                 if active_path is None:
                     active_path = self._workspace_factory(prefix)
                 with stage_timer("workspace_acquisition"):
-                    self._cache_manager.acquire_and_copy(
-                        user_id,
-                        repo_url,
-                        token,
-                        active_path,
-                        branch,
-                        read_recent=read_recent,
-                        admitted_at=admitted_at,
-                    )
+                    if fresh_default:
+                        # Pulling a cached clone follows its original upstream even
+                        # after the remote points HEAD to another branch.
+                        if branch is not None or read_recent:
+                            raise ValueError("Expected the current default branch")
+                        self._git_service.clone(active_path, repo_url, token)
+                    else:
+                        self._cache_manager.acquire_and_copy(
+                            user_id,
+                            repo_url,
+                            token,
+                            active_path,
+                            branch,
+                            read_recent=read_recent,
+                            admitted_at=admitted_at,
+                        )
             except CacheLockTimeoutError as error:
                 raise WorkspaceCacheBusyError(str(error)) from error
             except GitServiceError as error:

@@ -22,10 +22,12 @@ class StandaloneReview:
         *,
         approved: str = "",
         publisher: RepositoryPublisher | None = None,
+        deleted_path: str | None = None,
     ):
         self._env = git_env
         self._approved = approved
         self._publisher = publisher
+        self._deleted_path = deleted_path
         self.diff = ""
         self.paths: list[str] = []
 
@@ -73,6 +75,12 @@ class StandaloneReview:
             git("read-tree", "HEAD")
             git("add", "--all", "--", *paths)
             for path in paths:
+                if path == self._deleted_path:
+                    if os.path.lexists(os.path.join(workspace, path)) or git(
+                        "ls-files", "-z", "--", path
+                    ):
+                        raise RuntimeProtocolError("VALIDATION_FAILED", "deletion mismatch")
+                    continue
                 if git("hash-object", "--no-filters", "--", path) != git(
                     "rev-parse", "--verify", ":" + path
                 ):

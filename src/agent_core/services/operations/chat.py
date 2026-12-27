@@ -7,6 +7,7 @@ from contextlib import aclosing
 from typing import Any, AsyncGenerator
 
 from ..activity import ActivityEmitter
+from ..ledger_guide import bind_hosted_preview, hosted_chat_binding
 from ..types import LedgerConfig
 from .blocking import run_blocking
 from .lifecycle import (
@@ -121,7 +122,10 @@ class ChatOperationHandler:
                 user_id=user_id,
                 prefix="bean_workspace_",
                 branch=self._branch,
-                read_recent=self._branch is None,
+                fresh_default=self._branch is None
+                and bool((conversation_meta or {}).get("guide_context")),
+                read_recent=self._branch is None
+                and not (conversation_meta or {}).get("guide_context"),
                 preflight_mode=PreflightMode.NONE,
                 ledger_config=ledger_config,
                 workspace_path=workspace_path,
@@ -164,6 +168,38 @@ class ChatOperationHandler:
                     yield _validation(emitter, "completed", "Ledger setup passed validation")
 
                 conversation_meta = conversation_meta or {}
+                guide_binding = None
+                if guide := conversation_meta.get("guide_context"):
+                    from ...workflow.guide import resolve_guide
+
+                    try:
+                        if preflight.status != "CLEAN" or conversation_meta.get(
+                            "account_whitelist"
+                        ):
+                            raise ValueError("Scoped or repair mode")
+                        text = await run_blocking(
+                            resolve_guide, prepared.path, ledger_config, guide,
+                            getattr(self._lifecycle._git_service, "local_git_env", None),
+                        )
+                        if self._seal_preview and guide["branch"] != self._branch:
+                            raise ValueError("Guide branch changed")
+                        if not self._seal_preview:
+                            guide_binding = await run_blocking(
+                                hosted_chat_binding,
+                                prepared.path, user_id, repo_url, ledger_config,
+                            )
+                            if not guide_binding or (
+                                guide_binding["base_head_sha"] != guide["head_sha"]
+                                or guide_binding["branch"] != guide["branch"]
+                            ):
+                                raise ValueError("Guide revision changed")
+                    except Exception:
+                        yield {
+                            "type": "fatal", "code": "MODEL_GUIDE_CONFLICT",
+                            "message": "Ledger memory changed. Refresh before sending.",
+                        }
+                        return
+                    conversation_meta = {**conversation_meta, "guide_text": text}
                 last_requires_user_input = False
                 pending_history_snapshot: dict[str, Any] | None = None
                 yield _processing(run_id, "working", "Working on your request")
@@ -193,6 +229,9 @@ class ChatOperationHandler:
                             action = await run_blocking(
                                 self._seal_preview, prepared.path, user_id, chunk["pending_action"]
                             )
+                            chunk = {**chunk, "pending_action": action}
+                        elif guide_binding and chunk.get("type") == "approval_required":
+                            action = bind_hosted_preview(chunk["pending_action"], guide_binding)
                             chunk = {**chunk, "pending_action": action}
                         if chunk.get("require_user_input"):
                             last_requires_user_input = True

@@ -88,7 +88,7 @@ async def test_bound_chat_requires_opt_in_and_matching_binding(origin, monkeypat
     async with deployment(monkeypatch) as client:
         assert (await client.get("/agent/v1/capabilities")).status_code == 401
         capabilities = await client.get("/agent/v1/capabilities", headers=AUTH)
-        assert capabilities.json() == {"version": 1, "standalone": True}
+        assert capabilities.json() == {"version": 1, "standalone": True, "ledger_guide": 1}
         assert (await client.post("/agent/chat", json=TURN)).status_code == 404
         binding = (await client.post(
             PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"}
@@ -183,6 +183,7 @@ async def test_hosted_relay_uses_explicit_target(monkeypatch, bare_ledger_repo, 
         info = await client.get("/agent/v1/capabilities", headers=AUTH)
         assert info.json() == {
             "version": 0, "standalone": False, "builtin_domain": "unwanted.invalid",
+            "ledger_guide": 1,
         }
         assert (await client.post("/agent/v1/chat", headers=AUTH, json={})).status_code == 404
     observed, sent = collect(monkeypatch, lambda *_: {"content": "Ready"})
@@ -190,6 +191,7 @@ async def test_hosted_relay_uses_explicit_target(monkeypatch, bare_ledger_repo, 
         info = await client.get("/agent/v1/capabilities", headers=AUTH)
         assert info.json() == {
             "version": 1, "standalone": False, "builtin_domain": "unwanted.invalid",
+            "ledger_guide": 1,
         }
         chat = {
             **TURN, "conversation": {"id": "test-chat"},
@@ -265,3 +267,134 @@ async def test_builtin_clients_pin_recipient():
         async with factory.open("gpt-4o-mini", "fixture-key", title=title) as model:
             assert model.provider is not None
             assert not model.provider.client._client.follow_redirects
+
+
+async def test_chat_guide_is_snapshot_bound_and_transient(origin, monkeypatch, tmp_path, caplog):
+    import hashlib
+
+    from agent_core.tests.test_ledger_guide import MARKER, commit_guide
+
+    seed = tmp_path / "seed"
+    marker = "guide-only-reference"
+    raw = f"{MARKER}\n- {marker}\n".encode()
+    head = commit_guide(seed, raw)
+    _git(seed, "push", "origin", "HEAD:" + BRANCH)
+    digest = hashlib.sha256(raw).hexdigest()
+    change = {"action": "add", "after": "Synthetic lasting rule"}
+    _, sent = collect(monkeypatch, lambda *_: calls(("prepare_guide_change", change)))
+    async with deployment(monkeypatch) as client:
+        binding = (await client.post(
+            PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"}
+        )).json()["binding"]
+        chat = {**TURN, "conversation": {"id": "test-chat"}, "binding": binding}
+        for stale_head, stale_digest in [(head, "0" * 64), ("1" * 40, digest)]:
+            response = await client.post("/agent/v1/chat", headers=AUTH, json={
+                **chat,
+                "guide_context": {"branch": BRANCH, "head_sha": stale_head, "digest": stale_digest},
+            })
+            assert any(row.get("code") == "MODEL_GUIDE_CONFLICT" for row in events(response))
+            assert not sent
+        for consent in [False, True]:
+            response = await client.post("/agent/v1/chat", headers=AUTH, json={
+                **chat,
+                "guide_context": {
+                    "branch": BRANCH, "head_sha": head, **({"digest": digest} if consent else {}),
+                },
+            })
+            assert (marker in json.dumps(sent[-1]["messages"])) == consent
+            assert marker not in response.text + caplog.text
+            result = events(response)
+            [item] = [row for row in result if row.get("type") == "guide_suggestion"]
+            assert item["change"] == {**change, "expected_head_sha": head}
+            assert result[-1]["type"] == "history_snapshot"
+            assert change["after"] not in json.dumps(result[-1])
+            assert _git(origin, "rev-parse", BRANCH) == head
+
+
+@pytest.mark.parametrize("advance", [False, True, "default_branch"])
+async def test_hosted_transaction_bound_to_guide_snapshot(
+    monkeypatch, bare_ledger_repo, tmp_path, advance,
+):
+    import hashlib
+
+    from agent_core.services.approvals.contracts import PendingActionService, digest_payload
+    from agent_core.tests.test_ledger_guide import MARKER, commit_guide
+
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "agent_core.services.workspace.CachedWorkspaceManager.CACHE_ROOT", str(tmp_path / "cache")
+    )
+    monkeypatch.setenv("AGENT_MODE", "local")
+    monkeypatch.setenv("LOCAL_REPO_URL", str(bare_ledger_repo))
+    seed = tmp_path / "seed"
+    raw = f"{MARKER}\n- Synthetic preference\n".encode()
+    head = commit_guide(seed, raw)
+    _git(seed, "push", "origin", "HEAD")
+    transaction = '2026-06-15 * "Test"\n  Expenses:Food:Dining  10 CNY\n  Assets:Cash  -10 CNY\n'
+    _, sent = collect(monkeypatch, lambda *_: calls((
+        "ledger_import_transactions",
+        {"transactions_text": transaction, "commit_message": "synthetic"},
+    )))
+    target = {
+        "user_id": TURN["user_id"], "repo": {"url": "local", "token": "ignored"},
+        "ledger": {"entry_path": "data/main.beancount", "sidecar_write_dir": "data/agent_inc"},
+    }
+    chat = {
+        **TURN, **target, "conversation": {"id": "test-chat"},
+        "guide_context": {
+            "branch": _git(seed, "branch", "--show-current"),
+            "head_sha": head, "digest": hashlib.sha256(raw).hexdigest(),
+        },
+    }
+    async with deployment(monkeypatch) as client:
+        stale = {**chat["guide_context"], "branch": "other-branch"}
+        conflict = await client.post("/agent/v1/chat", headers=AUTH, json={
+            **chat, "guide_context": stale,
+        })
+        assert any(e.get("code") == "MODEL_GUIDE_CONFLICT" for e in events(conflict))
+        assert not sent
+        result = events(await client.post("/agent/v1/chat", headers=AUTH, json=chat))
+        [action] = [e["pending_action"] for e in result if e.get("type") == "approval_required"]
+        assert PendingActionService.verify_pending_action(action) is None
+        assert "Synthetic preference" not in json.dumps(action)
+        binding = action["execution_spec"]["guide_binding"]
+        assert binding["base_head_sha"] == head
+        assert binding["owner"] == target["user_id"]
+        assert binding["branch"] == _git(seed, "branch", "--show-current")
+        assert binding["source_digest"] == hashlib.sha256(b"local").hexdigest()
+        assert binding["ledger"]["entry_path"] == target["ledger"]["entry_path"]
+        apply = {
+            **target, "opaque_payload": action, "pending_action_id": action["pending_action_id"],
+            "payload_digest": digest_payload(action), "integrity_digest": action["digest"],
+        }
+        for mismatch in [{"user_id": "someone"}, {"repo": {"url": "other", "token": "ignored"}}]:
+            rejected = await client.post("/agent/actions/apply", json={**apply, **mismatch})
+            assert rejected.status_code == 409
+            assert rejected.json()["publication_outcome"] == "not_published"
+        if advance == "default_branch":
+            # Keep the old branch live at the exact same SHA. An ordinary
+            # cached git pull would still follow that branch.
+            from agent_core.services.workspace import CachedWorkspaceManager, LocalGitService
+
+            cache = CachedWorkspaceManager(LocalGitService(str(bare_ledger_repo)), 900)
+            try:
+                cache.acquire(target["user_id"], "local")
+            finally:
+                cache.close()
+            _git(bare_ledger_repo, "branch", "next", head)
+            _git(bare_ledger_repo, "symbolic-ref", "HEAD", "refs/heads/next")
+            updated = head
+        elif advance:
+            updated = commit_guide(seed, raw + b"- New preference\n")
+            _git(seed, "push", "origin", "HEAD")
+        response = await client.post("/agent/actions/apply", json=apply)
+        if advance:
+            assert response.status_code == 409
+            assert response.json()["error"]["code"] == "MUTATION_PRECONDITION_FAILED"
+            assert response.json()["publication_outcome"] == "not_published"
+            assert _git(bare_ledger_repo, "rev-parse", "HEAD") == updated
+            assert _git(bare_ledger_repo, "rev-parse", binding["branch"]) == updated
+        else:
+            assert response.status_code == 200
+            assert _git(bare_ledger_repo, "rev-parse", "HEAD^") == head
+        assert len(sent) == 1

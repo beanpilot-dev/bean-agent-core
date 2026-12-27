@@ -67,17 +67,18 @@ class PendingActionOperationHandler:
     ) -> dict:
         start_time = time.monotonic()
         try:
+            spec = pending_action.get("execution_spec")
             with self._lifecycle.open(
                 repo_url=repo_url,
                 token=token,
                 user_id=user_id,
                 prefix="bean_apply_",
                 publish=True,
+                fresh_default=isinstance(spec, dict) and "guide_binding" in spec,
                 preflight_mode=PreflightMode.VALIDATE,
                 ledger_config=ledger_config,
             ) as prepared:
                 preflight = prepared.preflight
-                spec = pending_action.get("execution_spec")
                 # Only an explicitly prepared checkpoint repair may start from a
                 # failed assertion. The application service still verifies the
                 # signed action, approval and complete replay before publication.
@@ -105,6 +106,7 @@ class PendingActionOperationHandler:
                     token,
                     ledger_config=ledger_config,
                     approval_proof=approval_proof,
+                    owner=user_id,
                 )
                 payload = {
                     "status": result.status,

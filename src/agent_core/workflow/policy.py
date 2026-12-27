@@ -50,7 +50,7 @@ class TurnPolicy(AbstractCapability[Turn]):
     async def wrap_model_request(
         self, ctx: RunContext[Turn], *, request_context: ModelRequestContext, handler
     ) -> ModelResponse:
-        if ctx.deps.actions or len(self.prepares) > 1:
+        if ctx.deps.actions or ctx.deps.guide_call or len(self.prepares) > 1:
             # A malformed batch must never become a smaller, apparently successful one.
             raise ValueError("Incomplete preparation")
         work = current_work.get()
@@ -87,7 +87,7 @@ class TurnPolicy(AbstractCapability[Turn]):
             if not key or key in self.seen or call.tool_name not in (ctx.deps.allowed_tools or ()):
                 raise ValueError("Unexpected tool call")
             self.seen.add(key)
-            if call.tool_name in _PREPARES:
+            if call.tool_name in _PREPARES or call.tool_name == "prepare_guide_change":
                 self.prepares[key] = call.tool_name
         return response
 
@@ -128,16 +128,17 @@ class TurnPolicy(AbstractCapability[Turn]):
         self, turn: Turn, output: str | DeferredToolRequests
     ) -> list[dict[str, Any]]:
         if isinstance(output, str):
-            if turn.actions or self.prepares or not output.strip():
+            if turn.actions or turn.guide_call or self.prepares or not output.strip():
                 raise ValueError("Missing approval or response")
             return []
         deferred = {call.tool_call_id: call.tool_name for call in output.approvals}
+        guide_ids = {turn.guide_call} if turn.guide_call else set()
         if (
             output.calls
             or not deferred
             or len(deferred) != len(output.approvals)
             or deferred != self.prepares
-            or deferred.keys() != turn.actions.keys()
+            or deferred.keys() != (turn.actions.keys() | guide_ids)
         ):
             raise ValueError("Incomplete approval group")
-        return [turn.actions[key] for key in self.prepares]
+        return [turn.actions[key] for key in self.prepares if key != turn.guide_call]

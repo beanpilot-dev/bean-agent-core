@@ -45,6 +45,22 @@ class _RuntimeCommand(BaseModel):
     sealed_action: dict[str, Any] | None = None
     expected_head_sha: str | None = Field(default=None, max_length=128)
 
+    @model_validator(mode="after")
+    def check_guide_request(self) -> "_RuntimeCommand":
+        operation = getattr(self, "operation", None)
+        if operation == "preflight":
+            if set(self.arguments) - {"include_guide"} or not isinstance(
+                self.arguments.get("include_guide", False), bool
+            ):
+                raise ValueError("Only a boolean include_guide is accepted")
+        if operation != "apply_sealed_plan" and (
+            self.sealed_action is not None or self.expected_head_sha is not None
+        ):
+            raise ValueError("Only approved apply accepts an action or expected head")
+        if operation == "apply_sealed_plan" and self.arguments:
+            raise ValueError("An approved apply takes no arguments")
+        return self
+
 
 LedgerOperation = Literal[
     "preflight",
@@ -53,6 +69,7 @@ LedgerOperation = Literal[
     "get_transaction",
     "run_report",
     "prepare_change_set",
+    "prepare_guide_change",
     "apply_sealed_plan",
 ]
 
@@ -89,9 +106,8 @@ class StandaloneExecuteRequest(_RuntimeCommand):
     def check_operation(self) -> "StandaloneExecuteRequest":
         if (self.operation == "identify_binding") != (self.binding is None):
             raise ValueError("A binding is required after identification")
-        if self.operation in {"identify_binding", "preflight", "apply_sealed_plan"}:
-            if self.arguments:
-                raise ValueError("This operation takes no arguments")
+        if self.operation == "identify_binding" and self.arguments:
+            raise ValueError("This operation takes no arguments")
         if self.operation == "apply_sealed_plan":
             if (
                 not self.expected_head_sha
@@ -106,8 +122,6 @@ class StandaloneExecuteRequest(_RuntimeCommand):
                 }
             ):
                 raise ValueError("An exact sealed action and expected head are required")
-        elif self.sealed_action is not None or self.expected_head_sha is not None:
-            raise ValueError("Only approved apply accepts an action or expected head")
         return self
 
 

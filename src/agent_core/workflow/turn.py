@@ -17,6 +17,8 @@ class Turn:
     query: str = field(default="", repr=False)
     adjustment_review_step: int | None = field(default=None, init=False)
     actions: dict[str, dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
+    guide_call: str | None = field(default=None, init=False)
+    guide_change: dict[str, str] | None = field(default=None, init=False, repr=False)
 
     def require_tool(self, name: str) -> None:
         if self.allowed_tools is not None and name not in self.allowed_tools:

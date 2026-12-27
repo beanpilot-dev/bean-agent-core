@@ -24,6 +24,7 @@ from typing import Any, get_args
 from ..context import agent_request_id
 from .approvals.contracts import PendingActionService, digest_payload
 from .beancount import Beancount
+from .ledger_guide import guide_review, prepare_guide, read_guide
 from .ledger_paths import sidecar_target_file
 from .mutations.applier import MutationApplier
 from .mutations.coordinator import MutationCoordinator
@@ -193,27 +194,38 @@ class PrivateLedgerRuntime:
                 user_id=request.user_id,
                 branch=branch,
                 prefix="bean_runtime_",
-                read_recent=self._standalone is None and request.operation != "preflight",
+                read_recent=(
+                    self._standalone is None
+                    and request.operation not in {"preflight", "prepare_guide_change"}
+                    and "expected_head_sha" not in request.arguments
+                ),
                 admitted_at=admitted_at,
                 preflight_mode=PreflightMode.VALIDATE,
                 ledger_config=config,
             ) as prepared:
                 head_sha = _head_sha(prepared.path, self._git_env)
                 preflight = prepared.preflight
-                if self._standalone and inspecting:
-                    if preflight is None or preflight.status != "CLEAN":
-                        return unavailable("LEDGER_INVALID", "ledger preflight did not pass")
-                    response: dict[str, Any] = {
-                        "status": "ok",
-                        "binding": self._standalone.binding.model_dump(),
-                        "preflight": {"status": "CLEAN"},
-                        "capabilities": list(get_args(LedgerOperation)),
-                    }
-                    if request.operation == "preflight":
-                        response.update(head_sha=head_sha, branch=branch, review_diff=True)
+                if inspecting:
+                    response: dict[str, Any] = self._status(preflight, head_sha, branch, config)
+                    if self._standalone:
+                        if response["status"] != "ok":
+                            return unavailable("LEDGER_INVALID", "ledger preflight did not pass")
+                        response = {
+                            "status": "ok",
+                            "binding": self._standalone.binding.model_dump(),
+                            "preflight": {"status": "CLEAN"},
+                            "capabilities": list(get_args(LedgerOperation)),
+                        }
+                        if request.operation == "identify_binding":
+                            return response
+                        response.update({"head_sha": head_sha, "branch": branch, "review_diff": True})
+                    if response["status"] == "ok":
+                        response["guide"] = read_guide(
+                            prepared.path, config, head_sha,
+                            include=request.arguments.get("include_guide", False),
+                            env=self._git_env,
+                        )
                     return response
-                if request.operation == "preflight":
-                    return self._status(preflight, head_sha, branch, config)
                 if preflight is None or preflight.status != "CLEAN":
                     return runtime_error(
                         "LEDGER_INVALID",
@@ -222,15 +234,25 @@ class PrivateLedgerRuntime:
                             "preflight": asdict(preflight) if preflight else {}
                         },
                     )
-                result = self._domain(
-                    request.operation,
-                    request.arguments,
-                    prepared.path,
-                    config,
-                    owner=request.user_id,
-                    branch=branch,
-                    head_sha=head_sha,
-                )
+                if request.operation in {"prepare_change_set", "prepare_guide_change"}:
+                    if request.operation == "prepare_guide_change" or "expected_head_sha" in request.arguments:
+                        expected = request.arguments.get("expected_head_sha")
+                        if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{40}", expected):
+                            raise RuntimeProtocolError("INVALID_ARGUMENTS", "expected_head_sha is invalid")
+                        if expected != head_sha:
+                            return runtime_error("CONCURRENT_REVISION", "read the current revision and prepare again")
+                if request.operation == "prepare_guide_change":
+                    result = self._prepare_guide(request, prepared.path, config, branch, head_sha)
+                else:
+                    result = self._domain(
+                        request.operation,
+                        request.arguments,
+                        prepared.path,
+                        config,
+                        owner=request.user_id,
+                        branch=branch,
+                        head_sha=head_sha,
+                    )
                 result["head_sha"] = head_sha
                 result["branch"] = branch
                 return result
@@ -340,6 +362,56 @@ class PrivateLedgerRuntime:
             self._seal_key, digest_payload(action).encode("ascii"), "sha256"
         ).hex()
 
+    def _prepare_guide(
+        self,
+        request: RuntimeExecuteRequest | StandaloneExecuteRequest,
+        workspace: str,
+        config: LedgerConfig,
+        branch: str,
+        head: str,
+    ) -> dict[str, Any]:
+        args = request.arguments.copy()
+        args.pop("expected_head_sha")
+        change = prepare_guide(workspace, config, head, args, self._git_env)
+        if change is None:
+            return {"status": "ok", "unchanged": True}
+        capture = guide_review(change, self._git_env)
+        change.apply(workspace, config, head, capture, self._git_env)
+        owner = request.user_id
+        binding: dict[str, Any] = {"owner": owner, "branch": branch, "base_head_sha": head}
+        if self._standalone:
+            binding["deployment"] = self._standalone.binding.model_dump()
+        else:
+            _, _, repo_url, _ = self._target(request)
+            binding.update(ledger=asdict(config), source_digest=hashlib.sha256(repo_url.encode()).hexdigest())
+        validation: dict[str, object] = {"status": "CLEAN"}
+        review = {
+            "title": "Review ledger memory",
+            "owner": owner,
+            "branch": branch,
+            "base_head_sha": head,
+            "guide": change.summary,
+            "operations": [{"kind": "guide_change"}],
+            "validation": validation,
+            "target_files": capture.paths,
+            "diff": capture.diff,
+        }
+        action = asdict(PendingActionService.create_pending_action(
+            action_type="guide_change",
+            execution_spec={"runtime_binding": binding, "mutation_plan": change.plan},
+            display={"kind": "guide_change_preview", "review": review},
+            validation=validation,
+        ))
+        # Both deployment modes use process-local approvals for memory.
+        action["runtime_seal"] = self._action_seal(action)
+        return {
+            "status": "approval_required",
+            "action": action,
+            "review": review,
+            "plan_digest": _canonical_digest(change.plan),
+            "base_head_sha": head,
+        }
+
     def _apply_sealed(
         self, request: RuntimeExecuteRequest | StandaloneExecuteRequest,
         branch: str, config: LedgerConfig,
@@ -377,7 +449,8 @@ class PrivateLedgerRuntime:
             )
         _, _, repo_url, token = self._target(request)
         action = canonical.copy()
-        seal = action.pop("runtime_seal", None) if self._standalone else None
+        guide = action.get("action_type") == "guide_change"
+        seal = action.pop("runtime_seal", None) if self._standalone or guide else None
         integrity = PendingActionService.verify_pending_action(action)
         if integrity is not None:
             raise RuntimeProtocolError(
@@ -406,25 +479,33 @@ class PrivateLedgerRuntime:
                 raise RuntimeProtocolError(
                     "PROPOSAL_BINDING_MISMATCH", "sealed action deployment changed"
                 )
+        elif (
+            "deployment" in binding
+            or binding.get("ledger") != asdict(config)
+            or (guide and binding.get("source_digest") != hashlib.sha256(repo_url.encode()).hexdigest())
+        ):
+            raise RuntimeProtocolError(
+                "PROPOSAL_BINDING_MISMATCH",
+                "sealed action ledger configuration does not match request",
+            )
+        if self._standalone or guide:
             if not isinstance(seal, str) or not hmac.compare_digest(
                 seal.encode(), self._action_seal(action).encode()
             ):
                 raise RuntimeProtocolError(
                     "PROPOSAL_INTEGRITY_FAILED", "sealed action is invalid or expired"
                 )
-        elif "deployment" in binding or binding.get("ledger") != asdict(config):
-            raise RuntimeProtocolError(
-                "PROPOSAL_BINDING_MISMATCH",
-                "sealed action ledger configuration does not match request",
-            )
-        try:
-            plan = MutationPlan.from_spec(execution_spec["mutation_plan"])
-            if self._standalone and not plan.preconditions:
-                raise ValueError("Missing sealed write set")
-        except (TypeError, ValueError) as exc:
-            raise RuntimeProtocolError(
-                "INVALID_SEALED_ACTION", "sealed mutation plan is invalid"
-            ) from exc
+        spec = execution_spec["mutation_plan"]
+        plan = None
+        if not guide:
+            try:
+                plan = MutationPlan.from_spec(spec)
+                if self._standalone and not plan.preconditions:
+                    raise ValueError("Missing sealed write set")
+            except (TypeError, ValueError) as exc:
+                raise RuntimeProtocolError(
+                    "INVALID_SEALED_ACTION", "sealed mutation plan is invalid"
+                ) from exc
         with self._lifecycle.open(
             repo_url=repo_url,
             token=token,
@@ -445,27 +526,39 @@ class PrivateLedgerRuntime:
             if prepared.preflight is None or prepared.preflight.status != "CLEAN":
                 return runtime_error("LEDGER_INVALID", "ledger preflight did not pass")
             publisher = self._lifecycle._git_service
-            if self._standalone:
-                approved = action.get("display", {}).get("review", {}).get("diff")
-                if not isinstance(approved, str) or not approved:
-                    raise RuntimeProtocolError("PROPOSAL_INTEGRITY_FAILED", "review is missing")
-                publisher = StandaloneReview(
-                    self._standalone.local_git_env, approved=approved, publisher=publisher
+            approved = action.get("display", {}).get("review", {}).get("diff")
+            if (self._standalone or guide) and (not isinstance(approved, str) or not approved):
+                raise RuntimeProtocolError("PROPOSAL_INTEGRITY_FAILED", "review is missing")
+            if guide:
+                command = {k: spec[k] for k in ("action", "before", "after") if k in spec}
+                change = prepare_guide(prepared.path, config, current_head, command, self._git_env)
+                if change is None or change.plan != spec:
+                    raise RuntimeProtocolError("PROPOSAL_INTEGRITY_FAILED", "guide write set changed")
+                review = guide_review(change, self._git_env, approved=approved, publisher=publisher)
+                publication = change.apply(
+                    prepared.path, config, current_head, review, self._git_env, repo_url, token
                 )
-            touched, publication, validation_error = MutationExecutor().apply_and_publish(
-                prepared.path,
-                plan,
-                repo_url,
-                publisher,
-                token,
-                config,
-            )
-            if validation_error:
-                return runtime_error("LEDGER_INVALID", "approved mutation failed final validation")
+                touched = (change.target,)
+            else:
+                assert plan is not None
+                if self._standalone:
+                    publisher = StandaloneReview(
+                        self._standalone.local_git_env, approved=approved, publisher=publisher
+                    )
+                touched, publication, validation_error = MutationExecutor().apply_and_publish(
+                    prepared.path,
+                    plan,
+                    repo_url,
+                    publisher,
+                    token,
+                    config,
+                )
+                if validation_error:
+                    return runtime_error("LEDGER_INVALID", "approved mutation failed final validation")
             if not publication.get("ok") or str(publication.get("push") or "").startswith(
                 "PUSH_FAILED"
             ):
-                if self._standalone:
+                if self._standalone or guide:
                     code = publication.get("failure_code")
                     if code == "LOCAL_COMMIT_FAILED":
                         return runtime_error(code, "local commit failed", retryable=False)
@@ -482,7 +575,7 @@ class PrivateLedgerRuntime:
                 return runtime_error(
                     "PUBLICATION_UNCONFIRMED",
                     "publication did not return a commit receipt",
-                    retryable=self._standalone is None,
+                    retryable=self._standalone is None and not guide,
                 )
             return {
                 "status": "ok",
@@ -561,7 +654,7 @@ class PrivateLedgerRuntime:
     ) -> dict[str, Any]:
         # Standalone review displays the file diff. Use fixed Git metadata so
         # an assistant cannot publish unreviewed content outside that diff.
-        allowed = {"operations", "whitelist"}
+        allowed = {"operations", "whitelist", "expected_head_sha"}
         if self._standalone is None:
             allowed.add("commit_message")
         argument_keys(arguments, allowed)

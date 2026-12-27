@@ -194,3 +194,20 @@ def test_candidate_allocation_failure_releases_capacity(tmp_path, bare_ledger_re
         manager._background_capacity.release()
     finally:
         manager.close()
+
+
+def test_named_default_branch_cannot_reuse_implicit_default_cache(
+    tmp_path, bare_ledger_repo, monkeypatch,
+):
+    from agent_core.tests.test_standalone_runtime import _git
+
+    _git(bare_ledger_repo, "branch", "default", "HEAD")
+    manager = manager_for(tmp_path, bare_ledger_repo, monkeypatch)
+    try:
+        implicit = manager.acquire("owner", "ignored")
+        named = manager.acquire("owner", "ignored", branch="default")
+        assert implicit != named
+        assert _git(named, "branch", "--show-current") == "default"
+        assert _git(implicit, "branch", "--show-current") != "default"
+    finally:
+        manager.close()

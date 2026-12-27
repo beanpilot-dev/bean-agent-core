@@ -442,7 +442,17 @@ class RelayTitleRequest(BaseModel):
         return self
 
 
+class ChatGuide(BaseModel):
+    """Only private, recipient-bound chat may request a transient guide."""
+
+    model_config = ConfigDict(extra="forbid")
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    branch: str = Field(min_length=1, max_length=1024)
+    digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
 class RelayChatRequest(RelayTitleRequest):
+    guide_context: ChatGuide | None = None
     agent_run_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
     conversation: ChatConversationMeta
     messages: list[dict[str, Any]] = Field(default_factory=list)
@@ -510,6 +520,7 @@ class ConversationTitleRequest(BaseModel):
 
 class BoundChatRequest(ChatRequest):
     builtin_domain: str
+    guide_context: ChatGuide | None = None
 
 
 class BoundTitleRequest(ConversationTitleRequest):
@@ -648,7 +659,9 @@ if _relay or (not _standalone and not _demo):
     async def private_capabilities(request: Request):
         if error := _private_auth(request):
             return error
-        result: dict[str, Any] = {"version": int(bool(_relay)), "standalone": _standalone}
+        result: dict[str, Any] = {
+            "version": int(bool(_relay)), "standalone": _standalone, "ledger_guide": 1,
+        }
         if not _standalone:
             result["builtin_domain"] = _builtin_domain(ModelFactory.from_environment())
         return result
@@ -819,6 +832,9 @@ def _stream_chat(req: ChatRequest | RelayChatRequest, factory: ModelFactory | No
                     "account_whitelist": req.conversation.account_whitelist,
                     "attachment_blocks": attachment_store.manifest_blocks(),
                     "attachment_store": attachment_store,
+                    **({"guide_context": req.guide_context.model_dump(exclude_none=True)}
+                       if isinstance(req, (BoundChatRequest, RelayChatRequest))
+                       and req.guide_context else {}),
                 },
                 messages=req.messages,
                 ledger_config=ledger_config,
