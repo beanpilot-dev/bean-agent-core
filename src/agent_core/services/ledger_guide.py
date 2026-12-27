@@ -172,23 +172,33 @@ def read_guide(
     include: bool = False,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Only explicit reads return the body. Never disclose unmarked notes."""
-    absent = {"version": 1, "state": "absent"}
+    """Explicit reads distinguish a free target from a read-only document."""
+    absent: dict[str, Any] = {"version": 1, "state": "absent"}
     try:
-        raw = _blob(workspace, _target(workspace, config), head_sha, env)
+        target = _target(workspace, config)
+        raw = _blob(workspace, target, head_sha, env)
         if raw is None:
+            if include:
+                path = Path(workspace, target)
+                absent["editable"] = path.parent.is_dir() and not path.exists()
             return absent
         text = _body(raw)
     except _GuideError as error:
-        if str(error) == "unmarked":
-            return absent
-        return {"version": 1, "state": "rejected", "reason": str(error)}
-    return {
+        unavailable = absent if str(error) == "unmarked" else {
+            "version": 1, "state": "rejected", "reason": str(error),
+        }
+        if include:
+            unavailable["editable"] = False
+        return unavailable
+    result: dict[str, Any] = {
         "version": 1,
         "state": "available",
         "digest": _digest(raw),
-        **({"text": text} if include else {}),
     }
+    if include:
+        result["text"] = text
+        result["editable"] = _rule_index(text.splitlines()) is not None
+    return result
 
 
 def _rule(value: object) -> bool:
@@ -219,6 +229,19 @@ def parse_change(arguments: dict[str, Any]) -> dict[str, str]:
     return dict(arguments)
 
 
+def _rule_index(body_lines: list[str]) -> dict[str, int] | None:
+    """Map unique bullets to their line in the full v1 document (marker at 0)."""
+    rules: dict[str, int] = {}
+    for index, line in enumerate(body_lines, 1):
+        content = line.rstrip("\r\n")
+        if not content or re.match(r"^#{1,6} .+", content):
+            continue
+        if not content.startswith("- ") or not _rule(content[2:]) or content[2:] in rules:
+            return None
+        rules[content[2:]] = index
+    return rules
+
+
 def _edit(raw: bytes | None, command: dict[str, str]) -> bytes | None:
     """Replace only an exact bullet and preserve other bytes and line endings."""
     action = command["action"]
@@ -228,14 +251,9 @@ def _edit(raw: bytes | None, command: dict[str, str]) -> bytes | None:
     text = raw.decode("utf-8") if raw is not None else f"{MARKER}\n# Ledger preferences\n\n"
     newline = "\r\n" if "\r\n" in text else "\n"
     lines: list[str] = list(text.splitlines(keepends=True))
-    rules: dict[str, int] = {}
-    for index, line in enumerate(lines[1:], 1):
-        content = line.rstrip("\r\n")
-        if not content or re.match(r"^#{1,6} .+", content):
-            continue
-        if not content.startswith("- ") or not _rule(content[2:]) or content[2:] in rules:
-            raise RuntimeProtocolError("GUIDE_CONFLICT", "ledger memory is ambiguous")
-        rules[content[2:]] = index
+    rules = _rule_index(lines[1:])
+    if rules is None:
+        raise RuntimeProtocolError("GUIDE_CONFLICT", "ledger memory is ambiguous")
 
     if action == "clear":
         return None
@@ -267,6 +285,19 @@ def _edit(raw: bytes | None, command: dict[str, str]) -> bytes | None:
         raise RuntimeProtocolError("INPUT_TOO_LARGE", "ledger memory exceeds size limit")
     _body(result)
     return result
+
+
+def is_guide_draft(text: str | None, command: dict[str, str]) -> bool:
+    """Check a parsed suggestion against the turn's body without any Git access.
+
+    Preparation repeats the edit on the actual blob, including its original
+    marker line ending, before sealing the exact bytes and size.
+    """
+    raw = None if text is None else f"{MARKER}\n{text}".encode()
+    try:
+        return _edit(raw, command) != raw
+    except (_GuideError, RuntimeProtocolError):
+        return False
 
 
 def _write(path: Path, raw: bytes | None) -> None:
@@ -384,7 +415,7 @@ def prepare_guide(
     try:
         target = _target(workspace, config)
         original = _blob(workspace, target, head, env)
-        if undo_parent is None:
+        if "undo_parent_sha" not in arguments:
             updated = _edit(original, command)
         else:
             # Only the immediate parent may be restored. Replaying the original

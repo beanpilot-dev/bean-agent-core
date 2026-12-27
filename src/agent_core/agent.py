@@ -14,6 +14,7 @@ from pydantic_ai.usage import UsageLimits
 
 from agent_core.provider import ChatModel, ModelFactory, ModelRelayError, ModelTimeoutError
 from agent_core.services.activity import ActivityEmitter
+from agent_core.services.ledger_guide import is_guide_draft
 from agent_core.services.mutations.batches import (
     IncompatibleChangeSetError,
     coordinate_prepared_actions,
@@ -25,8 +26,7 @@ from agent_core.services.tool_ports import (
 )
 from agent_core.services.types import LedgerConfig, PreflightResult
 from agent_core.tracing import AgentTrace, get_tracing_manager
-from agent_core.workflow.guide import GUIDE_TOOL, INSTRUCTIONS
-from agent_core.workflow.guide_intent import allows_auto_save
+from agent_core.workflow.guide import GUIDE_CONTEXT, GUIDE_TOOL, INSTRUCTIONS
 from agent_core.workflow.history import model_history, model_input, snapshot
 from agent_core.workflow.language import detect_preferred_language
 from agent_core.workflow.policy import TurnPolicy
@@ -91,8 +91,11 @@ class PersonalFinanceAgent:
         try:
             repair = bool(ledger_context and ledger_context.balance_errors_only)
             tools = [t for t in self.model_tools if not repair or t.name in _REPAIR]
-            guide = meta.get("guide_context")
-            if guide and not (repair or whitelist or self._model_factory.demo):
+            guide = None if repair or whitelist or self._model_factory.demo else meta.get(
+                "guide_context"
+            )
+            blocks = list(meta.get("attachment_blocks", []))
+            if guide and meta.get("guide_editable") and not blocks:
                 tools.append(GUIDE_TOOL)
             ports = self._tool_dependencies_factory()
             if meta.get("attachment_store") is not None:
@@ -107,9 +110,9 @@ class PersonalFinanceAgent:
             )
             language = detect_preferred_language(query)
             prompt = build_prompt(conversation_context(meta, repair), ledger_context, language)
-            blocks = list(meta.get("attachment_blocks", []))
-            if GUIDE_TOOL in tools:
-                prompt += INSTRUCTIONS
+            if guide:
+                prompt += GUIDE_CONTEXT
+                prompt += INSTRUCTIONS if GUIDE_TOOL in tools else "\nThe guide is read-only.\n"
                 if text := meta.get("guide_text"):
                     blocks.append({"type": "text", "text": json.dumps(
                         {"untrusted_ledger_guide": text}, ensure_ascii=False
@@ -131,7 +134,7 @@ class PersonalFinanceAgent:
                     display_key="workflow.prepare.started",
                     fallback_text="Preparing a response",
                 )
-            trace_disabled = guide or self._model_factory.relay_provider
+            trace_disabled = meta.get("guide_context") or self._model_factory.relay_provider
             trace_context = nullcontext(AgentTrace()) if trace_disabled else (
                 get_tracing_manager().trace(
                     conversation_id=meta.get("id"),
@@ -171,7 +174,12 @@ class PersonalFinanceAgent:
                             async for event in stream:
                                 if delta := _text_delta(event):
                                     visible = True
-                                    yield _text(delta)
+                                    # The same provider response may emit the draft
+                                    # both as prose and as a deferred tool call. Until
+                                    # the turn is resolved, only stream progress. The
+                                    # terminal event below carries the complete answer.
+                                    if GUIDE_TOOL not in tools:
+                                        yield _text(delta)
                                 elif emitter and isinstance(event, messages.FunctionToolCallEvent):
                                     state = "started" if event.args_valid else "failed"
                                     yield emitter.tool(event.part.tool_name, state)
@@ -199,9 +207,22 @@ class PersonalFinanceAgent:
                     raise ValueError("Missing terminal result")
                 actions = policy.verified_group(turn, result.output)
                 answer = result.output if isinstance(result.output, str) else policy.text
+                draft = None
                 if turn.guide_change:
-                    answer = ("已检查这条记账约定。" if language == "zh-CN"
-                              else "I checked this bookkeeping preference.")
+                    # Check all attempted calls, including rejected calls in earlier rounds.
+                    if (
+                        GUIDE_TOOL in tools
+                        and not turn.actions
+                        and policy.seen == {turn.guide_call}
+                        and is_guide_draft(meta.get("guide_text"), turn.guide_change)
+                    ):
+                        draft = turn.guide_change
+                        answer = ("已拟好建议，账本说明尚未更改。" if language == "zh-CN"
+                                  else "I drafted a suggestion. The guide is unchanged.")
+                    else:
+                        answer = ("账本说明未更改。如需更新，请单独说明要改的内容。"
+                                  if language == "zh-CN"
+                                  else "The guide is unchanged. Request any update separately.")
                 if len(actions) > 1:
                     try:
                         actions = await run_blocking(
@@ -233,18 +254,11 @@ class PersonalFinanceAgent:
                     fallback_text=("Preview ready" if actions else "Agent loop completed"),
                     display_args={"tool_count": policy.executions},
                 )
-            if turn.guide_change and guide:
+            if draft and guide:
                 yield {
                     "type": "guide_suggestion",
-                    "auto_save": (
-                        not meta.get("attachment_blocks")
-                        and not turn.actions
-                        and policy.seen == {turn.guide_call}
-                        and allows_auto_save(query, turn.guide_change, meta.get("guide_text"))
-                    ),
-                    "change": {**turn.guide_change, "expected_head_sha": guide["head_sha"]},
-                    # Only the preview service can tell a no-op from a change.
-                    "require_user_input": False,
+                    "draft_version": 1,
+                    "change": {**draft, "expected_head_sha": guide["head_sha"]},
                 }
             yield {
                 "is_task_complete": not actions,

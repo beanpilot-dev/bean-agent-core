@@ -177,7 +177,7 @@ class ChatOperationHandler:
                             "account_whitelist"
                         ):
                             raise ValueError("Scoped or repair mode")
-                        text = await run_blocking(
+                        text, editable = await run_blocking(
                             resolve_guide, prepared.path, ledger_config, guide,
                             getattr(self._lifecycle._git_service, "local_git_env", None),
                         )
@@ -199,7 +199,9 @@ class ChatOperationHandler:
                             "message": "Ledger memory changed. Refresh before sending.",
                         }
                         return
-                    conversation_meta = {**conversation_meta, "guide_text": text}
+                    conversation_meta = {
+                        **conversation_meta, "guide_text": text, "guide_editable": editable,
+                    }
                 last_requires_user_input = False
                 pending_history_snapshot: dict[str, Any] | None = None
                 yield _processing(run_id, "working", "Working on your request")

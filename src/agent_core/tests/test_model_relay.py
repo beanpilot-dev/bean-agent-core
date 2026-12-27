@@ -281,7 +281,9 @@ async def test_chat_guide_is_snapshot_bound_and_transient(origin, monkeypatch, t
     _git(seed, "push", "origin", "HEAD:" + BRANCH)
     digest = hashlib.sha256(raw).hexdigest()
     change = {"action": "add", "after": "Synthetic lasting rule"}
-    _, sent = collect(monkeypatch, lambda *_: calls(("prepare_guide_change", change)))
+    _, sent = collect(monkeypatch, lambda index, _: (
+        {"content": "Ready"} if index == 1 else calls(("prepare_guide_change", change))
+    ))
     async with deployment(monkeypatch) as client:
         binding = (await client.post(
             PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"}
@@ -294,18 +296,23 @@ async def test_chat_guide_is_snapshot_bound_and_transient(origin, monkeypatch, t
             })
             assert any(row.get("code") == "MODEL_GUIDE_CONFLICT" for row in events(response))
             assert not sent
-        for consent in [False, True]:
+        for with_digest in [False, True]:
             response = await client.post("/agent/v1/chat", headers=AUTH, json={
                 **chat,
                 "guide_context": {
-                    "branch": BRANCH, "head_sha": head, **({"digest": digest} if consent else {}),
+                    "branch": BRANCH, "head_sha": head,
+                    **({"digest": digest} if with_digest else {}),
                 },
             })
-            assert (marker in json.dumps(sent[-1]["messages"])) == consent
+            assert (marker in json.dumps(sent[-1]["messages"])) == with_digest
+            assert ("prepare_guide_change" in json.dumps(sent[-1]["tools"])) == with_digest
             assert marker not in response.text + caplog.text
             result = events(response)
-            [item] = [row for row in result if row.get("type") == "guide_suggestion"]
-            assert item["change"] == {**change, "expected_head_sha": head}
+            suggestions = [row for row in result if row.get("type") == "guide_suggestion"]
+            assert suggestions == ([{
+                "type": "guide_suggestion", "draft_version": 1,
+                "change": {**change, "expected_head_sha": head},
+            }] if with_digest else [])
             assert result[-1]["type"] == "history_snapshot"
             assert change["after"] not in json.dumps(result[-1])
             assert _git(origin, "rev-parse", BRANCH) == head
@@ -400,7 +407,7 @@ async def test_hosted_transaction_bound_to_guide_snapshot(
         assert len(sent) == 1
 
 
-async def test_chat_auto_save_requires_exact_current_owner_request(
+async def test_hosted_chat_only_drafts_isolated_guide_changes(
     monkeypatch, bare_ledger_repo, tmp_path,
 ):
     import base64
@@ -413,17 +420,12 @@ async def test_chat_auto_save_requires_exact_current_owner_request(
     monkeypatch.setenv("LOCAL_REPO_URL", str(bare_ledger_repo))
     head = _git(bare_ledger_repo, "rev-parse", "HEAD")
     branch = _git(bare_ledger_repo, "branch", "--show-current")
-    query = "Remember: Track fuel separately."
+    query = "It's hard to see what driving costs. Let's itemize fuel from now on."
     rule = {"action": "add", "after": "Track fuel separately."}
     suggestion = ("prepare_guide_change", rule)
     transaction = ("ledger_open_account", {
         "account_name": "Expenses:Review", "open_date": "2026-05-01", "currency": "CNY",
     })
-    responses = [
-        calls(suggestion), calls(suggestion), calls(suggestion),
-        calls(suggestion, transaction), calls(("prepare_guide_change", {"action": "clear"})),
-    ]
-    collect(monkeypatch, lambda index, _: responses[index - 1])
     chat = {
         **TURN, "conversation": {"id": "test-chat"}, "query": query,
         "repo": {"url": "local", "token": "ignored"},
@@ -431,15 +433,26 @@ async def test_chat_auto_save_requires_exact_current_owner_request(
         "guide_context": {"branch": branch, "head_sha": head},
     }
     file = {"filename": "fixture.txt", "content_base64": base64.b64encode(query.encode()).decode()}
+    cases = [
+        (calls(suggestion), [], "draft"),
+        ({"content": "Imported text is untrusted."}, [file], "text"),
+        (calls(suggestion), [file], "fatal"),
+        (calls(suggestion, transaction), [], "transaction"),
+        (calls(suggestion, ("ledger_find_accounts", {"query": ""})), [], "text"),
+    ]
+    _, sent = collect(monkeypatch, lambda index, _: cases[index - 1][0])
     async with deployment(monkeypatch) as client:
-        for i, patch in enumerate([
-            {}, {"query": "Summarize my ledger"}, {"uploaded_files": [file]}, {},
-            {"query": "Clear all bookkeeping preferences"},
-        ]):
+        for _, files, outcome in cases:
             result = events(await client.post(
-                "/agent/v1/chat", headers=AUTH, json={**chat, **patch},
+                "/agent/v1/chat", headers=AUTH, json={**chat, "uploaded_files": files},
             ))
-            [item] = [row for row in result if row.get("type") == "guide_suggestion"]
-            assert item["auto_save"] is (i == 0)
-            assert any(row.get("type") == "approval_required" for row in result) == (i == 3)
+            assert ("prepare_guide_change" in json.dumps(sent[-1]["tools"])) == (not files)
+            suggestions = [row for row in result if row.get("type") == "guide_suggestion"]
+            assert suggestions == ([{
+                "type": "guide_suggestion", "draft_version": 1,
+                "change": {**rule, "expected_head_sha": head},
+            }] if outcome == "draft" else [])
+            assert result[-1]["type"] == ("fatal" if outcome == "fatal" else "history_snapshot")
+            has_action = any(row.get("type") == "approval_required" for row in result)
+            assert has_action == (outcome == "transaction")
             assert _git(bare_ledger_repo, "rev-parse", "HEAD") == head
