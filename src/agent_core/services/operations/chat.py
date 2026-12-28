@@ -135,6 +135,7 @@ class ChatOperationHandler:
                 read_recent=self._branch is None
                 and not (conversation_meta or {}).get("guide_context"),
                 preflight_mode=PreflightMode.NONE,
+                reuse_read=True,
                 ledger_config=ledger_config,
                 workspace_path=workspace_path,
             ) as prepared:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from beancount.core import data
@@ -14,7 +13,7 @@ from beancount.core.inventory import Inventory
 from beancount.ops.balance import get_balance_tolerance
 
 from ..beancount import _ParsedLedger
-from ..bql import QueryFailure, query_rows
+from ..bql import QueryFailure
 from ..runtime_protocol import RuntimeProtocolError
 from .catalog import Inventory as InventoryRead
 from .source import account_in_scope
@@ -22,42 +21,8 @@ from .source import account_in_scope
 MAX_IMPACTS = 100
 
 
-def _relative(root: Path, name: str) -> str:
-    path = Path(name)
-    if path.is_absolute() and path.is_relative_to(root) and ".." not in path.parts:
-        return str(path.relative_to(root))
-    return "<generated>"
-
-
-def _query_entry(root: Path, entry: data.Directive) -> data.Directive:
-    """Remove host paths before BQL can project, slice or transform them."""
-
-    def clean(meta):
-        if not meta:
-            return meta
-        return {**meta, "filename": _relative(root, str(meta.get("filename", "")))}
-
-    entry = entry._replace(meta=clean(entry.meta))
-    if isinstance(entry, data.Transaction):
-        return entry._replace(postings=[p._replace(meta=clean(p.meta)) for p in entry.postings])
-    if isinstance(entry, data.Document):
-        return entry._replace(filename=_relative(root, entry.filename))
-    return entry
-
-
-def query(parsed: _ParsedLedger, workspace: str, bql: str) -> dict[str, Any]:
-    if parsed.errors and not parsed.balance_errors_only:
-        raise RuntimeProtocolError("LEDGER_INVALID", "Candidate is unavailable for BQL")
-    root = Path(workspace).resolve()
-    entries = [_query_entry(root, entry) for entry in parsed.entries]
-    options = {
-        **parsed.options,
-        "filename": "<ledger>",
-        "include": [],
-        "documents": [],
-        "pythonpath": [],
-    }
-    rows, error = query_rows(entries, options, bql)
+def query(parsed: _ParsedLedger, bql: str) -> dict[str, Any]:
+    rows, error = parsed.query(bql)
     if error:
         if error == "Invalid BQL column names":
             raise RuntimeProtocolError(
@@ -103,7 +68,10 @@ def inventory(parsed: _ParsedLedger, args: InventoryRead) -> dict[str, Any]:
         raise RuntimeProtocolError("UNKNOWN_ACCOUNT", "Resolve an exact account first")
     positions: dict[str, Inventory] = defaultdict(Inventory)
     units: dict[str, Decimal] = defaultdict(Decimal)
-    for txn in parsed.entries:
+    # A subtree can contain overlapping postings in the same transaction.
+    # Preserve native addition order in that case, including rounding.
+    rows = parsed.entries if args.descendants else parsed.account_transactions(args.account)
+    for txn in rows:
         if not isinstance(txn, data.Transaction):
             continue
         if args.before and txn.date.isoformat() >= args.before:

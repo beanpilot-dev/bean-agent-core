@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from beancount.core import data, getters
 from beancount.parser import lexer, parser
 
-from ..beancount import Beancount
+from ..beancount import Beancount, _ParsedLedger
 from ..ledger_paths import is_managed_ledger_path
 from ..mutations.facts import SemanticFact
 from ..mutations.sidecar import _require_sidecar_path
@@ -116,19 +116,17 @@ def _spans(source: str) -> dict[int, int]:
     return spans
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Authored:
     path: str
     start: int
     end: int
     text: str
-    entry: data.Directive
+    kind: str
+    day: str
+    names: tuple[str, ...]
     booked: data.Directive | None
-    editable: bool
-
-    @property
-    def kind(self) -> str:
-        return type(self.entry).__name__.lower()
+    editable: bool = False
 
     @property
     def revision(self) -> str:
@@ -142,7 +140,7 @@ class Authored:
         return {
             "ref": self.ref,
             "kind": self.kind,
-            "date": self.entry.date.isoformat(),
+            "date": self.day,
             "editable": self.editable,
             "summary": self.text.partition("\n")[0][:240],
         }
@@ -153,7 +151,7 @@ class Authored:
             "revision": self.revision,
             "directive": self.text,
             "source": {"path": self.path, "start": self.start, "end": self.end},
-            "accounts": accounts(self.entry),
+            "accounts": list(self.names),
         }
         if isinstance(self.booked, data.Transaction):
             postings = []
@@ -167,11 +165,13 @@ class Authored:
 
 
 def included_sources(workspace: str, config: LedgerConfig) -> list[Path]:
-    parsed = Beancount.parsed_ledger(workspace, config)
+    return _sources(workspace, Beancount.parsed_ledger(workspace, config))
+
+
+def _sources(workspace: str, parsed: _ParsedLedger) -> list[Path]:
     root = Path(workspace).resolve()
     sources = []
-    for name in sorted(set(parsed.options.get("include", []))):
-        path = Path(name)
+    for path in sorted(parsed.sources(workspace)):
         if (
             not path.is_relative_to(root)
             or path.resolve() != path
@@ -193,19 +193,17 @@ def read_facts(workspace: str, config: LedgerConfig) -> tuple[SemanticFact, ...]
     )
 
 
-class SourceIndex:
-    def __init__(self, workspace: str, config: LedgerConfig, scope: list[str] | None = None):
-        root = Path(workspace).resolve()
-        parsed = Beancount.parsed_ledger(workspace, config)
+class SourceTable:
+    """Immutable source facts independent of caller scope and management layout."""
+
+    def __init__(self, root: Path, parsed: _ParsedLedger, paths: list[Path]):
         booked = {
             (e.meta.get("filename"), e.meta.get("lineno"), type(e)): e for e in parsed.entries
         }
-        self.entries: dict[str, Authored] = {}
-        for path in included_sources(workspace, config):
+        self.by_ref: dict[str, Authored] = {}
+        for path in paths:
             relative = str(path.relative_to(root))
-            managed = is_managed_ledger_path(relative, config)
-            if managed:
-                _require_sidecar_path(workspace, relative, config)
+            native_path = str(Path(parsed.source_root, relative))
             source = path.read_bytes().decode("utf-8")
             lines = source.split("\n")
             lines = [line + "\n" for line in lines[:-1]] + lines[-1:]
@@ -228,46 +226,88 @@ class SourceIndex:
                     start,
                     end,
                     text,
-                    entry,
-                    booked.get((str(path), start, type(entry))),
-                    managed and len(text) <= MAX_DIRECTIVE and in_scope(entry, scope),
+                    type(entry).__name__.lower(),
+                    entry.date.isoformat(),
+                    tuple(accounts(entry)),
+                    booked.get((native_path, start, type(entry))),
                 )
-                self.entries[item.ref] = item
+                self.by_ref[item.ref] = item
+        self.newest = tuple(
+            sorted(
+                self.by_ref.values(), key=lambda row: (row.day, row.path, row.start), reverse=True
+            )
+        )
+
+
+class SourceIndex:
+    """Resolve permissions against this caller and the current checkout."""
+
+    def __init__(self, workspace: str, config: LedgerConfig, scope: list[str] | None = None):
+        root = Path(workspace).resolve()
+        parsed = Beancount.parsed_ledger(workspace, config)
+        paths = _sources(workspace, parsed)
+        self._scope = scope
+        self._workspace = workspace
+        self._config = config
+        self._managed: set[str] = set()
+        self._table = parsed.index(SourceTable, lambda: SourceTable(root, parsed, paths))
+
+    def _authorize(self, item: Authored) -> Authored:
+        if len(item.text) > MAX_DIRECTIVE:
+            return item
+        # All includes have already passed _sources. Check write eligibility
+        # only for files actually on this page and never across requests.
+        if item.path not in self._managed:
+            if not is_managed_ledger_path(item.path, self._config):
+                return item
+            self._managed.add(_require_sidecar_path(self._workspace, item.path, self._config))
+        scope = self._scope
+        if scope and (not item.names or not all(account_in_scope(n, scope) for n in item.names)):
+            return item
+        return replace(item, editable=True)
 
     def get(self, ref: str) -> Authored:
-        if ref not in self.entries:
+        item = self._table.by_ref.get(ref)
+        if item is None:
             raise RuntimeProtocolError(
                 "STALE_DIRECTIVE", "The source changed or is unavailable. Search again"
             )
-        return self.entries[ref]
+        return self._authorize(item)
 
     def search(self, filters: Directives) -> dict[str, Any]:
+        text = filters.text.casefold() if filters.text else None
+
         def matches(item: Authored) -> bool:
-            day = item.entry.date.isoformat()
             if filters.kind and filters.kind != item.kind:
                 return False
-            if (filters.date_from and day < filters.date_from) or (
-                filters.date_to and day > filters.date_to
+            if (filters.date_from and item.day < filters.date_from) or (
+                filters.date_to and item.day > filters.date_to
             ):
                 return False
             if filters.account and not any(
                 name == filters.account
                 or (filters.descendants and name.startswith(filters.account + ":"))
-                for name in accounts(item.entry)
+                for name in item.names
             ):
                 return False
-            return not filters.text or filters.text.casefold() in item.text.casefold()
+            return not text or text in item.text.casefold()
 
-        items = sorted(
-            filter(matches, self.entries.values()),
-            key=lambda item: (item.entry.date, item.path, item.start),
-            reverse=True,
-        )
-        page = items[filters.offset : filters.offset + filters.limit]
+        rows = self._table.newest
+        if not (filters.kind or filters.date_from or filters.date_to or filters.account or text):
+            page = list(rows[filters.offset : filters.offset + filters.limit])
+            total = len(rows)
+        else:
+            total = 0
+            page = []
+            for item in rows:
+                if matches(item):
+                    if total >= filters.offset and len(page) < filters.limit:
+                        page.append(item)
+                    total += 1
         return {
-            "rows": [item.summary() for item in page],
-            "total": len(items),
+            "rows": [self._authorize(item).summary() for item in page],
+            "total": total,
             "count": len(page),
             "offset": filters.offset,
-            "truncated": len(items) > filters.offset + len(page),
+            "truncated": total > filters.offset + len(page),
         }

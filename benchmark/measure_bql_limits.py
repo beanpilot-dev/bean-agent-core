@@ -13,7 +13,7 @@ from agent_core.workflow.read_results import bql_result
 
 class ResourceReport(logging.Handler):
     def emit(self, record):
-        self.elapsed, self.peak = record.args
+        self.elapsed, self.peak, self.hit, self.snapshot_bytes = record.args
 
 
 def main():
@@ -46,6 +46,8 @@ def main():
                         case=case,
                         status=output["status"],
                         worker_ms=report.elapsed,
+                        snapshot_hit=report.hit,
+                        snapshot_bytes=report.snapshot_bytes,
                         process_peak_rss_kib=report.peak,
                         visible_bytes=len(visible.encode()),
                     )

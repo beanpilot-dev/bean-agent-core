@@ -9,7 +9,7 @@ from pathlib import PurePosixPath
 from .beancount import Beancount, _cfg, _repo_path
 from .ledger_calendar import context_day
 from .ledger_paths import has_direct_include, loaded_sources_cover, sidecar_target_file
-from .preflight_context import build_ledger_context
+from .preflight_context import DayFacts, build_ledger_context
 from .types import LedgerConfig, PreflightResult
 
 logger = logging.getLogger(__name__)
@@ -35,7 +35,8 @@ def check_sidecar_include(workspace: str, ledger_config: LedgerConfig | None = N
 
 
 def preflight_report(
-    workspace: str, ledger_config: LedgerConfig | None = None, *, as_of: date | None = None
+    workspace: str, ledger_config: LedgerConfig | None = None, *, as_of: date | None = None,
+    include_context: bool = True,
 ) -> PreflightResult:
     """Validate exactly the snapshot that subsequent read and prepare tools see."""
     config = _cfg(ledger_config)
@@ -82,6 +83,17 @@ def preflight_report(
         and parsed.balance_errors_only
     )
     day = as_of or context_day()
+    status = PreflightResult(
+        status="CLEAN" if clean else "ERROR",
+        target=target,
+        ledger_meta={"as_of": day.isoformat()},
+        errors=output.strip() if not clean else None,
+        balance_errors_only=balance_errors_only,
+        validation_unchecked=unchecked,
+        timings_ms=timings,
+    )
+    if not include_context:
+        return status
     try:
         context = build_ledger_context(
             parsed.entries,
@@ -91,21 +103,18 @@ def preflight_report(
             raw_text=_read_target(workspace, target),
             bean_check_passed=clean and not unchecked,
             timings_ms=timings,
+            facts=(
+                parsed.index(DayFacts, DayFacts)
+                if clean and not unchecked and not parsed.errors
+                else None
+            ),
         )
     except Exception as error:
         logger.warning(
             "preflight optional context failed section=ledger_context error_type=%s",
             type(error).__name__,
         )
-        return PreflightResult(
-            status="CLEAN" if clean else "ERROR",
-            target=target,
-            ledger_meta={"as_of": day.isoformat()},
-            errors=output.strip() if not clean else None,
-            balance_errors_only=balance_errors_only,
-            validation_unchecked=unchecked,
-            timings_ms=timings,
-        )
+        return status
     return PreflightResult(
         status="CLEAN" if clean else "ERROR",
         target=target,

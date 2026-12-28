@@ -108,6 +108,12 @@ def enforce_plugin_policy(workspace: str, config: LedgerConfig | None = None) ->
                 )
             total_bytes += size
             text = path.read_text(encoding="utf-8", errors="strict")
+            # Both patterns require these exact case-sensitive keywords.
+            # Ordinary transaction shards can reject both in native string
+            # searches without allocating a line list or running two regexes
+            # per posting. Always validate size, encoding and paths above.
+            if "include" not in text and "plugin" not in text:
+                continue
             for line in text.splitlines():
                 if _PLUGIN_RE.match(line):
                     raise RepositoryPluginRejectedError(

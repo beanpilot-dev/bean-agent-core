@@ -176,7 +176,11 @@ class PrivateLedgerRuntime:
                     and "expected_head_sha" not in request.arguments
                 ),
                 admitted_at=admitted_at,
-                preflight_mode=PreflightMode.VALIDATE,
+                preflight_mode=PreflightMode.VALIDATE_ONLY,
+                reuse_read=request.operation in {
+                    "identify_binding", "preflight", "ledger_status", "ledger_accounts",
+                    "ledger_directives", "ledger_get_directive", "ledger_inventory", "ledger_query",
+                },
                 ledger_config=config,
             ) as prepared:
                 head_sha = _head_sha(prepared.path, self._git_env)

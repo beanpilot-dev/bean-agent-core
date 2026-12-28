@@ -30,6 +30,7 @@ class PreflightMode(str, Enum):
     NONE = "none"
     CHECK_SETUP = "check_setup"
     VALIDATE = "validate"
+    VALIDATE_ONLY = "validate_only"
 
 
 class RequestWorkspaceError(Exception):
@@ -98,13 +99,14 @@ class RequestWorkspaceLifecycle:
         ledger_config: LedgerConfig | None = None,
         workspace_path: str | None = None,
         read_recent: bool = False,
+        reuse_read: bool = False,
         publish: bool = False,
         fresh_default: bool = False,
         admitted_at: float | None = None,
     ) -> Iterator[PreparedWorkspace]:
         """Yield an isolated copy of the latest cached repository state."""
 
-        if publish and read_recent:
+        if publish and (read_recent or reuse_read):
             raise ValueError("Publication requires a fresh workspace")
 
         active_path = workspace_path
@@ -144,6 +146,12 @@ class RequestWorkspaceLifecycle:
                 enforce_plugin_policy(active_path, ledger_config)
             except RepositoryPluginRejectedError as error:
                 raise WorkspacePluginError(str(error)) from error
+
+            if reuse_read:
+                self._cache_manager.bind_read(
+                    active_path, user_id, repo_url, token, branch, github_repository_id,
+                    ledger_config or LedgerConfig(),
+                )
 
             yield self.preflight(
                 active_path,
@@ -206,6 +214,11 @@ class RequestWorkspaceLifecycle:
         try:
             if mode is PreflightMode.CHECK_SETUP:
                 setup_ready = PreflightService.check_setup(workspace_path, ledger_config)
+            elif mode is PreflightMode.VALIDATE_ONLY:
+                with stage_timer("preflight"):
+                    preflight = PreflightService.validate(
+                        workspace_path, ledger_config, as_of=as_of, include_context=False
+                    )
             elif mode is PreflightMode.VALIDATE:
                 with stage_timer("preflight"):
                     preflight = PreflightService.validate(

@@ -24,7 +24,9 @@ from threading import BoundedSemaphore
 from filelock import FileLock
 
 from .git_index import staged_files_match
+from .read_versions import ReadVersions
 from .timing import stage_timer
+from .types import LedgerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -571,8 +573,8 @@ class CachedWorkspaceManager:
     sibling .meta timestamp files for TTL eviction and .lock files for
     concurrent-request safety.
 
-    write operations (/chat):   acquire() + GitService.copy() to temp workspace
-    read-only operations:       acquire() — use the returned cache path directly
+    All consumers work on isolated copies. Read-only consumers can opt in to
+    reusing validation of identical inputs after the copy and policy check.
 
     Token is never persisted — passed fresh on every acquire() call.
     """
@@ -582,6 +584,7 @@ class CachedWorkspaceManager:
     def __init__(self, git_service: GitService, ttl_seconds: int, read_freshness_seconds: int = 0):
         self._git_service = git_service
         self._ttl_seconds = ttl_seconds
+        self._versions = ReadVersions(ttl_seconds)
         self._read_freshness_seconds = max(0, read_freshness_seconds)
         # One separate worker, no queued submissions: foreground ledger capacity stays available.
         self._background_capacity = BoundedSemaphore(1)
@@ -593,14 +596,33 @@ class CachedWorkspaceManager:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _identity(
+        user_id: str, repo_url: str, branch: str | None,
+        github_repository_id: str | None,
+    ) -> bytes:
+        # Keep the full identity for in-memory snapshots. Numeric IDs distinguish
+        # recreated repositories and explicit branches differ from remote HEAD.
+        raw = json.dumps([user_id, repo_url, branch, github_repository_id], separators=(",", ":"))
+        return hashlib.sha256(raw.encode()).digest()
+
+    def bind_read(
+        self, workspace: str, user_id: str, repo_url: str, token: str | None,
+        branch: str | None, github_repository_id: str | None, config: LedgerConfig,
+    ) -> None:
+        if isinstance(self._git_service, CloudGitService) and not (branch and github_repository_id):
+            return
+        origin = self._git_service.effective_repo_url(repo_url, token)
+        key = self._identity(user_id, origin, branch, github_repository_id)
+        self._versions.bind(workspace, key, branch, config)
+
+    @staticmethod
     def _cache_key(
         user_id: str, repo_url: str, branch: str | None = None,
         github_repository_id: str | None = None,
     ) -> str:
-        # An explicit branch named "default" differs from the remote's HEAD.
-        # A GitHub path may be reused by an entirely different repository.
-        raw = json.dumps([user_id, repo_url, branch, github_repository_id], separators=(",", ":"))
-        return hashlib.sha256(raw.encode()).hexdigest()[:16]
+        return CachedWorkspaceManager._identity(
+            user_id, repo_url, branch, github_repository_id
+        ).hex()[:16]
 
     def _cache_path(self, key: str) -> str:
         return f"{self.CACHE_ROOT}/{key}"
@@ -657,16 +679,17 @@ class CachedWorkspaceManager:
         self, user_id: str, repo_url: str, token: str | None = None, branch: str | None = None,
         *, github_repository_id: str | None = None,
     ) -> None:
-        key = self._cache_key(
-            user_id, self._git_service.effective_repo_url(repo_url, token),
-            branch, github_repository_id,
-        )
+        origin = self._git_service.effective_repo_url(repo_url, token)
+        identity = self._identity(user_id, origin, branch, github_repository_id)
+        self._versions.invalidate(identity)
+        key = identity.hex()[:16]
         os.makedirs(self.CACHE_ROOT, exist_ok=True)
         with FileLock(f"{self._cache_path(key)}.lock", timeout=30):
             self._save_state(key)
 
     def close(self) -> None:
         self._closed = True
+        self._versions.invalidate()
         self._background.shutdown(wait=True)
 
     def _schedule_refresh(

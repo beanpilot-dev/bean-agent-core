@@ -1,5 +1,6 @@
 """Isolated BeanQuery interpreter. Only the host writes to its private input pipe."""
 
+import copy
 import csv
 import gc
 import io
@@ -8,6 +9,7 @@ import pickle
 import resource
 import signal
 import sys
+from decimal import localcontext
 from typing import Any
 
 import beanquery
@@ -45,8 +47,9 @@ def evaluate(entries: tuple[Any, ...], options: dict[str, Any], bql: str) -> byt
     ):
         return b'{"error":"statement"}'
 
-    # Deserialization provides a fresh dcontext. Only one query is active per
-    # process. Clear the library's global one-row balance cache before reuse.
+    # Each execution gets a new connection, list, options and display context.
+    # The booked directives in this single-snapshot worker are read-only.
+    options = copy.deepcopy(options)
     connection = beanquery.connect("beancount:", entries=list(entries), errors=[], options=options)
     try:
         cursor = connection.execute(statement)
@@ -91,12 +94,30 @@ def main() -> None:
     csv.field_size_limit(MAX_BYTES)
     # Expiry terminates the process even while native code is running.
     signal.signal(signal.SIGPROF, signal.SIG_DFL)
-    while sys.stdin.buffer.read(1) == b"Q":
-        signal.setitimer(signal.ITIMER_PROF, CPU_SECONDS)
+    source = sys.stdin.buffer
+    if source.read(1) != b"S":
+        return
+    signal.setitimer(signal.ITIMER_PROF, CPU_SECONDS)
+    # Only Core writes this pipe from its own in-memory directives. No
+    # filesystem or client-supplied pickle is accepted. Keep the CPU timer
+    # running through load and the first result, including garbage collection.
+    gc.disable()
+    options, count = pickle.load(source)
+    entries = []
+    while len(entries) < count:
+        entries.extend(pickle.load(source))
+    snapshot = tuple(entries)
+    del entries
+    gc.freeze()
+    gc.enable()
+    first = True
+    while source.read(1) == b"Q":
+        if not first:
+            signal.setitimer(signal.ITIMER_PROF, CPU_SECONDS)
+        first = False
         try:
-            # The parent serializes its own in-memory directives and options.
-            # Never accept a pickle from disk, a ledger, or the client.
-            result = evaluate(*pickle.load(sys.stdin.buffer))
+            with localcontext():
+                result = evaluate(snapshot, options, pickle.load(source))
         except OutputLimitError:
             result = b'{"error":"limit"}'
         except MemoryError:

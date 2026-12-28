@@ -71,40 +71,34 @@ def inspect_account_close(
         return None
 
     inventory_totals: dict[str, Decimal] = {}
-    posting_facts: list[AccountPostingFact] = []
     future_postings: list[AccountPostingFact] = []
-    for entry in parsed.entries:
-        if entry.__class__.__name__ != "Transaction":
-            continue
-        entry_date = getattr(entry, "date", None)
-        if not isinstance(entry_date, date):
-            continue
-        for posting in getattr(entry, "postings", ()) or ():
-            if getattr(posting, "account", None) != account_name:
+    last_date: date | None = None
+    last_at_cutoff: date | None = None
+    for entry in parsed.account_transactions(account_name):
+        day = entry.date
+        if last_date is None or day > last_date:
+            last_date = day
+        if day <= close_date and (last_at_cutoff is None or day > last_at_cutoff):
+            last_at_cutoff = day
+        for posting in entry.postings:
+            if posting.account != account_name:
                 continue
-            source_path, source_line = _source_fact(workspace, posting)
-            fact = AccountPostingFact(entry_date.isoformat(), source_path, source_line)
-            posting_facts.append(fact)
-            if entry_date > close_date:
-                future_postings.append(fact)
+            if day > close_date:
+                # Only future legs need source evidence. Avoid materializing
+                # (and then parsing back) a dated record for every prior leg.
+                path, line = _source_fact(parsed.source_root or workspace, posting)
+                future_postings.append(AccountPostingFact(day.isoformat(), path, line))
                 continue
-            units = getattr(posting, "units", None)
-            currency = getattr(units, "currency", None)
-            number = getattr(units, "number", None)
+            currency = getattr(posting.units, "currency", None)
+            number = getattr(posting.units, "number", None)
             if not isinstance(currency, str):
                 continue
             try:
-                amount = Decimal(str(number))
+                amount = number if isinstance(number, Decimal) else Decimal(str(number))
             except (InvalidOperation, TypeError, ValueError):
                 continue
             inventory_totals[currency] = inventory_totals.get(currency, Decimal("0")) + amount
 
-    all_dates = [date.fromisoformat(fact.date) for fact in posting_facts]
-    cutoff_dates = [
-        date.fromisoformat(fact.date)
-        for fact in posting_facts
-        if date.fromisoformat(fact.date) <= close_date
-    ]
     inventory_positions = tuple(
         f"{format_decimal(amount)} {currency}"
         for currency, amount in sorted(inventory_totals.items())
@@ -117,9 +111,9 @@ def inspect_account_close(
         status=account.status,
         open_date=account.open_date.isoformat() if account.open_date else None,
         existing_close_date=account.close_date.isoformat() if account.close_date else None,
-        last_posting_date=max(all_dates).isoformat() if all_dates else None,
+        last_posting_date=last_date.isoformat() if last_date else None,
         last_posting_date_at_or_before_close=(
-            max(cutoff_dates).isoformat() if cutoff_dates else None
+            last_at_cutoff.isoformat() if last_at_cutoff else None
         ),
         future_postings=tuple(future_postings),
         inventory=inventory_positions,

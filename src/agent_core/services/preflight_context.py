@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import calendar
+import json
 import time
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
-from typing import Any, Iterable, Sequence
+from threading import Lock
+from typing import Any, Callable, Iterable, Sequence, TypeVar
 
 from beancount.core.account_types import DEFAULT_ACCOUNT_TYPES, AccountTypes
 
+from .beancount import decimal_context_key
 from .ledger_calendar import account_status
 
 MAX_CONTEXT_ACCOUNTS = 120
@@ -30,6 +33,8 @@ def _root(account: object) -> str | None:
 
 
 def _decimal(value: object) -> Decimal | None:
+    if isinstance(value, Decimal):
+        return value
     try:
         return Decimal(str(value))
     except (ArithmeticError, TypeError, ValueError):
@@ -73,8 +78,7 @@ def _group_accounts(
     accounts: set[str], roots: tuple[str, ...]
 ) -> tuple[dict[str, list[str]], bool, int]:
     grouped = {
-        root: sorted(account for account in accounts if _root(account) == root)
-        for root in roots
+        root: sorted(account for account in accounts if _root(account) == root) for root in roots
     }
     total = sum(len(values) for values in grouped.values())
     if total <= MAX_CONTEXT_ACCOUNTS:
@@ -109,7 +113,8 @@ def _active_accounts(entries: Iterable[object], as_of: date, known: set[str]) ->
         elif entry.__class__.__name__ == "Close":
             closed[account] = entry_date
     return {
-        name for name in known
+        name
+        for name in known
         if account_status(opened.get(name), closed.get(name), as_of) == "open"
     }
 
@@ -129,19 +134,20 @@ def _monthly_amounts(
     monthly: dict[str, dict[str, dict[str, Decimal]]] = defaultdict(
         lambda: {"income": defaultdict(Decimal), "expenses": defaultdict(Decimal)}
     )
+    start = _month_offset(as_of.year, as_of.month, -MAX_FLOW_MONTHS)
     for transaction in transactions:
         transaction_date = getattr(transaction, "date", None)
         if not isinstance(transaction_date, date) or transaction_date > as_of:
             continue
+        if (transaction_date.year, transaction_date.month) < start:
+            continue
         month = _month_name(transaction_date.year, transaction_date.month)
         for posting in getattr(transaction, "postings", ()) or ():
             root = _root(getattr(posting, "account", None))
+            if root not in (types.income, types.expenses) or types.count(root) != 1:
+                continue
             amount = _posting_amount(posting)
-            if (
-                root not in (types.income, types.expenses)
-                or types.count(root) != 1
-                or amount is None
-            ):
+            if amount is None:
                 continue
             commodity, number = amount
             key = "income" if root == types.income else "expenses"
@@ -158,8 +164,10 @@ def _amount_rows(values: dict[str, Decimal]) -> tuple[list[dict[str, str]], bool
         for commodity in sorted(values)
         if values[commodity] != 0
     ]
-    return rows[:MAX_FLOW_COMMODITY_ROWS], len(rows) > MAX_FLOW_COMMODITY_ROWS, max(
-        0, len(rows) - MAX_FLOW_COMMODITY_ROWS
+    return (
+        rows[:MAX_FLOW_COMMODITY_ROWS],
+        len(rows) > MAX_FLOW_COMMODITY_ROWS,
+        max(0, len(rows) - MAX_FLOW_COMMODITY_ROWS),
     )
 
 
@@ -214,8 +222,7 @@ def _ledger_metadata(
         if isinstance(getattr(transaction, "date", None), date)
     )
     account_counts = {
-        root: sum(1 for account in active if _root(account) == root)
-        for root in types
+        root: sum(1 for account in active if _root(account) == root) for root in types
     }
     commodities: set[str] = set()
     for transaction in transactions:
@@ -233,8 +240,7 @@ def _ledger_metadata(
     metadata: dict[str, Any] = {
         "as_of": as_of.isoformat(),
         "date_range": {},
-        "current_month_is_partial": as_of.day
-        < calendar.monthrange(as_of.year, as_of.month)[1],
+        "current_month_is_partial": as_of.day < calendar.monthrange(as_of.year, as_of.month)[1],
         "commodities": commodity_list[:MAX_COMMODITIES],
         "account_counts": account_counts,
         "account_types": types._asdict(),
@@ -262,13 +268,14 @@ def _balance_snapshot(
         for posting in getattr(transaction, "postings", ()) or ():
             account = getattr(posting, "account", None)
             root = _root(account)
-            amount = _posting_amount(posting)
             if (
                 not isinstance(account, str)
                 or root not in (types.assets, types.liabilities, types.equity)
                 or types.count(root) != 1
-                or amount is None
             ):
+                continue
+            amount = _posting_amount(posting)
+            if amount is None:
                 continue
             commodity, number = amount
             positions[account][commodity] += number
@@ -368,8 +375,6 @@ def _recent_ledger_text(
 
 
 def _context_size(context: dict[str, Any]) -> int:
-    import json
-
     return len(json.dumps(context, ensure_ascii=False, separators=(",", ":")))
 
 
@@ -409,9 +414,7 @@ def _enforce_context_budget(context: dict[str, Any]) -> dict[str, Any]:
                 if omitted:
                     accounts[root] = values[:24]
                     context["accounts_truncated"] = True
-                    context["accounts_omitted"] = (
-                        context.get("accounts_omitted", 0) + omitted
-                    )
+                    context["accounts_omitted"] = context.get("accounts_omitted", 0) + omitted
     prompt_accounts = context.get("prompt_accounts")
     if isinstance(prompt_accounts, dict):
         for root in prompt_accounts:
@@ -484,21 +487,54 @@ def _enforce_context_budget(context: dict[str, Any]) -> dict[str, Any]:
             "scope": "nonzero_assets_liabilities_equity",
             "accounts": [],
             "complete": False,
-            "omitted_accounts": context.get("balance_snapshot", {}).get(
-                "omitted_accounts", 0
-            ),
+            "omitted_accounts": context.get("balance_snapshot", {}).get("omitted_accounts", 0),
         }
         context["prompt_accounts"] = {root: [] for root in context["prompt_accounts"]}
         context["accounts_scope"] = "income_expense"
         context["accounts_complete"] = False
         context["prompt_accounts_truncated"] = True
-        context["prompt_accounts_omitted"] = context.get(
-            "prompt_accounts_omitted", 0
-        )
+        context["prompt_accounts_omitted"] = context.get("prompt_accounts_omitted", 0)
         context["accounts_truncated"] = True
         if _context_size(context) > MAX_LEDGER_CONTEXT_CHARS:
             raise ValueError("Ledger context cannot be bounded")
     return context
+
+
+class DayFacts:
+    """One bounded value per parsed snapshot, isolated from prompt trimming."""
+
+    def __init__(self) -> None:
+        self._lock: Lock = Lock()
+        self._key: tuple[object, ...] | None = None
+        self._value: bytes = b""
+
+    def get(
+        self, day: date, types: AccountTypes, build: Callable[[], dict[str, Any]]
+    ) -> dict[str, Any]:
+        key = (day, types, decimal_context_key())
+        with self._lock:
+            if key == self._key:
+                return json.loads(self._value)
+            facts = build()
+            payload = json.dumps(facts, ensure_ascii=False, separators=(",", ":")).encode()
+            if len(payload) <= 2 * MAX_LEDGER_CONTEXT_CHARS:
+                self._key, self._value = key, payload
+            return facts
+
+
+_T = TypeVar("_T")
+
+
+class _Measure:
+    def __init__(self, timings_ms: dict[str, float] | None):
+        self.timings_ms: dict[str, float] | None = timings_ms
+
+    def __call__(self, name: str, callback: Callable[[], _T]) -> _T:
+        started = time.perf_counter()
+        value = callback()
+        if self.timings_ms is not None:
+            self.timings_ms[name] = round((time.perf_counter() - started) * 1000, 2)
+        return value
 
 
 def build_ledger_context(
@@ -510,14 +546,28 @@ def build_ledger_context(
     bean_check_passed: bool,
     account_types: AccountTypes = DEFAULT_ACCOUNT_TYPES,
     timings_ms: dict[str, float] | None = None,
+    facts: DayFacts | None = None,
 ) -> dict[str, Any]:
-    def timed(name: str, callback):
-        started = time.perf_counter()
-        value = callback()
-        if timings_ms is not None:
-            timings_ms[name] = round((time.perf_counter() - started) * 1000, 2)
-        return value
+    timed = _Measure(timings_ms)
 
+    def build() -> dict[str, Any]:
+        return _derive_day_facts(entries, as_of, account_types, bean_check_passed, timed)
+
+    context = facts.get(as_of, account_types, build) if facts and bean_check_passed else build()
+    context["target"] = target
+    context["recent_ledger_text"] = timed(
+        "recent_ledger_text", lambda: _recent_ledger_text(raw_text)
+    )
+    return _enforce_context_budget(context)
+
+
+def _derive_day_facts(
+    entries: Sequence[object],
+    as_of: date,
+    account_types: AccountTypes,
+    bean_check_passed: bool,
+    timed: _Measure,
+) -> dict[str, Any]:
     transactions = _transactions(entries)
     known_accounts = _entry_accounts(entries)
     active = _active_accounts(entries, as_of, known_accounts)
@@ -551,10 +601,9 @@ def build_ledger_context(
         balance_snapshot["complete"] = False
         flow_summary["complete"] = False
     recent_activity = timed("recent_context", lambda: _recent_activity(transactions, as_of))
-    recent_ledger_text = timed("recent_ledger_text", lambda: _recent_ledger_text(raw_text))
-    context = {
+    return {
         "status": "CLEAN" if bean_check_passed else "ERROR",
-        "target": target,
+        "target": "",
         "accounts": grouped,
         "prompt_accounts": prompt_accounts,
         "accounts_scope": "income_expense",
@@ -567,7 +616,6 @@ def build_ledger_context(
         "balance_snapshot": balance_snapshot,
         "flow_summary": flow_summary,
         "recent_activity": recent_activity,
-        "recent_ledger_text": recent_ledger_text,
+        "recent_ledger_text": {},
         "errors": None if bean_check_passed else "bean-check failed",
     }
-    return _enforce_context_budget(context)

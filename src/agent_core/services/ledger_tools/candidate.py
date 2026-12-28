@@ -58,7 +58,7 @@ def _edit(
     if not isinstance(edit, Delete):
         text = edit.directive.rstrip("\n")
         entry = parse_directive(text, root / path)
-        if previous and type(entry) is not type(previous.entry):
+        if previous and type(entry).__name__.lower() != previous.kind:
             raise RuntimeProtocolError("KIND_MISMATCH", "Replacements must retain directive kind")
         if not in_scope(entry, scope):
             raise RuntimeProtocolError("CONVERSATION_SCOPE", "Directive outside account scope")
@@ -219,7 +219,7 @@ def evaluate(
             if isinstance(args, Simulate):
                 result: dict[str, Any] = {"validation": validation, "impact": changes}
                 if args.bql and changes is not None:
-                    result["query"] = query(parsed, draft, args.bql)
+                    result["query"] = query(parsed, args.bql)
                 return result
             if not clean or changes is None:
                 raise RuntimeProtocolError(

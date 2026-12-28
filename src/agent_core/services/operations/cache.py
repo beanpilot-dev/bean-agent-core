@@ -77,7 +77,8 @@ class CacheWarmupOperationHandler:
                 read_recent=True,
                 admitted_at=admitted_at,
                 prefix="bean_warmup_",
-                preflight_mode=PreflightMode.VALIDATE,
+                preflight_mode=PreflightMode.VALIDATE_ONLY,
+                reuse_read=True,
                 ledger_config=ledger_config,
             ) as prepared:
                 preflight = prepared.preflight

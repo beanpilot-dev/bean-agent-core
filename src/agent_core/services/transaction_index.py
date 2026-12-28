@@ -16,11 +16,12 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from functools import cached_property
 from pathlib import PurePosixPath
 
 from beancount.core.data import Transaction
 
-from .beancount import Beancount, LedgerServiceError
+from .beancount import Beancount, LedgerServiceError, _ParsedLedger
 from .types import LedgerConfig
 
 _REFERENCE_PREFIX = "txn_v1_"
@@ -135,7 +136,7 @@ def _source_bytes(workspace: str, relative_path: str) -> bytes:
         return source.read()
 
 
-def _extract_directive(source: bytes, start_line: int) -> tuple[bytes, int, int]:
+def _extract_directive(lines: list[bytes], start_line: int) -> tuple[bytes, int, int]:
     """Extract one directive from its parser line without normalizing bytes.
 
     A directive starts at its parser-provided header line and continues through
@@ -144,7 +145,6 @@ def _extract_directive(source: bytes, start_line: int) -> tuple[bytes, int, int]
     inside a transaction, and multi-line postings while keeping adjacent
     directives separate.
     """
-    lines = source.splitlines(keepends=True)
     start = start_line - 1
     if start < 0 or start >= len(lines):
         raise LedgerServiceError("Transaction source location is unavailable")
@@ -215,23 +215,42 @@ def parse_transaction_ref(transaction_ref: str) -> dict[str, object] | None:
 class IndexedTransaction:
     """Facts retained for one parsed transaction, never its containing file."""
 
-    transaction_ref: str
     relative_path: str
     start_line: int
     end_line: int
     occurrence: int
     directive: str
-    revision_fingerprint: str
-    facts: dict[str, object]
-    directive_identity: str
+    entry: Transaction
     posting_cost_basis: tuple[dict[str, str] | None, ...] = ()
 
+    @property
+    def facts(self) -> dict[str, object]:
+        # Construct disposable dictionaries only for the requested page.
+        return _directive_facts(self.entry)
+
+    @cached_property
+    def directive_identity(self) -> str:
+        return hashlib.sha256(_canonical_json(self.facts).encode("utf-8")).hexdigest()
+
+    @cached_property
+    def transaction_ref(self) -> str:
+        return mint_transaction_ref(
+            _reference_payload(
+                self.relative_path, self.start_line, self.occurrence, self.directive_identity
+            )
+        )
+
+    @property
+    def revision_fingerprint(self) -> str:
+        return "sha256:" + hashlib.sha256(self.directive.encode("utf-8")).hexdigest()
+
     def summary(self) -> dict[str, object]:
+        facts = self.facts
         return {
             "transaction_ref": self.transaction_ref,
-            "date": self.facts["date"],
-            "payee": self.facts["payee"],
-            "narration": self.facts["narration"],
+            "date": facts["date"],
+            "payee": facts["payee"],
+            "narration": facts["narration"],
             "postings": [
                 {
                     "account": posting["account"],
@@ -239,16 +258,18 @@ class IndexedTransaction:
                         (posting.get("units") or {}).get(key, "") for key in ("number", "currency")
                     ).strip(),
                 }
-                for posting in self.facts["postings"]
+                for posting in facts["postings"]
             ],
         }
 
     def detail(self) -> dict[str, object]:
+        facts = self.facts
+        costs = self.posting_cost_basis
         postings = []
-        for index, posting in enumerate(self.facts["postings"]):
+        for index, posting in enumerate(facts["postings"]):
             detail = dict(posting)
-            if index < len(self.posting_cost_basis) and self.posting_cost_basis[index] is not None:
-                detail["cost_basis"] = dict(self.posting_cost_basis[index])
+            if index < len(costs) and costs[index] is not None:
+                detail["cost_basis"] = dict(costs[index])
             postings.append(detail)
         return {
             "transaction_ref": self.transaction_ref,
@@ -256,11 +277,11 @@ class IndexedTransaction:
             "source_path": self.relative_path,
             "source_start_line": self.start_line,
             "source_end_line": self.end_line,
-            "payee": self.facts["payee"],
-            "narration": self.facts["narration"],
-            "tags": self.facts["tags"],
-            "links": self.facts["links"],
-            "metadata": self.facts["metadata"],
+            "payee": facts["payee"],
+            "narration": facts["narration"],
+            "tags": facts["tags"],
+            "links": facts["links"],
+            "metadata": facts["metadata"],
             "postings": postings,
             "revision_fingerprint": self.revision_fingerprint,
         }
@@ -270,58 +291,53 @@ class TransactionIndex:
     """Build and resolve the current parser-backed transaction index."""
 
     def __init__(self, transactions: list[IndexedTransaction]) -> None:
-        self.transactions = transactions
-        self._by_ref: dict[str, list[IndexedTransaction]] = {}
-        for transaction in transactions:
-            self._by_ref.setdefault(transaction.transaction_ref, []).append(transaction)
+        self.transactions = tuple(transactions)
+        self._files: dict[str, list[IndexedTransaction]] = {}
+        self._irregular: set[str] = set()
+        for txn in transactions:
+            source = self._files.setdefault(txn.relative_path, [])
+            source.append(txn)
+            if txn.occurrence != len(source):
+                self._irregular.add(txn.relative_path)
 
     @classmethod
-    def build(
-        cls, workspace: str, ledger_config: LedgerConfig | None = None
-    ) -> "TransactionIndex":
+    def build(cls, workspace: str, ledger_config: LedgerConfig | None = None) -> "TransactionIndex":
         parsed = Beancount.parsed_ledger(workspace, ledger_config)
         if parsed.errors:
             raise LedgerServiceError("Ledger could not be parsed")
-        file_cache: dict[str, bytes] = {}
+        return parsed.index(cls, lambda: cls._build(workspace, parsed))
+
+    @classmethod
+    def _build(cls, workspace: str, parsed: _ParsedLedger) -> "TransactionIndex":
+        paths: dict[str, str | None] = {}
+        files: dict[str, list[bytes]] = {}
         occurrences: dict[str, int] = {}
-        transactions: list[IndexedTransaction] = []
+        transactions = []
         for entry in parsed.entries:
             if not isinstance(entry, Transaction):
                 continue
-            meta = getattr(entry, "meta", {})
-            relative_path = _normalize_source_path(workspace, meta.get("filename"))
-            start_line = meta.get("lineno")
-            if relative_path is None or not isinstance(start_line, int):
+            name, line = entry.meta.get("filename"), entry.meta.get("lineno")
+            if not isinstance(name, str) or not isinstance(line, int):
                 continue
-            if relative_path not in file_cache:
-                file_cache[relative_path] = _source_bytes(workspace, relative_path)
-            directive_bytes, source_start, source_end = _extract_directive(
-                file_cache[relative_path], start_line
-            )
-            facts = _directive_facts(entry)
-            semantic = _directive_facts(entry, include_metadata=True)
-            directive_identity = hashlib.sha256(
-                _canonical_json(semantic).encode("utf-8")
-            ).hexdigest()
-            occurrences[relative_path] = occurrences.get(relative_path, 0) + 1
-            occurrence = occurrences[relative_path]
-            payload = _reference_payload(
-                relative_path, source_start, occurrence, directive_identity
-            )
+            if name not in paths:
+                source = parsed.source_path(workspace, name)
+                paths[name] = _normalize_source_path(workspace, str(source))
+            relative = paths[name]
+            if relative is None:
+                continue
+            if relative not in files:
+                files[relative] = _source_bytes(workspace, relative).splitlines(keepends=True)
+            block, start, end = _extract_directive(files[relative], line)
+            occurrences[relative] = occurrences.get(relative, 0) + 1
             transactions.append(
                 IndexedTransaction(
-                    transaction_ref=mint_transaction_ref(payload),
-                    relative_path=relative_path,
-                    start_line=source_start,
-                    end_line=source_end,
-                    occurrence=occurrence,
-                    directive=directive_bytes.decode("utf-8"),
-                    revision_fingerprint="sha256:" + hashlib.sha256(directive_bytes).hexdigest(),
-                    facts=facts,
-                    directive_identity=directive_identity,
-                    posting_cost_basis=tuple(
-                        _posting_cost_basis(posting) for posting in entry.postings
-                    ),
+                    relative,
+                    start,
+                    end,
+                    occurrences[relative],
+                    block.decode("utf-8"),
+                    entry,
+                    tuple(_posting_cost_basis(p) for p in entry.postings),
                 )
             )
         return cls(transactions)
@@ -330,24 +346,31 @@ class TransactionIndex:
         payload = parse_transaction_ref(transaction_ref)
         if payload is None:
             return "MALFORMED_TRANSACTION_REF", None
-        matches = self._by_ref.get(transaction_ref, [])
-        if len(matches) > 1:
-            return "AMBIGUOUS_TRANSACTION_REF", None
-        if matches:
-            return "OK", matches[0]
-
-        path = payload["path"]
-        start_line = payload["start_line"]
+        path = str(payload["path"])
+        source = self._files.get(path, [])
         occurrence = payload["occurrence"]
-        identity = payload["directive_identity"]
-        if any(
-            transaction.relative_path == path
-            and (
-                transaction.occurrence == occurrence
-                or transaction.start_line == start_line
-                or transaction.directive_identity == identity
-            )
-            for transaction in self.transactions
+        if type(occurrence) is not int:
+            return "MALFORMED_TRANSACTION_REF", None
+        # An occurrence is one-based and unique within its source. Verify the
+        # exact minted reference. A positional hit alone never authorizes an edit.
+        if path in self._irregular:
+            # Manually assembled or filtered indexes need not be consecutive.
+            same = [t for t in source if t.occurrence == occurrence]
+            matches = [t for t in same if t.transaction_ref == transaction_ref]
+            if len(matches) > 1:
+                return "AMBIGUOUS_TRANSACTION_REF", None
+            if matches:
+                return "OK", matches[0]
+            if same:
+                return "STALE_TRANSACTION_REF", None
+        elif 1 <= occurrence <= len(source):
+            item = source[occurrence - 1]
+            if item.transaction_ref == transaction_ref:
+                return "OK", item
+            return "STALE_TRANSACTION_REF", None
+
+        if any(t.start_line == payload["start_line"] for t in source) or any(
+            t.directive_identity == payload["directive_identity"] for t in source
         ):
             return "STALE_TRANSACTION_REF", None
         return "TRANSACTION_NOT_FOUND", None
@@ -362,22 +385,23 @@ class TransactionIndex:
         account_pattern = re.compile(account) if account else None
         result: list[IndexedTransaction] = []
         for transaction in self.transactions:
-            transaction_date = date.fromisoformat(str(transaction.facts["date"]))
+            transaction_date = transaction.entry.date
             if date_from and transaction_date < date_from:
                 continue
             if date_to and transaction_date > date_to:
                 continue
-            narration = str(transaction.facts.get("narration") or "")
+            narration = transaction.entry.narration or ""
             if narration_contains and narration_contains not in narration:
                 continue
-            accounts = [str(posting["account"]) for posting in transaction.facts["postings"]]
-            if account_pattern and not any(account_pattern.search(value) for value in accounts):
+            if account_pattern and not any(
+                account_pattern.search(p.account) for p in transaction.entry.postings
+            ):
                 continue
             result.append(transaction)
         return sorted(
             result,
             key=lambda item: (
-                -date.fromisoformat(str(item.facts["date"])).toordinal(),
+                -item.entry.date.toordinal(),
                 item.relative_path,
                 item.start_line,
             ),

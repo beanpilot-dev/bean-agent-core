@@ -16,13 +16,15 @@ import os
 import subprocess
 import sys
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
-from pathlib import PurePosixPath
+from decimal import getcontext
+from functools import cached_property
+from pathlib import Path, PurePosixPath
 from threading import Lock
 from types import MappingProxyType
-from typing import Any
+from typing import Any, TypeVar, cast
 
 from beancount import loader
 from beancount.core import account as bean_account
@@ -32,7 +34,7 @@ from beancount.ops.balance import BalanceError
 from beancount.parser import printer
 from beancount.parser.options import get_account_types
 
-from .bql import query_rows
+from .bql import QuerySnapshot
 from .chat_metrics import ledger_parse
 from .types import DEFAULT_LEDGER_CONFIG, LedgerConfig
 
@@ -86,17 +88,72 @@ class ParsedLedgerAccount:
 
 _Fingerprint = tuple[tuple[str, int, int, int], ...]
 _Lifecycle = data.Open | data.Close
+_Index = TypeVar("_Index")
+
+
+@dataclass(frozen=True)
+class _AccountLookup:
+    accounts: tuple[ParsedLedgerAccount, ...]
+    positions: Mapping[str, tuple[int, ...]]
 
 
 @dataclass(frozen=True)
 class _ParsedLedger:
-    fingerprint: _Fingerprint
     entries: tuple[data.Directive, ...]
     errors: tuple[object, ...]
     error_output: str
-    account_index: tuple[ParsedLedgerAccount, ...]
-    account_directives: Mapping[str, tuple[_Lifecycle, ...]]
     options: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    source_root: str = field(default="", repr=False)
+    _indexes: dict[type, object] = field(default_factory=dict, compare=False, repr=False)
+    _index_lock: Lock = field(default_factory=Lock, compare=False, repr=False)
+
+    def index(self, kind: type[_Index], build: Callable[[], _Index]) -> _Index:
+        """Only permission-independent, snapshot-local, thread-safe facts belong here."""
+        with self._index_lock:
+            if kind not in self._indexes:
+                self._indexes[kind] = build()
+            return cast(_Index, self._indexes[kind])
+
+    @property
+    def _accounts(self) -> _AccountLookup:
+        return self.index(_AccountLookup, lambda: _build_account_index(self.entries))
+
+    @property
+    def account_index(self) -> tuple[ParsedLedgerAccount, ...]:
+        return self._accounts.accounts
+
+    def account_transactions(self, account: str) -> Iterator[data.Transaction]:
+        """Keep native ordering. A multi-leg transaction appears once per account."""
+        for position in self._accounts.positions.get(account, ()):
+            entry = self.entries[position]
+            assert isinstance(entry, data.Transaction)
+            yield entry
+
+    @cached_property
+    def account_directives(self) -> Mapping[str, tuple[_Lifecycle, ...]]:
+        directives: dict[str, list[_Lifecycle]] = defaultdict(list)
+        for entry in self.entries:
+            if isinstance(entry, (data.Open, data.Close)):
+                directives[entry.account].append(entry)
+        return MappingProxyType({k: tuple(v) for k, v in directives.items()})
+
+    def source_path(self, workspace: str, filename: str) -> Path:
+        """Map native provenance into the caller's copy without visiting an old checkout."""
+        source = Path(filename)
+        if not self.source_root or workspace == self.source_root:
+            return source
+        relative = source.relative_to(self.source_root)
+        if ".." in relative.parts:
+            raise LedgerServiceError("Invalid source location")
+        return Path(workspace).absolute() / relative
+
+    def sources(self, workspace: str) -> set[Path]:
+        return {self.source_path(workspace, name) for name in self.options.get("include", ())}
+
+    @cached_property
+    def queries(self) -> QuerySnapshot:
+        root = Path(self.source_root) if self.source_root else None
+        return QuerySnapshot(self.entries, self.options, root)
 
     @property
     def account_types(self) -> AccountTypes:
@@ -105,9 +162,9 @@ class _ParsedLedger:
     def query(self, bql: str) -> tuple[list[dict[str, str]], str | None]:
         if self.errors and not self.balance_errors_only:
             return [], "Ledger unavailable for queries"
-        return query_rows(self.entries, self.options, bql)
+        return self.queries.query(bql)
 
-    @property
+    @cached_property
     def balance_errors_only(self) -> bool:
         # BalanceError also covers invalid currencies and unknown accounts.
         # A failed checkpoint has exactly one error and one recorded difference.
@@ -119,13 +176,32 @@ class _ParsedLedger:
         )
 
 
+_Load = Callable[[], _ParsedLedger]
+_LoadVersion = Callable[[_Load], _ParsedLedger]
+
+
+def decimal_context_key() -> tuple[object, ...]:
+    """Arithmetic policy affects parsing, booking, balance checks and summaries.
+
+    Sticky flags record past operations and do not control future arithmetic.
+    """
+    ctx = getcontext()
+    return (
+        ctx.prec, ctx.rounding, ctx.Emin, ctx.Emax, ctx.clamp, ctx.capitals,
+        frozenset(ctx.traps.items()),
+    )
+
+
 @dataclass
 class _CacheEntry:
     lock: Lock = field(default_factory=Lock)
     snapshot: _ParsedLedger | None = None
+    fingerprint: _Fingerprint | None = None
+    arithmetic: tuple[object, ...] | None = None
+    initial_load: _LoadVersion | None = None
 
 
-def _parse_snapshot(main: str, fingerprint: _Fingerprint) -> _ParsedLedger:
+def _parse_snapshot(main: str, root: str) -> _ParsedLedger:
     """Load without reading, deleting or creating a disk cache in a repository.
 
     Beancount 3's public load_file uses a disk cache. Even disabling it via
@@ -140,21 +216,11 @@ def _parse_snapshot(main: str, fingerprint: _Fingerprint) -> _ParsedLedger:
         )
         output = io.StringIO()
         printer.print_errors(errors, file=output)
-        directives: dict[str, list[_Lifecycle]] = defaultdict(list)
-        for entry in entries:
-            if isinstance(entry, (data.Open, data.Close)):
-                directives[entry.account].append(entry)
         return _ParsedLedger(
-            fingerprint,
-            tuple(entries),
-            tuple(errors),
-            output.getvalue(),
-            _build_account_index(entries),
-            MappingProxyType({k: tuple(v) for k, v in directives.items()}),
-            MappingProxyType(options),
+            tuple(entries), tuple(errors), output.getvalue(), MappingProxyType(options), root
         )
     except Exception as exc:
-        return _ParsedLedger(fingerprint, (), (exc,), str(exc), (), MappingProxyType({}))
+        return _ParsedLedger((), (exc,), str(exc), source_root=root)
 
 
 _NATIVE_ACCOUNT_ROOTS = {"Assets", "Liabilities", "Equity", "Income", "Expenses"}
@@ -181,27 +247,30 @@ def _safe_display_name(meta: object) -> str | None:
     return normalized[:200] or None
 
 
-def _build_account_index(entries: Sequence[object]) -> tuple[ParsedLedgerAccount, ...]:
+def _build_account_index(entries: Sequence[object]) -> _AccountLookup:
     """Build account lifecycle facts from the parsed include graph only."""
     facts: dict[str, dict[str, Any]] = {}
+    positions: dict[str, list[int]] = defaultdict(list)
 
     def ensure(account: object) -> dict[str, Any] | None:
+        # Repeated postings overwhelmingly refer to an existing account.
+        # Avoid validating the same name and allocating default facts per leg.
+        if isinstance(account, str) and account in facts:
+            return facts[account]
         account_name = _native_account(account)
         if account_name is None:
             return None
-        return facts.setdefault(
-            account_name,
-            {
-                "open_dates": [],
-                "close_dates": [],
-                "currencies": set(),
-                "display_name": None,
-                "last_lifecycle": None,
-                "first_posting_date": None,
-            },
-        )
+        facts[account_name] = {
+            "open_dates": [],
+            "close_dates": [],
+            "currencies": set(),
+            "display_name": None,
+            "last_lifecycle": None,
+            "first_posting_date": None,
+        }
+        return facts[account_name]
 
-    for entry in entries:
+    for position, entry in enumerate(entries):
         entry_type = entry.__class__.__name__
         account_fact = ensure(getattr(entry, "account", None))
         if account_fact is not None:
@@ -228,6 +297,10 @@ def _build_account_index(entries: Sequence[object]) -> tuple[ParsedLedgerAccount
 
         for posting in getattr(entry, "postings", ()) or ():
             if (fact := ensure(getattr(posting, "account", None))) is not None:
+                if isinstance(entry, data.Transaction):
+                    rows = positions[posting.account]
+                    if not rows or rows[-1] != position:
+                        rows.append(position)
                 day = getattr(entry, "date", None)
                 first = fact["first_posting_date"]
                 if isinstance(day, date) and (first is None or day < first):
@@ -249,7 +322,9 @@ def _build_account_index(entries: Sequence[object]) -> tuple[ParsedLedgerAccount
                 first_posting_date=fact["first_posting_date"],
             )
         )
-    return tuple(indexed)
+    return _AccountLookup(
+        tuple(indexed), MappingProxyType({k: tuple(v) for k, v in positions.items()})
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +384,13 @@ class Beancount:
         return os.path.abspath(workspace), config.entry_path
 
     @staticmethod
+    def bind_initial_read(workspace: str, config: LedgerConfig, load: _LoadVersion) -> None:
+        """Only the first read of a new authorized checkout may reuse a version."""
+        key = Beancount._cache_key(workspace, config)
+        with Beancount._cache_lock:
+            Beancount._parsed_cache.setdefault(key, _CacheEntry(initial_load=load))
+
+    @staticmethod
     def _load_ledger(
         workspace: str, ledger_config: LedgerConfig | None = None
     ) -> _ParsedLedger:
@@ -319,9 +401,20 @@ class Beancount:
             slot = Beancount._parsed_cache.setdefault(key, _CacheEntry())
         with slot.lock:
             fingerprint = Beancount._workspace_fingerprint(workspace)
-            if slot.snapshot is None or slot.snapshot.fingerprint != fingerprint:
-                with ledger_parse():
-                    slot.snapshot = _parse_snapshot(_repo_path(*key), fingerprint)
+            arithmetic = decimal_context_key()
+            if (
+                slot.snapshot is None
+                or slot.fingerprint != fingerprint
+                or slot.arithmetic != arithmetic
+            ):
+                def load() -> _ParsedLedger:
+                    with ledger_parse():
+                        return _parse_snapshot(_repo_path(*key), key[0])
+
+                initial, slot.initial_load = slot.initial_load, None
+                slot.snapshot = initial(load) if initial else load()
+                slot.fingerprint = fingerprint
+                slot.arithmetic = arithmetic
             return slot.snapshot
 
     @staticmethod

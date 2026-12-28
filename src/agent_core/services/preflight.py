@@ -38,7 +38,8 @@ class PreflightService:
 
     @staticmethod
     def validate(
-        workspace: str, ledger_config: LedgerConfig | None = None, *, as_of: date | None = None
+        workspace: str, ledger_config: LedgerConfig | None = None, *, as_of: date | None = None,
+        include_context: bool = True,
     ) -> PreflightResult:
         """Run full preflight: sidecar check + bean-check + account listing.
 
@@ -46,11 +47,14 @@ class PreflightService:
         include is missing — this is a hard block, not a soft warning.
         """
         config = ledger_config or DEFAULT_LEDGER_CONFIG
-        if not check_sidecar_include(workspace, config):
+        report = preflight_report(
+            workspace, config, as_of=as_of, include_context=include_context
+        )
+        if report.status == "SETUP_REQUIRED":
             msg = f"Sidecar include directive is missing from {config.entry_path}."
             raise SetupRequiredError(msg)
 
-        return preflight_report(workspace, config, as_of=as_of)
+        return report
 
     @staticmethod
     def check_setup(workspace: str, ledger_config: LedgerConfig | None = None) -> bool:
@@ -72,7 +76,7 @@ class PreflightService:
         root = Path(workspace).resolve()
         for entry in parsed.entries:
             if isinstance(entry, data.Open):
-                path = Path(entry.meta["filename"]).resolve()
+                path = parsed.source_path(workspace, entry.meta["filename"]).resolve()
                 if path.is_relative_to(root):
                     lines_by_file[path].add(entry.meta["lineno"])
         directives: list[str] = []

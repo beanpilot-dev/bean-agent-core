@@ -75,9 +75,9 @@ def has_direct_include(content: str, directive: str, *, allow_glob: bool = False
 def loaded_sources_cover(workspace: str, parsed: _ParsedLedger, paths: Iterable[str]) -> bool:
     """Only Beancount's resolved graph proves which files it actually evaluated."""
     root = Path(workspace).resolve()
-    active = set(parsed.options.get("include", ()))
+    active = parsed.sources(workspace)
     for relative in paths:
         path = root / relative
-        if not path.is_relative_to(root) or str(path) not in active or path.resolve() != path:
+        if not path.is_relative_to(root) or path not in active or path.resolve() != path:
             return False
     return True

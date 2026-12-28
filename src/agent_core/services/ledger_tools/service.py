@@ -144,7 +144,7 @@ class LedgerSession:
         if isinstance(args, catalog.Inventory):
             return inventory(parsed, args)
         if isinstance(args, catalog.Query):
-            return query(parsed, workspace, args.bql)
+            return query(parsed, args.bql)
         if isinstance(args, (catalog.Prepare, catalog.Simulate)):
             return evaluate(workspace, config, self.scope, args)
         raise RuntimeProtocolError("UNSUPPORTED_OPERATION", "Unknown ledger tool")
