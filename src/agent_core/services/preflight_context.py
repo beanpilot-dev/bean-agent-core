@@ -9,7 +9,10 @@ from datetime import date
 from decimal import Decimal
 from typing import Any, Iterable, Sequence
 
-NATIVE_ACCOUNT_TYPES = ("Assets", "Liabilities", "Equity", "Income", "Expenses")
+from beancount.core.account_types import DEFAULT_ACCOUNT_TYPES, AccountTypes
+
+from .ledger_calendar import account_status
+
 MAX_CONTEXT_ACCOUNTS = 120
 MAX_BALANCE_ACCOUNTS = 50
 MAX_FLOW_MONTHS = 3
@@ -22,11 +25,8 @@ MAX_RECENT_LEDGER_TEXT_CHARS = 4_000
 MAX_LEDGER_CONTEXT_CHARS = 24_000
 
 
-def _account_type(account: object) -> str | None:
-    if not isinstance(account, str):
-        return None
-    root = account.split(":", 1)[0]
-    return root if root in NATIVE_ACCOUNT_TYPES else None
+def _root(account: object) -> str | None:
+    return account.partition(":")[0] if isinstance(account, str) else None
 
 
 def _decimal(value: object) -> Decimal | None:
@@ -60,25 +60,20 @@ def _entry_accounts(entries: Iterable[object]) -> set[str]:
     accounts: set[str] = set()
     for entry in entries:
         account = getattr(entry, "account", None)
-        if _account_type(account):
+        if isinstance(account, str):
             accounts.add(account)
         for posting in getattr(entry, "postings", ()) or ():
             posting_account = getattr(posting, "account", None)
-            if _account_type(posting_account):
+            if isinstance(posting_account, str):
                 accounts.add(posting_account)
     return accounts
 
 
-def all_accounts(entries: Iterable[object]) -> list[str]:
-    """Return every exact native account name for compatibility consumers."""
-    return sorted(_entry_accounts(entries))
-
-
 def _group_accounts(
-    accounts: set[str], roots: tuple[str, ...] = NATIVE_ACCOUNT_TYPES
+    accounts: set[str], roots: tuple[str, ...]
 ) -> tuple[dict[str, list[str]], bool, int]:
     grouped = {
-        root: sorted(account for account in accounts if _account_type(account) == root)
+        root: sorted(account for account in accounts if _root(account) == root)
         for root in roots
     }
     total = sum(len(values) for values in grouped.values())
@@ -102,20 +97,21 @@ def _group_accounts(
 
 
 def _active_accounts(entries: Iterable[object], as_of: date, known: set[str]) -> set[str]:
-    opened: set[str] = set()
-    closed: set[str] = set()
+    opened: dict[str, date] = {}
+    closed: dict[str, date] = {}
     for entry in entries:
         entry_date = getattr(entry, "date", None)
         account = getattr(entry, "account", None)
         if not isinstance(entry_date, date) or not isinstance(account, str):
             continue
-        if entry_date > as_of or not _account_type(account):
-            continue
         if entry.__class__.__name__ == "Open":
-            opened.add(account)
+            opened[account] = entry_date
         elif entry.__class__.__name__ == "Close":
-            closed.add(account)
-    return (opened or known) - closed
+            closed[account] = entry_date
+    return {
+        name for name in known
+        if account_status(opened.get(name), closed.get(name), as_of) == "open"
+    }
 
 
 def _month_offset(year: int, month: int, offset: int) -> tuple[int, int]:
@@ -128,7 +124,7 @@ def _month_name(year: int, month: int) -> str:
 
 
 def _monthly_amounts(
-    transactions: Iterable[object], as_of: date
+    transactions: Iterable[object], as_of: date, types: AccountTypes
 ) -> dict[str, dict[str, dict[str, Decimal]]]:
     monthly: dict[str, dict[str, dict[str, Decimal]]] = defaultdict(
         lambda: {"income": defaultdict(Decimal), "expenses": defaultdict(Decimal)}
@@ -139,16 +135,20 @@ def _monthly_amounts(
             continue
         month = _month_name(transaction_date.year, transaction_date.month)
         for posting in getattr(transaction, "postings", ()) or ():
-            root = _account_type(getattr(posting, "account", None))
+            root = _root(getattr(posting, "account", None))
             amount = _posting_amount(posting)
-            if root not in {"Income", "Expenses"} or amount is None:
+            if (
+                root not in (types.income, types.expenses)
+                or types.count(root) != 1
+                or amount is None
+            ):
                 continue
             commodity, number = amount
-            key = "income" if root == "Income" else "expenses"
+            key = "income" if root == types.income else "expenses"
             # Beancount income postings are credits (negative); expose the
             # conventional positive income magnitude while preserving signs for
             # expense refunds and corrections.
-            monthly[month][key][commodity] += -number if root == "Income" else number
+            monthly[month][key][commodity] += -number if root == types.income else number
     return monthly
 
 
@@ -176,8 +176,8 @@ def _flow_month(name: str, values: dict[str, dict[str, Decimal]]) -> dict[str, A
     return result
 
 
-def _flow_summary(transactions: list[object], as_of: date) -> dict[str, Any]:
-    monthly = _monthly_amounts(transactions, as_of)
+def _flow_summary(transactions: list[object], as_of: date, types: AccountTypes) -> dict[str, Any]:
+    monthly = _monthly_amounts(transactions, as_of, types)
     complete_months: list[dict[str, Any]] = []
     for offset in range(-MAX_FLOW_MONTHS, 0):
         year, month = _month_offset(as_of.year, as_of.month, offset)
@@ -203,7 +203,8 @@ def _flow_summary(transactions: list[object], as_of: date) -> dict[str, Any]:
 def _ledger_metadata(
     entries: Sequence[object],
     transactions: list[object],
-    known_accounts: set[str],
+    active: set[str],
+    types: AccountTypes,
     as_of: date,
     bean_check_passed: bool,
 ) -> dict[str, Any]:
@@ -212,10 +213,9 @@ def _ledger_metadata(
         for transaction in transactions
         if isinstance(getattr(transaction, "date", None), date)
     )
-    active = _active_accounts(entries, as_of, known_accounts)
     account_counts = {
-        root: sum(1 for account in active if _account_type(account) == root)
-        for root in NATIVE_ACCOUNT_TYPES
+        root: sum(1 for account in active if _root(account) == root)
+        for root in types
     }
     commodities: set[str] = set()
     for transaction in transactions:
@@ -237,6 +237,7 @@ def _ledger_metadata(
         < calendar.monthrange(as_of.year, as_of.month)[1],
         "commodities": commodity_list[:MAX_COMMODITIES],
         "account_counts": account_counts,
+        "account_types": types._asdict(),
         "bean_check_passed": bean_check_passed,
     }
     if transaction_dates:
@@ -248,7 +249,11 @@ def _ledger_metadata(
         metadata["commodities_truncated"] = True
         metadata["commodities_omitted"] = len(commodity_list) - MAX_COMMODITIES
     return metadata
-def _balance_snapshot(transactions: list[object], as_of: date) -> dict[str, Any]:
+
+
+def _balance_snapshot(
+    transactions: list[object], as_of: date, types: AccountTypes
+) -> dict[str, Any]:
     positions: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
     for transaction in transactions:
         transaction_date = getattr(transaction, "date", None)
@@ -256,11 +261,12 @@ def _balance_snapshot(transactions: list[object], as_of: date) -> dict[str, Any]
             continue
         for posting in getattr(transaction, "postings", ()) or ():
             account = getattr(posting, "account", None)
-            root = _account_type(account)
+            root = _root(account)
             amount = _posting_amount(posting)
             if (
                 not isinstance(account, str)
-                or root not in {"Assets", "Liabilities", "Equity"}
+                or root not in (types.assets, types.liabilities, types.equity)
+                or types.count(root) != 1
                 or amount is None
             ):
                 continue
@@ -272,9 +278,7 @@ def _balance_snapshot(transactions: list[object], as_of: date) -> dict[str, Any]
     ]
     ordered = sorted(
         nonzero_accounts,
-        key=lambda account: (
-            NATIVE_ACCOUNT_TYPES.index(_account_type(account) or "Assets"), account
-        ),
+        key=lambda account: (types.index(account.partition(":")[0]), account),
     )
     selected = ordered[:MAX_BALANCE_ACCOUNTS]
     omitted_accounts = max(0, len(ordered) - len(selected))
@@ -386,8 +390,8 @@ def _enforce_context_budget(context: dict[str, Any]) -> dict[str, Any]:
         if isinstance(transactions, list) and len(transactions) > 4:
             activity["transactions"] = transactions[-4:]
             activity["truncated"] = True
-            activity["omitted_transactions"] = max(
-                activity.get("omitted_transactions", 0), len(transactions) - 4
+            activity["omitted_transactions"] = (
+                activity.get("omitted_transactions", 0) + len(transactions) - 4
             )
     balance = context.get("balance_snapshot")
     if isinstance(balance, dict) and isinstance(balance.get("accounts"), list):
@@ -395,12 +399,10 @@ def _enforce_context_budget(context: dict[str, Any]) -> dict[str, Any]:
         if len(accounts) > 20:
             balance["accounts"] = accounts[:20]
             balance["complete"] = False
-            balance["omitted_accounts"] = max(
-                balance.get("omitted_accounts", 0), len(accounts) - 20
-            )
+            balance["omitted_accounts"] = balance.get("omitted_accounts", 0) + len(accounts) - 20
     accounts = context.get("accounts")
     if isinstance(accounts, dict):
-        for root in NATIVE_ACCOUNT_TYPES:
+        for root in accounts:
             values = accounts.get(root)
             if isinstance(values, list):
                 omitted = max(0, len(values) - 24)
@@ -412,7 +414,7 @@ def _enforce_context_budget(context: dict[str, Any]) -> dict[str, Any]:
                     )
     prompt_accounts = context.get("prompt_accounts")
     if isinstance(prompt_accounts, dict):
-        for root in ("Income", "Expenses"):
+        for root in prompt_accounts:
             values = prompt_accounts.get(root)
             if isinstance(values, list):
                 omitted = max(0, len(values) - 24)
@@ -429,14 +431,14 @@ def _enforce_context_budget(context: dict[str, Any]) -> dict[str, Any]:
             raw["text"] = str(raw.get("text", ""))[-200:]
             raw["truncated"] = True
             changed = True
-        elif isinstance(activity, dict) and isinstance(activity.get("transactions"), list):
+        elif isinstance(activity, dict) and activity.get("transactions"):
             transactions = activity["transactions"]
             if transactions:
                 activity["transactions"] = transactions[1:]
                 activity["truncated"] = True
                 activity["omitted_transactions"] = activity.get("omitted_transactions", 0) + 1
                 changed = True
-        elif isinstance(balance, dict) and isinstance(balance.get("accounts"), list):
+        elif isinstance(balance, dict) and balance.get("accounts"):
             balance_accounts = balance["accounts"]
             if balance_accounts:
                 balance["accounts"] = balance_accounts[:-1]
@@ -446,7 +448,7 @@ def _enforce_context_budget(context: dict[str, Any]) -> dict[str, Any]:
         elif isinstance(accounts, dict) and any(
             isinstance(values, list) and values for values in accounts.values()
         ):
-            for root in reversed(NATIVE_ACCOUNT_TYPES):
+            for root in reversed(accounts):
                 values = accounts.get(root)
                 if isinstance(values, list) and values:
                     values.pop()
@@ -455,7 +457,7 @@ def _enforce_context_budget(context: dict[str, Any]) -> dict[str, Any]:
                     changed = True
                     break
         elif isinstance(prompt_accounts, dict):
-            for root in reversed(("Income", "Expenses")):
+            for root in reversed(prompt_accounts):
                 values = prompt_accounts.get(root)
                 if isinstance(values, list) and values:
                     values.pop()
@@ -486,7 +488,7 @@ def _enforce_context_budget(context: dict[str, Any]) -> dict[str, Any]:
                 "omitted_accounts", 0
             ),
         }
-        context["prompt_accounts"] = {root: [] for root in ("Income", "Expenses")}
+        context["prompt_accounts"] = {root: [] for root in context["prompt_accounts"]}
         context["accounts_scope"] = "income_expense"
         context["accounts_complete"] = False
         context["prompt_accounts_truncated"] = True
@@ -494,6 +496,8 @@ def _enforce_context_budget(context: dict[str, Any]) -> dict[str, Any]:
             "prompt_accounts_omitted", 0
         )
         context["accounts_truncated"] = True
+        if _context_size(context) > MAX_LEDGER_CONTEXT_CHARS:
+            raise ValueError("Ledger context cannot be bounded")
     return context
 
 
@@ -504,6 +508,7 @@ def build_ledger_context(
     target: str,
     raw_text: str,
     bean_check_passed: bool,
+    account_types: AccountTypes = DEFAULT_ACCOUNT_TYPES,
     timings_ms: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     def timed(name: str, callback):
@@ -515,22 +520,36 @@ def build_ledger_context(
 
     transactions = _transactions(entries)
     known_accounts = _entry_accounts(entries)
+    active = _active_accounts(entries, as_of, known_accounts)
+    roots = tuple(root for root in account_types if account_types.count(root) == 1)
+    flow_roots = tuple(r for r in (account_types.income, account_types.expenses) if r in roots)
     grouped, accounts_truncated, accounts_omitted = timed(
-        "account_extraction", lambda: _group_accounts(known_accounts)
+        "account_extraction", lambda: _group_accounts(known_accounts, roots)
     )
     prompt_accounts, prompt_accounts_truncated, prompt_accounts_omitted = timed(
         "prompt_account_extraction",
-        lambda: _group_accounts(known_accounts, ("Income", "Expenses")),
+        lambda: _group_accounts(active, flow_roots),
     )
     ledger_meta: dict[str, Any] = timed(
         "ledger_metadata",
         lambda: _ledger_metadata(
-            entries, transactions, known_accounts, as_of, bean_check_passed
+            entries, transactions, active, account_types, as_of, bean_check_passed
         ),
     )
 
-    balance_snapshot = timed("balance_snapshot", lambda: _balance_snapshot(transactions, as_of))
-    flow_summary = timed("flow_summary", lambda: _flow_summary(transactions, as_of))
+    balance_snapshot = timed(
+        "balance_snapshot", lambda: _balance_snapshot(transactions, as_of, account_types)
+    )
+    flow_summary = timed("flow_summary", lambda: _flow_summary(transactions, as_of, account_types))
+    # Beancount accepts shared role names. A posting under such a root cannot
+    # be classified uniquely. Includes can also introduce unknown names.
+    unclassified = sum(_root(name) not in roots for name in known_accounts)
+    if len(roots) < len(account_types):
+        ledger_meta["ambiguous_account_roots"] = sorted(set(account_types) - set(roots))
+    if unclassified:
+        ledger_meta["unclassified_accounts"] = unclassified
+        balance_snapshot["complete"] = False
+        flow_summary["complete"] = False
     recent_activity = timed("recent_context", lambda: _recent_activity(transactions, as_of))
     recent_ledger_text = timed("recent_ledger_text", lambda: _recent_ledger_text(raw_text))
     context = {
@@ -539,7 +558,7 @@ def build_ledger_context(
         "accounts": grouped,
         "prompt_accounts": prompt_accounts,
         "accounts_scope": "income_expense",
-        "accounts_complete": not prompt_accounts_truncated,
+        "accounts_complete": not prompt_accounts_truncated and not unclassified,
         "prompt_accounts_truncated": prompt_accounts_truncated,
         "prompt_accounts_omitted": prompt_accounts_omitted,
         "accounts_truncated": accounts_truncated,

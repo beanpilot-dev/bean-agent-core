@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from beancount.core.account_types import DEFAULT_ACCOUNT_TYPES
+
 from ..services.types import PreflightResult
 from .language import response_language_instruction
 
@@ -38,9 +40,10 @@ def _format_ledger_context(report: PreflightResult | None) -> str:
         context["accounts_truncated"] = True
     if report.accounts_omitted:
         context["accounts_omitted"] = report.accounts_omitted
+    roots = (report.ledger_meta or {}).get("account_types", DEFAULT_ACCOUNT_TYPES._asdict())
     accounts = {
         root: report.prompt_accounts[root]
-        for root in ("Income", "Expenses")
+        for root in (roots["income"], roots["expenses"])
         if root in report.prompt_accounts
     }
     if accounts or report.accounts_complete:

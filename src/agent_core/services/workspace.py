@@ -57,7 +57,6 @@ class GitService(ABC):
     """
 
     _local_git_env: dict[str, str] | None = None
-    explicit_fetch = False
 
     @classmethod
     def from_environment(cls, mode: str, local_repo_url: str) -> "GitService":
@@ -234,12 +233,20 @@ class GitService(ABC):
             rc, _, err = self._run_git(clone_args, cwd=workspace, askpass=askpass)
             if rc != 0:
                 raise self._classify_clone_error(err)
+            if branch:
+                # git clone --branch also accepts tags and can leave a detached HEAD.
+                self._require_branch(workspace, branch)
 
             self._configure_git_identity(workspace)
             logger.info("Clone complete")
             return "CLONED"
         finally:
             self._cleanup_askpass(askpass)
+
+    def _require_branch(self, workspace: str, branch: str) -> None:
+        rc, ref, _ = self._run_git(["git", "symbolic-ref", "-q", "HEAD"], cwd=workspace)
+        if rc or ref.strip() != f"refs/heads/{self._validate_branch(branch)}":
+            raise GitServiceError("Repository branch is unavailable")
 
     def ensure_workspace(self, workspace: str, repo_url: str, token: str | None = None) -> str:
         """Ensure workspace is a valid git repo and up to date.
@@ -288,15 +295,16 @@ class GitService(ABC):
             if effective_token:
                 askpass = self._configure_git_askpass(workspace, effective_token)
 
-            rc, _, err = self._run_git(["git", "fetch", "origin"], cwd=workspace, askpass=askpass)
+            fetch = ["git", "fetch", "origin"]
+            if branch:
+                self._require_branch(workspace, branch)
+                # A broad fetch may leave stale remote-tracking refs after deletion.
+                fetch.append(f"refs/heads/{self._validate_branch(branch)}")
+            rc, _, err = self._run_git(fetch, cwd=workspace, askpass=askpass)
             if rc != 0:
                 raise self._classify_clone_error(err)
 
-            reset_target = (
-                f"origin/{self._validate_branch(branch)}"
-                if branch
-                else self._remote_reset_target(workspace)
-            )
+            reset_target = "FETCH_HEAD" if branch else self._remote_reset_target(workspace)
             if reset_target is None:
                 if not self._has_commits(workspace):
                     return "REFRESHED_EMPTY"
@@ -585,9 +593,13 @@ class CachedWorkspaceManager:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _cache_key(user_id: str, repo_url: str, branch: str | None = None) -> str:
+    def _cache_key(
+        user_id: str, repo_url: str, branch: str | None = None,
+        github_repository_id: str | None = None,
+    ) -> str:
         # An explicit branch named "default" differs from the remote's HEAD.
-        raw = json.dumps([user_id, repo_url, branch], separators=(",", ":"))
+        # A GitHub path may be reused by an entirely different repository.
+        raw = json.dumps([user_id, repo_url, branch, github_repository_id], separators=(",", ":"))
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
     def _cache_path(self, key: str) -> str:
@@ -642,10 +654,12 @@ class CachedWorkspaceManager:
         )
 
     def invalidate(
-        self, user_id: str, repo_url: str, token: str | None = None, branch: str | None = None
+        self, user_id: str, repo_url: str, token: str | None = None, branch: str | None = None,
+        *, github_repository_id: str | None = None,
     ) -> None:
         key = self._cache_key(
-            user_id, self._git_service.effective_repo_url(repo_url, token), branch
+            user_id, self._git_service.effective_repo_url(repo_url, token),
+            branch, github_repository_id,
         )
         os.makedirs(self.CACHE_ROOT, exist_ok=True)
         with FileLock(f"{self._cache_path(key)}.lock", timeout=30):
@@ -713,8 +727,8 @@ class CachedWorkspaceManager:
         branch: str | None = None,
     ) -> None:
         """Pull latest, falling back to fetch+reset on fast-forward failure."""
-        if branch and self._git_service.explicit_fetch:
-            # A deployment-bound cache never follows a configured upstream.
+        if branch:
+            # A bound cache never follows a configured upstream.
             self._git_service.fetch_reset(cache_path, repo_url, token, branch)
             return
         _, effective_token = self._git_service._resolve_credentials(repo_url, token)
@@ -727,10 +741,7 @@ class CachedWorkspaceManager:
             )
             if rc != 0:
                 logger.warning("git pull --ff-only failed, falling back to fetch+reset")
-                if branch is None:
-                    self._git_service.fetch_reset(cache_path, repo_url, token)
-                else:
-                    self._git_service.fetch_reset(cache_path, repo_url, token, branch)
+                self._git_service.fetch_reset(cache_path, repo_url, token)
         finally:
             self._git_service._cleanup_askpass(askpass)
 
@@ -744,6 +755,8 @@ class CachedWorkspaceManager:
         repo_url: str,
         token: str | None = None,
         branch: str | None = None,
+        *,
+        github_repository_id: str | None = None,
     ) -> str:
         """Get a fresh cache workspace path for (user_id, repo_url).
 
@@ -757,7 +770,7 @@ class CachedWorkspaceManager:
         a per-request workspace first.
         """
         effective_repo_url = self._git_service.effective_repo_url(repo_url, token)
-        key = self._cache_key(user_id, effective_repo_url, branch)
+        key = self._cache_key(user_id, effective_repo_url, branch, github_repository_id)
         cache_path = self._cache_path(key)
         lock_path = f"{cache_path}.lock"
 
@@ -782,6 +795,7 @@ class CachedWorkspaceManager:
         destination: str,
         branch: str | None = None,
         *,
+        github_repository_id: str | None = None,
         read_recent: bool = False,
         admitted_at: float | None = None,
     ) -> str:
@@ -792,7 +806,7 @@ class CachedWorkspaceManager:
         """
 
         effective_repo_url = self._git_service.effective_repo_url(repo_url, token)
-        key = self._cache_key(user_id, effective_repo_url, branch)
+        key = self._cache_key(user_id, effective_repo_url, branch, github_repository_id)
         cache_path = self._cache_path(key)
         os.makedirs(self.CACHE_ROOT, exist_ok=True)
         try:

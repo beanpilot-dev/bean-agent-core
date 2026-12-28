@@ -24,6 +24,55 @@ from agent_core.tests.test_runtime_contract import Provider, calls
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["chat", "accounts", "stats", "actions/apply", "cache/warm"])
+async def test_invalid_ledger_inputs_are_never_echoed(endpoint):
+    from agent_core.main import app
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(f"/agent/{endpoint}", json={
+            "user_id": "test",
+            "repo": {"url": "fixture", "token": "private", "branch": "../private",
+                     "github_repository_id": "private"},
+            "as_of": {"untrusted": "private"},
+        })
+    assert response.status_code == 422
+    assert response.json() == {
+        "status": "error",
+        "error": {"code": "INVALID_REQUEST", "message": "Invalid private ledger request"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_cloud_requires_selected_repository_on_bound_routes(monkeypatch):
+    from agent_core import main
+
+    monkeypatch.setattr(main, "_mode", "cloud")
+    monkeypatch.setenv("LEDGER_RUNTIME_SECRET", "fixture")
+    repo = {"url": "fixture", "token": "private"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+    ) as client:
+        for incomplete in ({}, {"branch": "main"}, {"github_repository_id": "42"}):
+            body = {"user_id": "test", "repo": {**repo, **incomplete}}
+            for path, extra in [
+                ("accounts", {}), ("stats", {"conversation": {}}), ("cache/warm", {}),
+                ("chat", {"query": "fixture", "api_key": "private"}),
+            ]:
+                res = await client.post(f"/agent/{path}", json={**body, **extra})
+                assert res.status_code == 422 and res.json()["error"]["code"] == "INVALID_REQUEST"
+        res = await client.post("/ledger/v1/execute", headers={"x-agent-core-secret": "fixture"},
+                                json={"user_id": "test", "execution_id": "test", "repo": repo,
+                                      "branch": "main", "operation": "preflight"})
+        assert res.status_code == 422
+        res = await client.post("/agent/run", json={
+            "repo_url": "fixture", "token": "private", "query": "fixture",
+        })
+        assert res.status_code == 422 and res.json()["error"]["code"] == "INVALID_REQUEST"
+
+
+@pytest.mark.asyncio
 async def test_chat_attachments_are_request_scoped_and_cleanup_after_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -50,7 +99,9 @@ async def test_chat_attachments_are_request_scoped_and_cleanup_after_stream(
     monkeypatch.setattr(main, "_orchestrator", CapturingOrchestrator())
     response = await main.agent_chat(
         main.ChatRequest(
-            repo=main.RepoInfo(url="ignored", token="ignored"),
+            repo=main.RepoInfo(
+                url="ignored", token="ignored", branch="main", github_repository_id="42",
+            ),
             user_id="user",
             request_id="request",
             api_key="key",
@@ -96,7 +147,9 @@ async def test_chat_attachment_store_cleans_up_on_stream_error(
     monkeypatch.setattr(main, "_orchestrator", FailingOrchestrator())
     response = await main.agent_chat(
         main.ChatRequest(
-            repo=main.RepoInfo(url="ignored", token="ignored"),
+            repo=main.RepoInfo(
+                url="ignored", token="ignored", branch="main", github_repository_id="42",
+            ),
             user_id="user",
             request_id="request",
             api_key="key",
@@ -126,7 +179,9 @@ async def test_chat_rejects_invalid_attachment_before_streaming() -> None:
 
     response = await main.agent_chat(
         main.ChatRequest(
-            repo=main.RepoInfo(url="ignored", token="ignored"),
+            repo=main.RepoInfo(
+                url="ignored", token="ignored", branch="main", github_repository_id="42",
+            ),
             user_id="user",
             request_id="request",
             api_key="key",
@@ -183,12 +238,19 @@ async def test_full_api_service_workflow_tool_response_flow(
     tmp_path: Path, bare_ledger_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from agent_core import main
+    from agent_core.tests.test_standalone_runtime import _git
 
+    _git(bare_ledger_repo, "branch", "books/live", "HEAD")
     git = LocalGitService(str(bare_ledger_repo))
     cache = CachedWorkspaceManager(git, ttl_seconds=-1)
     monkeypatch.setattr(cache, "CACHE_ROOT", str(tmp_path / "cache"))
     def balance(n, body):
         if n == 1:
+            assert "2040-03-01" in json.dumps(body["messages"])
+            return calls(("ledger_accounts", {"query": "Cash"}))
+        if n == 2:
+            lookup = json.loads(body["messages"][-1]["content"])
+            assert lookup["as_of"] == "2040-03-01" and lookup["branch"] == "books/live"
             return calls(("ledger_inventory", {"account": "Assets:Cash"}))
         result = json.loads(body["messages"][-1]["content"])
         assert result["status"] == "ok" and result["account"] == "Assets:Cash"
@@ -201,17 +263,13 @@ async def test_full_api_service_workflow_tool_response_flow(
         AgentOrchestrator(PersonalFinanceAgent(), cache, git),
     )
     response = await main.agent_chat(
-        main.ChatRequest(
-            repo=main.RepoInfo(url="ignored", token="ignored"),
-            user_id="user",
-            request_id="request",
-            agent_run_id="run_test",
-            api_key="key",
-            model="scripted",
-            query="What is my cash balance?",
-            conversation=main.ChatConversationMeta(),
-            messages=[],
-        )
+        main.ChatRequest.model_validate({
+            "repo": {"url": "ignored", "token": "ignored", "branch": "books/live",
+                     "github_repository_id": "42"},
+            "as_of": "2040-03-01", "user_id": "user", "request_id": "request",
+            "agent_run_id": "run_test", "api_key": "key", "model": "scripted",
+            "query": "What is my cash balance?",
+        })
     )
     chunks = [
         chunk.decode() if isinstance(chunk, bytes) else chunk
@@ -230,6 +288,21 @@ async def test_full_api_service_workflow_tool_response_flow(
     assert '"run_id": "run_test"' in body
     assert "history_snapshot" in body
     assert json.loads(data_lines[-1])["type"] == "history_snapshot"
+
+
+def test_chat_rejects_non_calendar_dates_and_ambiguous_branches():
+    from pydantic import ValidationError
+
+    from agent_core import main
+
+    repo = {"url": "ignored", "token": "ignored", "branch": "main", "github_repository_id": "42"}
+    request = {"repo": repo, "user_id": "test", "query": "hello", "api_key": "test"}
+    for day in ("2026-02-29", "2026-01-01T00:00:00Z", "20260101", 0):
+        with pytest.raises(ValidationError):
+            main.ChatRequest.model_validate({**request, "as_of": day})
+    for branch in ("", "HEAD", "refs/heads/main", "--help", "bad..ref", "books/.x", "x.lock"):
+        with pytest.raises(ValidationError):
+            main.RepoInfo.model_validate({**repo, "branch": branch})
 
 
 @pytest.mark.asyncio
@@ -469,7 +542,8 @@ async def test_stats_and_accounts_json_endpoints(
         ),
     )
     common = {
-        "repo": {"url": "ignored", "token": "ignored"},
+        "repo": {"url": "ignored", "token": "ignored", "branch": "main",
+                 "github_repository_id": "42"},
         "user_id": "user",
         "request_id": "request",
         "ledger": {

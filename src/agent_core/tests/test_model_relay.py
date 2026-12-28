@@ -333,8 +333,10 @@ async def test_chat_guide_is_snapshot_bound_and_transient(origin, monkeypatch, t
     _, sent = collect(
         monkeypatch,
         lambda index, _: (
-            {"content": "Ready"}
+            calls(("ledger_status", {"include_guide": True}))
             if index == 1
+            else {"content": "Ready"}
+            if index == 2
             else calls(("prepare_guide_change", {**change, "expected_head_sha": head}))
         ),
     )
@@ -372,6 +374,10 @@ async def test_chat_guide_is_snapshot_bound_and_transient(origin, monkeypatch, t
                 },
             )
             assert (marker in json.dumps(sent[-1]["messages"])) == with_digest
+            if not with_digest:
+                assert len(sent) == 2
+                assert any(m["role"] == "tool" for m in sent[-1]["messages"])
+                assert marker not in json.dumps(sent)
             assert ("prepare_guide_change" in json.dumps(sent[-1]["tools"])) == with_digest
             assert marker not in response.text + caplog.text
             result = events(response)

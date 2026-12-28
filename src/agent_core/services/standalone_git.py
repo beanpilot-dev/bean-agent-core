@@ -64,7 +64,6 @@ def _layout() -> LedgerConfig:
 class StandaloneGitService(GitService):
     """Pin one Git origin. Never read a remote from a request or cache."""
 
-    explicit_fetch = True
 
     @classmethod
     def from_deployment(cls) -> StandaloneGitService:

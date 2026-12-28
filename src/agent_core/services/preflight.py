@@ -8,6 +8,7 @@ is unreachable.
 
 import logging
 from collections import defaultdict
+from datetime import date
 from pathlib import Path
 
 from beancount.core import data
@@ -36,7 +37,9 @@ class PreflightService:
     """Fail-fast deterministic ledger validation."""
 
     @staticmethod
-    def validate(workspace: str, ledger_config: LedgerConfig | None = None) -> PreflightResult:
+    def validate(
+        workspace: str, ledger_config: LedgerConfig | None = None, *, as_of: date | None = None
+    ) -> PreflightResult:
         """Run full preflight: sidecar check + bean-check + account listing.
 
         Returns PreflightResult. Raises SetupRequiredError if sidecar
@@ -47,7 +50,7 @@ class PreflightService:
             msg = f"Sidecar include directive is missing from {config.entry_path}."
             raise SetupRequiredError(msg)
 
-        return preflight_report(workspace, config)
+        return preflight_report(workspace, config, as_of=as_of)
 
     @staticmethod
     def check_setup(workspace: str, ledger_config: LedgerConfig | None = None) -> bool:

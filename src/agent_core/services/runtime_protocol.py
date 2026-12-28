@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -16,11 +16,15 @@ class RuntimeProtocolError(ValueError):
         self.details = details or {}
 
 
+GitHubRepositoryId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")]
+
+
 class RuntimeRepo(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     url: str = Field(min_length=1, max_length=2_000)
     token: str = Field(min_length=1, max_length=4_096)
+    github_repository_id: GitHubRepositoryId | None = None
 
 
 class RuntimeLedger(BaseModel):

@@ -22,8 +22,9 @@ import time
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
+from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import click
@@ -35,7 +36,15 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 from starlette.types import Message, Send
 
 from agent_core.agent import PersonalFinanceAgent
@@ -66,7 +75,7 @@ from agent_core.services.runtime import (
     RuntimeProtocolError,
     StandaloneExecuteRequest,
 )
-from agent_core.services.runtime_protocol import DeploymentBinding
+from agent_core.services.runtime_protocol import DeploymentBinding, GitHubRepositoryId
 from agent_core.services.standalone_git import StandaloneGitService
 from agent_core.services.tool_ports import create_workflow_tool_dependencies
 from agent_core.services.types import LedgerConfig
@@ -346,6 +355,43 @@ def _verify_apply_request(
 class RepoInfo(BaseModel):
     url: str
     token: str
+    branch: str | None = Field(default=None, max_length=255)
+    github_repository_id: GitHubRepositoryId | None = None
+
+    @field_validator("branch")
+    @classmethod
+    def short_branch(cls, value: str | None) -> str | None:
+        if value is not None and (
+            GitService._validate_branch(value) != value
+            or value in {"HEAD", "@"}
+            or "@{" in value
+            or value.endswith(".")
+            or "]" in value or any(ord(char) < 32 or ord(char) == 127 for char in value)
+            or any(not part or part.startswith(".") or part.endswith(".lock")
+                   for part in value.split("/"))
+        ):
+            raise ValueError("Expected a short branch name")
+        return value
+
+
+def _selected_repo(repo: RepoInfo) -> RepoInfo:
+    # Discovery runs before a ledger is selected. Once selected, a cloud
+    # operation must not infer the remote HEAD or key caches by URL alone.
+    if _mode == "cloud" and not (repo.branch and repo.github_repository_id):
+        raise ValueError("Missing selected ledger identity")
+    return repo
+
+
+SelectedRepo = Annotated[RepoInfo, AfterValidator(_selected_repo)]
+
+
+def _calendar_day(value: object) -> date:
+    if isinstance(value, str) and (parsed := date.fromisoformat(value)).isoformat() == value:
+        return parsed
+    raise ValueError("Expected a calendar date in YYYY-MM-DD format")
+
+
+CalendarDay = Annotated[date, BeforeValidator(_calendar_day)]
 
 
 class ChatStreamResponse(StreamingResponse):
@@ -414,7 +460,8 @@ class LedgerPayload(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    repo: RepoInfo
+    repo: SelectedRepo
+    as_of: CalendarDay | None = None
     user_id: str
     request_id: str | None = None
     agent_run_id: str | None = None
@@ -458,12 +505,13 @@ class ChatGuide(BaseModel):
 
 
 class RelayChatRequest(RelayTitleRequest):
+    as_of: CalendarDay | None = None
     guide_context: ChatGuide | None = None
     agent_run_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
     conversation: ChatConversationMeta
     messages: list[dict[str, Any]] = Field(default_factory=list)
     uploaded_files: list[dict[str, str]] = Field(default_factory=list)
-    repo: RepoInfo | None = None
+    repo: SelectedRepo | None = None
     ledger: LedgerPayload | None = None
 
     @model_validator(mode="after")
@@ -481,7 +529,7 @@ class RelayChatRequest(RelayTitleRequest):
 
 
 class StatsRequest(BaseModel):
-    repo: RepoInfo
+    repo: SelectedRepo
     user_id: str
     request_id: str | None = None
     conversation: StatsConversationMeta
@@ -489,21 +537,21 @@ class StatsRequest(BaseModel):
 
 
 class AccountsRequest(BaseModel):
-    repo: RepoInfo
+    repo: SelectedRepo
     user_id: str
     request_id: str | None = None
     ledger: LedgerPayload | None = None
 
 
 class CacheWarmRequest(BaseModel):
-    repo: RepoInfo
+    repo: SelectedRepo
     user_id: str
     request_id: str | None = None
     ledger: LedgerPayload | None = None
 
 
 class ApplyPendingActionRequest(BaseModel):
-    repo: RepoInfo
+    repo: SelectedRepo
     user_id: str
     request_id: str | None = None
     workflow_id: str | None = None
@@ -603,7 +651,7 @@ async def health():
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
-    if request.url.path == "/ledger/v1/execute" or request.url.path.startswith("/agent/v1/"):
+    if request.url.path == "/ledger/v1/execute" or request.url.path.startswith("/agent/"):
         # FastAPI's default validation response includes rejected input values.
         return _error_envelope("INVALID_REQUEST", "Invalid private ledger request", 422)
     return await request_validation_exception_handler(request, exc)
@@ -636,6 +684,13 @@ async def ledger_runtime_execute(
         return error
     if _standalone != isinstance(req, StandaloneExecuteRequest):
         return _error_envelope("INVALID_REQUEST", "Request does not match deployment mode", 400)
+    if _mode == "cloud" and isinstance(req, RuntimeExecuteRequest):
+        try:
+            if not req.repo.github_repository_id:
+                raise ValueError("Missing repository identity")
+            RepoInfo.short_branch(req.branch)
+        except ValueError:
+            return _error_envelope("INVALID_REQUEST", "Invalid private ledger request", 422)
     try:
         result = await _runtime.execute(req)
     except RuntimeProtocolError as error:
@@ -824,6 +879,9 @@ def _stream_chat(req: ChatRequest | RelayChatRequest, factory: ModelFactory | No
                 workspace_path=workspace_path,
                 repo_url=repo_url,
                 token=token,
+                branch=req.repo.branch if req.repo else None,
+                github_repository_id=req.repo.github_repository_id if req.repo else None,
+                as_of=req.as_of,
                 agent_run_id=req.agent_run_id,
                 user_id=req.user_id,
                 request_id=req.request_id,
@@ -955,6 +1013,8 @@ async def agent_apply_pending_action(req: ApplyPendingActionRequest):
     result = await _orchestrator.run_apply_pending_action(
         repo_url=req.repo.url,
         token=req.repo.token,
+        branch=req.repo.branch,
+        github_repository_id=req.repo.github_repository_id,
         user_id=req.user_id,
         request_id=req.request_id,
         pending_action=pending_action,
@@ -1059,6 +1119,8 @@ async def agent_stats(req: StatsRequest):
     result = await _orchestrator.run_stats(
         repo_url=req.repo.url,
         token=req.repo.token,
+        branch=req.repo.branch,
+        github_repository_id=req.repo.github_repository_id,
         user_id=req.user_id,
         request_id=req.request_id,
         tag=tag,
@@ -1122,6 +1184,8 @@ async def agent_accounts(req: AccountsRequest):
     result = await _orchestrator.run_accounts(
         repo_url=req.repo.url,
         token=req.repo.token,
+        branch=req.repo.branch,
+        github_repository_id=req.repo.github_repository_id,
         user_id=req.user_id,
         request_id=req.request_id,
         ledger_config=ledger_config,
@@ -1182,6 +1246,8 @@ async def agent_cache_warm(req: CacheWarmRequest):
     result = await _orchestrator.run_cache_warmup(
         repo_url=req.repo.url,
         token=req.repo.token,
+        branch=req.repo.branch,
+        github_repository_id=req.repo.github_repository_id,
         user_id=req.user_id,
         request_id=req.request_id,
         ledger_config=ledger_config,
@@ -1362,6 +1428,8 @@ class AgentRunRequest(BaseModel):
 @_agent_routes.post("/agent/run")
 async def agent_run(req: AgentRunRequest):
     """DEPRECATED — use POST /agent/chat instead. Forwards internally."""
+    if _mode == "cloud":
+        return _error_envelope("INVALID_REQUEST", "Use a bound ledger request", 422)
     logger.warning(
         "Deprecated /agent/run called; forward to /agent/chat. model=%s",
         req.model,

@@ -60,6 +60,10 @@ def test_context_reports_native_metadata_balances_and_flows_without_reclassifica
 
     assert context["ledger_meta"] == {
         "as_of": "2026-07-16",
+        "account_types": {
+            "assets": "Assets", "liabilities": "Liabilities", "equity": "Equity",
+            "income": "Income", "expenses": "Expenses",
+        },
         "date_range": {"from": "2026-05-10", "to": "2026-07-15"},
         "current_month_is_partial": True,
         "commodities": ["CNY", "USD"],

@@ -15,7 +15,7 @@ from agent_core.main import (
 
 def _request(payload: dict, **overrides) -> ApplyPendingActionRequest:
     values = {
-        "repo": RepoInfo(url="repo", token="token"),
+        "repo": RepoInfo(url="repo", token="token", branch="main", github_repository_id="42"),
         "user_id": "user_123",
         "pending_action_id": payload["pending_action_id"],
         "payload_digest": _digest_object(payload),
@@ -23,7 +23,7 @@ def _request(payload: dict, **overrides) -> ApplyPendingActionRequest:
         "opaque_payload": payload,
     }
     values.update(overrides)
-    return ApplyPendingActionRequest(**values)
+    return ApplyPendingActionRequest.model_validate(values)
 
 
 def test_apply_request_verifies_top_level_digests() -> None:
@@ -119,7 +119,7 @@ async def test_apply_route_rejects_missing_top_level_binding_before_apply(
         "signature": "sha256:embedded_digest",
     }
     body = {
-        "repo": {"url": "repo", "token": "token"},
+        "repo": {"url": "repo", "token": "token", "branch": "main", "github_repository_id": "42"},
         "user_id": "user_123",
         "pending_action_id": payload["pending_action_id"],
         "payload_digest": _digest_object(payload),

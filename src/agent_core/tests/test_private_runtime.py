@@ -70,7 +70,7 @@ def _hosted(workspace):
     lifecycle.open.return_value = nullcontext(
         SimpleNamespace(
             path=str(workspace),
-            preflight=SimpleNamespace(status="CLEAN", balance_errors_only=False),
+            preflight=SimpleNamespace(status="CLEAN", balance_errors_only=False, ledger_meta=None),
         )
     )
     runtime = PrivateLedgerRuntime(lifecycle)

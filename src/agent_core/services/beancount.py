@@ -27,8 +27,10 @@ from typing import Any
 from beancount import loader
 from beancount.core import account as bean_account
 from beancount.core import data
+from beancount.core.account_types import DEFAULT_ACCOUNT_TYPES, AccountTypes
 from beancount.ops.balance import BalanceError
 from beancount.parser import printer
+from beancount.parser.options import get_account_types
 
 from .bql import query_rows
 from .chat_metrics import ledger_parse
@@ -79,7 +81,7 @@ class ParsedLedgerAccount:
     close_date: date | None = None
     declared_currencies: tuple[str, ...] = ()
     display_name: str | None = None
-    has_postings: bool = False
+    first_posting_date: date | None = None
 
 
 _Fingerprint = tuple[tuple[str, int, int, int], ...]
@@ -95,6 +97,10 @@ class _ParsedLedger:
     account_index: tuple[ParsedLedgerAccount, ...]
     account_directives: Mapping[str, tuple[_Lifecycle, ...]]
     options: Mapping[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def account_types(self) -> AccountTypes:
+        return get_account_types(self.options) if self.options else DEFAULT_ACCOUNT_TYPES
 
     def query(self, bql: str) -> tuple[list[dict[str, str]], str | None]:
         if self.errors and not self.balance_errors_only:
@@ -191,7 +197,7 @@ def _build_account_index(entries: Sequence[object]) -> tuple[ParsedLedgerAccount
                 "currencies": set(),
                 "display_name": None,
                 "last_lifecycle": None,
-                "has_postings": False,
+                "first_posting_date": None,
             },
         )
 
@@ -222,7 +228,10 @@ def _build_account_index(entries: Sequence[object]) -> tuple[ParsedLedgerAccount
 
         for posting in getattr(entry, "postings", ()) or ():
             if (fact := ensure(getattr(posting, "account", None))) is not None:
-                fact["has_postings"] = True
+                day = getattr(entry, "date", None)
+                first = fact["first_posting_date"]
+                if isinstance(day, date) and (first is None or day < first):
+                    fact["first_posting_date"] = day
 
     indexed: list[ParsedLedgerAccount] = []
     for account_name in sorted(facts):
@@ -237,7 +246,7 @@ def _build_account_index(entries: Sequence[object]) -> tuple[ParsedLedgerAccount
                 close_date=max(fact["close_dates"], default=None),
                 declared_currencies=tuple(sorted(fact["currencies"])),
                 display_name=fact["display_name"],
-                has_postings=fact["has_postings"],
+                first_posting_date=fact["first_posting_date"],
             )
         )
     return tuple(indexed)

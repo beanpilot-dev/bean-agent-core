@@ -21,6 +21,7 @@ from typing import Any, get_args
 
 from ..context import agent_request_id
 from .approvals.contracts import PendingActionService, digest_payload
+from .ledger_calendar import context_day
 from .ledger_guide import guide_review, prepare_guide, read_guide
 from .ledger_tools.binding import runtime_binding
 from .ledger_tools.candidate import Proposal
@@ -164,6 +165,10 @@ class PrivateLedgerRuntime:
                 token=token,
                 user_id=request.user_id,
                 branch=branch,
+                github_repository_id=(
+                    request.repo.github_repository_id
+                    if isinstance(request, RuntimeExecuteRequest) else None
+                ),
                 prefix="bean_runtime_",
                 read_recent=(
                     self._standalone is None
@@ -190,12 +195,15 @@ class PrivateLedgerRuntime:
                         if request.operation == "identify_binding":
                             return response
                         response.update({"head_sha": head_sha, "branch": branch, "review_diff": True})
-                    if response["preflight"]["status"] == "CLEAN":
+                    status = response["preflight"]["status"]
+                    if status in {"CLEAN", "BALANCE_ERRORS"}:
                         response["guide"] = read_guide(
                             prepared.path, config, head_sha,
                             include=request.arguments.get("include_guide", False),
                             env=self._git_env,
                         )
+                        if status == "BALANCE_ERRORS" and "editable" in response["guide"]:
+                            response["guide"]["editable"] = False
                     return response
                 if preflight is None or (
                     preflight.status != "CLEAN"
@@ -214,6 +222,7 @@ class PrivateLedgerRuntime:
                 else:
                     session = LedgerSession(
                         prepared.path, config, head_sha, branch, git_env=self._git_env,
+                        as_of=context_day(preflight.ledger_meta),
                     )
                     result = session.invoke(request.operation, request.arguments)
                     if isinstance(result, Proposal):
@@ -253,10 +262,11 @@ class PrivateLedgerRuntime:
     def _status(preflight: Any, head_sha: str, branch: str, config: LedgerConfig) -> dict[str, Any]:
         # Private discovery has no use for raw validator output or account facts.
         status = "ERROR"
-        if preflight and preflight.status == "CLEAN":
-            status = "UNCHECKED" if getattr(preflight, "validation_unchecked", False) else "CLEAN"
-        elif preflight and preflight.balance_errors_only:
-            status = "BALANCE_ERRORS"
+        if preflight and (preflight.status == "CLEAN" or preflight.balance_errors_only):
+            if getattr(preflight, "validation_unchecked", False):
+                status = "UNCHECKED"
+            else:
+                status = "CLEAN" if preflight.status == "CLEAN" else "BALANCE_ERRORS"
         return {
             "status": "ok" if status != "ERROR" else "error",
             "branch": branch,
@@ -405,6 +415,10 @@ class PrivateLedgerRuntime:
             token=token,
             user_id=request.user_id,
             branch=branch,
+            github_repository_id=(
+                request.repo.github_repository_id
+                if isinstance(request, RuntimeExecuteRequest) else None
+            ),
             prefix="bean_apply_",
             publish=True,
             preflight_mode=PreflightMode.VALIDATE,

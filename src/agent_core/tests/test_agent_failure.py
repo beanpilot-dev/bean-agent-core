@@ -447,7 +447,9 @@ async def test_asgi_disconnect_closes_generator_in_owner_task(version, monkeypat
     monkeypatch.setattr(main, "_orchestrator", Source())
     response = await main.agent_chat(
         main.ChatRequest(
-            repo=main.RepoInfo(url="ignored", token="ignored"),
+            repo=main.RepoInfo(
+                url="ignored", token="ignored", branch="main", github_repository_id="42",
+            ),
             user_id="user",
             request_id="sample",
             api_key="key",

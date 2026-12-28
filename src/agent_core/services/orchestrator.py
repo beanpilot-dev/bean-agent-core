@@ -3,6 +3,7 @@
 import tempfile
 from collections.abc import Callable
 from contextlib import aclosing
+from datetime import date
 from typing import Any, AsyncGenerator
 
 from .chat_metrics import measure_chat
@@ -60,6 +61,9 @@ class AgentOrchestrator:
         conversation_meta: dict[str, Any] | None,
         messages: list[dict[str, Any]],
         ledger_config: LedgerConfig | None = None,
+        branch: str | None = None,
+        github_repository_id: str | None = None,
+        as_of: date | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         stream = self._chat.run(
             workspace_path=workspace_path,
@@ -74,6 +78,9 @@ class AgentOrchestrator:
             conversation_meta=conversation_meta,
             messages=messages,
             ledger_config=ledger_config,
+            branch=branch,
+            github_repository_id=github_repository_id,
+            as_of=as_of,
         )
         async with aclosing(measure_chat(stream, agent_run_id)) as measured:
             async for chunk in measured:

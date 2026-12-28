@@ -131,7 +131,7 @@ Run the service behind a trusted application or on loopback. The host authentica
 | `POST` | `/agent/onboarding/discover` | JSON | Inspect a repository to determine what setup steps are needed (deterministic, no LLM) |
 | `POST` | `/agent/onboarding/setup/preview` | JSON | Preview repository setup changes (initialize ledger or install sidecar include) |
 | `POST` | `/agent/onboarding/setup/confirm` | JSON | Apply approved repository setup changes |
-| `POST` | `/agent/run` | **SSE** | **Deprecated** — internally forwards to `/agent/chat` |
+| `POST` | `/agent/run` | **SSE** | **Deprecated**. Cloud rejects this unbound route with HTTP 422. Use `/agent/chat`. |
 
 ### SSE chunk format (`/agent/chat`)
 
@@ -139,7 +139,19 @@ A successful stream ends in a `history_snapshot` containing the run ID, conversa
 
 ### Chat request
 
-Send a JSON body to `POST /agent/chat`. For local mode, keep the required `repo` object and leave its fields empty. Supply the model key at request time. For cloud mode, supply an HTTPS repository URL and a short-lived access token in `repo`.
+Send JSON to `POST /agent/chat`. Supply the model key at request time.
+The following example uses local mode, where the configured Git source
+takes precedence over the required placeholder `repo` object.
+
+In cloud mode the host supplies `repo.url` over HTTPS, a short-lived
+single-repository `repo.token`, the selected short `repo.branch`, and
+the numeric GitHub repository ID as a string in `repo.github_repository_id`.
+The same scope applies to stats, account queries, warmup and approval.
+For `/ledger/v1/execute` pass the branch at the top level and keep the ID
+in `repo`. Discovery and onboarding can still run before selection.
+Cloud requests with an incomplete selection receive a fixed HTTP 422 error.
+An optional `as_of` on chat uses a calendar date such as `2026-03-01`.
+If omitted, the current UTC day applies.
 
 ```json
 {

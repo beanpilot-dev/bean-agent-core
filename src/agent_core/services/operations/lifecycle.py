@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
+from datetime import date
 from enum import Enum
 
 from ..beancount import Beancount
@@ -92,6 +93,7 @@ class RequestWorkspaceLifecycle:
         user_id: str,
         prefix: str,
         branch: str | None = None,
+        github_repository_id: str | None = None,
         preflight_mode: PreflightMode = PreflightMode.NONE,
         ledger_config: LedgerConfig | None = None,
         workspace_path: str | None = None,
@@ -107,7 +109,9 @@ class RequestWorkspaceLifecycle:
 
         active_path = workspace_path
         if publish:
-            self._cache_manager.invalidate(user_id, repo_url, token, branch)
+            self._cache_manager.invalidate(
+                user_id, repo_url, token, branch, github_repository_id=github_repository_id
+            )
         try:
             try:
                 self._git_service.validate_request_credentials(repo_url, token)
@@ -127,6 +131,7 @@ class RequestWorkspaceLifecycle:
                             token,
                             active_path,
                             branch,
+                            github_repository_id=github_repository_id,
                             read_recent=read_recent,
                             admitted_at=admitted_at,
                         )
@@ -148,7 +153,9 @@ class RequestWorkspaceLifecycle:
         finally:
             try:
                 if publish:
-                    self._cache_manager.invalidate(user_id, repo_url, token, branch)
+                    self._cache_manager.invalidate(
+                        user_id, repo_url, token, branch, github_repository_id=github_repository_id
+                    )
             finally:
                 if active_path:
                     Beancount.invalidate_workspace(active_path)
@@ -190,6 +197,7 @@ class RequestWorkspaceLifecycle:
         *,
         mode: PreflightMode,
         ledger_config: LedgerConfig | None = None,
+        as_of: date | None = None,
     ) -> PreparedWorkspace:
         """Run the selected deterministic preflight inside a prepared workspace."""
 
@@ -200,7 +208,9 @@ class RequestWorkspaceLifecycle:
                 setup_ready = PreflightService.check_setup(workspace_path, ledger_config)
             elif mode is PreflightMode.VALIDATE:
                 with stage_timer("preflight"):
-                    preflight = PreflightService.validate(workspace_path, ledger_config)
+                    preflight = PreflightService.validate(
+                        workspace_path, ledger_config, as_of=as_of
+                    )
         except SetupRequiredError as error:
             raise WorkspaceSetupRequiredError(str(error)) from error
         return PreparedWorkspace(

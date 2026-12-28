@@ -59,7 +59,7 @@ class Status(Arguments):
 class Read(Arguments):
     expected_head_sha: Revision | None = None
 
-    @field_validator("date_from", "date_to", "before", check_fields=False)
+    @field_validator("date_from", "date_to", "before", "as_of", check_fields=False)
     @classmethod
     def calendar_day(cls, value: str | None) -> str | None:
         if value is not None:
@@ -69,12 +69,14 @@ class Read(Arguments):
 
 class Accounts(Read):
     """List accounts or resolve a name or component. Omit query to browse alphabetically.
-    Check lifecycle, currencies, scope and truncation. Use status=all for closed accounts too.
-    account_type filters by root name. Pin the revision when paging.
+    Lifecycle and posting history are as of the end of as_of (YYYY-MM-DD, default chat day
+    or UTC today). Use status=all to include closed and not_yet_open accounts with their dates.
+    account_type filters by exact root name. Pin the day and revision when paging.
     """
 
     query: str | None = Field(default=None, min_length=1, max_length=200)
     account_type: str | None = Field(default=None, min_length=1, max_length=200)
+    as_of: Day | None = None
     status: Literal["open", "closed", "all"] = "open"
     offset: int = Field(default=0, ge=0, le=1_000_000)
     limit: Limit = 20

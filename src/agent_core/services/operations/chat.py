@@ -4,9 +4,11 @@ import logging
 import time
 from collections.abc import Callable
 from contextlib import aclosing
+from datetime import date
 from typing import Any, AsyncGenerator
 
 from ..activity import ActivityEmitter
+from ..ledger_calendar import context_day
 from ..ledger_tools.binding import bind_hosted_preview, hosted_chat_binding
 from ..types import LedgerConfig
 from .blocking import run_blocking
@@ -84,8 +86,13 @@ class ChatOperationHandler:
         conversation_meta: dict[str, Any] | None,
         messages: list[dict[str, Any]],
         ledger_config: LedgerConfig | None = None,
+        branch: str | None = None,
+        github_repository_id: str | None = None,
+        as_of: date | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         start_time = time.monotonic()
+        day = as_of or context_day()
+        checkout_branch = self._branch or branch
         run_id = agent_run_id or request_id or "agent-run"
         emitter = ActivityEmitter(run_id=run_id)
 
@@ -121,8 +128,9 @@ class ChatOperationHandler:
                 token=token,
                 user_id=user_id,
                 prefix="bean_workspace_",
-                branch=self._branch,
-                fresh_default=self._branch is None
+                branch=checkout_branch,
+                github_repository_id=github_repository_id,
+                fresh_default=checkout_branch is None
                 and bool((conversation_meta or {}).get("guide_context")),
                 read_recent=self._branch is None
                 and not (conversation_meta or {}).get("guide_context"),
@@ -146,6 +154,7 @@ class ChatOperationHandler:
                     prepared.path,
                     mode=PreflightMode.VALIDATE,
                     ledger_config=ledger_config,
+                    as_of=day,
                 )
                 preflight = prepared.preflight
                 if preflight is None or (
@@ -177,12 +186,10 @@ class ChatOperationHandler:
                     from ...workflow.guide import resolve_guide
 
                     try:
-                        if (
-                            preflight.status != "CLEAN"
-                            or preflight.validation_unchecked
-                            or conversation_meta.get("account_whitelist")
+                        if preflight.validation_unchecked or conversation_meta.get(
+                            "account_whitelist"
                         ):
-                            raise ValueError("Scoped or repair mode")
+                            raise ValueError("Scoped or unchecked ledger")
                         text, editable = await run_blocking(
                             resolve_guide, prepared.path, ledger_config, guide,
                             getattr(self._lifecycle._git_service, "local_git_env", None),
@@ -206,7 +213,8 @@ class ChatOperationHandler:
                         }
                         return
                     conversation_meta = {
-                        **conversation_meta, "guide_text": text, "guide_editable": editable,
+                        **conversation_meta, "guide_text": text,
+                        "guide_editable": editable and preflight.status == "CLEAN",
                     }
                 last_requires_user_input = False
                 pending_history_snapshot: dict[str, Any] | None = None

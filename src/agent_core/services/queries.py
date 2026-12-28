@@ -10,10 +10,10 @@ from datetime import date
 from typing import Any
 
 from .beancount import Beancount, LedgerServiceError, ParsedLedgerAccount
+from .ledger_calendar import account_status, context_day
 from .transaction_index import TransactionIndex, parse_transaction_ref
 from .types import AccountSearchResult, LedgerConfig, QueryResult
 
-_ACCOUNT_TYPES = {"Assets", "Liabilities", "Equity", "Income", "Expenses"}
 _ACCOUNT_SEARCH_MAX_RESULTS = 100
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
@@ -65,15 +65,18 @@ def _account_candidate(
     account: ParsedLedgerAccount,
     match_basis: str,
     whitelist: list[str] | None,
+    as_of: date,
 ) -> dict[str, Any]:
     return {
         "account_name": account.account_name,
         "match_basis": match_basis,
-        "status": account.status,
+        "status": account_status(account.open_date, account.close_date, as_of),
         "open_date": account.open_date.isoformat() if account.open_date else None,
         "close_date": account.close_date.isoformat() if account.close_date else None,
         "declared_currencies": list(account.declared_currencies),
-        "has_postings": account.has_postings,
+        "has_postings": (
+            account.first_posting_date is not None and account.first_posting_date <= as_of
+        ),
         "display_name": account.display_name,
         "within_conversation_scope": not whitelist
         or any(
@@ -105,6 +108,7 @@ class LedgerQueryService:
         ledger_config: LedgerConfig | None = None,
         *,
         offset: int = 0,
+        as_of: date | None = None,
     ) -> AccountSearchResult:
         """Find exact ledger accounts or page all names when query is omitted."""
         normalized_query = _search_text(query) if isinstance(query, str) else ""
@@ -117,12 +121,11 @@ class LedgerQueryService:
                 error="query must be non-empty",
             )
         parsed = Beancount.parsed_ledger(workspace, ledger_config)
-        if (
-            account_type
-            and account_type not in _ACCOUNT_TYPES
-            and not any(
-                acc.account_name.partition(":")[0] == account_type for acc in parsed.account_index
-            )
+        day = as_of or context_day()
+        # An included file may declare a different root without changing
+        # the entry file's account types. Its exact names remain searchable.
+        if account_type and account_type not in parsed.account_types and not any(
+            acc.account_name.partition(":")[0] == account_type for acc in parsed.account_index
         ):
             return AccountSearchResult(
                 status="ERROR",
@@ -146,7 +149,8 @@ class LedgerQueryService:
         for account in parsed.account_index:
             if account_type and account.account_name.split(":", 1)[0] != account_type:
                 continue
-            if status != "all" and account.status != status:
+            current = account_status(account.open_date, account.close_date, day)
+            if status != "all" and current != status:
                 continue
             match = _account_match_basis(account, normalized_query) if query else (0, "all")
             if match is not None:
@@ -155,7 +159,7 @@ class LedgerQueryService:
 
         matches.sort(key=lambda item: (item[0], item[1], item[2].account_name))
         candidates = [
-            _account_candidate(account, basis, whitelist)
+            _account_candidate(account, basis, whitelist, day)
             for _rank, _sort_name, account, basis in matches[offset : offset + result_limit]
         ]
         total = len(matches)

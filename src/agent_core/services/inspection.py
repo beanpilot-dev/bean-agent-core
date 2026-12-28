@@ -7,8 +7,9 @@ from datetime import date
 from pathlib import PurePosixPath
 
 from .beancount import Beancount, _cfg, _repo_path
+from .ledger_calendar import context_day
 from .ledger_paths import has_direct_include, loaded_sources_cover, sidecar_target_file
-from .preflight_context import all_accounts, build_ledger_context
+from .preflight_context import build_ledger_context
 from .types import LedgerConfig, PreflightResult
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,9 @@ def check_sidecar_include(workspace: str, ledger_config: LedgerConfig | None = N
         return False
 
 
-def preflight_report(workspace: str, ledger_config: LedgerConfig | None = None) -> PreflightResult:
+def preflight_report(
+    workspace: str, ledger_config: LedgerConfig | None = None, *, as_of: date | None = None
+) -> PreflightResult:
     """Validate exactly the snapshot that subsequent read and prepare tools see."""
     config = _cfg(ledger_config)
     assert config.sidecar_main_path is not None
@@ -78,10 +81,12 @@ def preflight_report(workspace: str, ledger_config: LedgerConfig | None = None) 
         and os.environ.get("BEANPILOT_BEANCOUNT_VALIDATE_MODE") != "cli"
         and parsed.balance_errors_only
     )
+    day = as_of or context_day()
     try:
         context = build_ledger_context(
             parsed.entries,
-            as_of=date.today(),
+            as_of=day,
+            account_types=parsed.account_types,
             target=target,
             raw_text=_read_target(workspace, target),
             bean_check_passed=clean and not unchecked,
@@ -95,6 +100,7 @@ def preflight_report(workspace: str, ledger_config: LedgerConfig | None = None) 
         return PreflightResult(
             status="CLEAN" if clean else "ERROR",
             target=target,
+            ledger_meta={"as_of": day.isoformat()},
             errors=output.strip() if not clean else None,
             balance_errors_only=balance_errors_only,
             validation_unchecked=unchecked,
@@ -103,7 +109,7 @@ def preflight_report(workspace: str, ledger_config: LedgerConfig | None = None) 
     return PreflightResult(
         status="CLEAN" if clean else "ERROR",
         target=target,
-        accounts=all_accounts(parsed.entries),
+        accounts=[account.account_name for account in parsed.account_index],
         accounts_by_type=context["accounts"],
         prompt_accounts=context["prompt_accounts"],
         accounts_scope=context["accounts_scope"],

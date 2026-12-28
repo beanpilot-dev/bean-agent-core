@@ -15,6 +15,7 @@ from pydantic_ai.usage import UsageLimits
 
 from agent_core.provider import ChatModel, ModelFactory, ModelRelayError, ModelTimeoutError
 from agent_core.services.activity import ActivityEmitter
+from agent_core.services.ledger_calendar import context_day
 from agent_core.services.ledger_guide import is_guide_draft
 from agent_core.services.operations.blocking import run_blocking
 from agent_core.services.tool_ports import (
@@ -87,11 +88,20 @@ class PersonalFinanceAgent:
         try:
             repair = bool(ledger_context and ledger_context.balance_errors_only)
             tools = list(self.model_tools)
-            guide = None if repair or whitelist or self._model_factory.demo else meta.get(
-                "guide_context"
-            )
+            guide = None if whitelist or self._model_factory.demo else meta.get("guide_context")
+            # A revision without a verified digest cannot authorize a second
+            # read through ledger_status. Only a verified absent document
+            # can be editable without resolved text on a clean ledger.
+            if meta.get("guide_text") is None and not meta.get("guide_editable"):
+                guide = None
+            elif ledger_context and ledger_context.validation_unchecked:
+                guide = None
+            elif ledger_context and ledger_context.status != "CLEAN" and (
+                not repair or meta.get("guide_text") is None
+            ):
+                guide = None
             blocks = list(meta.get("attachment_blocks", []))
-            if guide and meta.get("guide_editable") and not blocks:
+            if guide and not repair and meta.get("guide_editable") and not blocks:
                 tools.append(GUIDE_TOOL)
             ports = self._tool_dependencies_factory()
             if meta.get("attachment_store") is not None:
@@ -111,7 +121,9 @@ class PersonalFinanceAgent:
                 ledger_session = await run_blocking(
                     ports.open_ledger, workspace, ledger_config, whitelist, bool(guide)
                 )
-                turn.ledger = ledger_session
+                turn.ledger = dataclasses.replace(
+                    ledger_session, as_of=context_day(ledger_context.ledger_meta)
+                ) if ledger_context and ledger_context.ledger_meta else ledger_session
                 prompt += f"\nCurrent ledger head_sha = {ledger_session.head_sha}\n"
             if guide:
                 prompt += GUIDE_CONTEXT + f"\nGuide revision = {turn.guide_head}\n"

@@ -1,9 +1,12 @@
 """Behavioral checks for bounded snapshots and asynchronous refresh publication."""
 
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
 
-from agent_core.services.workspace import CachedWorkspaceManager, LocalGitService
+import pytest
+
+from agent_core.services.workspace import CachedWorkspaceManager, GitServiceError, LocalGitService
 
 
 def manager_for(tmp_path, bare_ledger_repo, monkeypatch, freshness=30):
@@ -207,7 +210,52 @@ def test_named_default_branch_cannot_reuse_implicit_default_cache(
         implicit = manager.acquire("owner", "ignored")
         named = manager.acquire("owner", "ignored", branch="default")
         assert implicit != named
-        assert _git(named, "branch", "--show-current") == "default"
-        assert _git(implicit, "branch", "--show-current") != "default"
+        assert _git(Path(named), "branch", "--show-current") == "default"
+        assert _git(Path(implicit), "branch", "--show-current") != "default"
+    finally:
+        manager.close()
+
+
+def test_bound_checkout_requires_a_live_branch_not_a_tag(tmp_path, bare_ledger_repo, monkeypatch):
+    from agent_core.tests.test_standalone_runtime import _git
+
+    manager = manager_for(tmp_path, bare_ledger_repo, monkeypatch)
+    _git(bare_ledger_repo, "branch", "books/live", "HEAD")
+    try:
+        first = manager.acquire("owner", "ignored", branch="books/live")
+        assert _git(Path(first), "branch", "--show-current") == "books/live"
+        _git(bare_ledger_repo, "branch", "-D", "books/live")
+        _git(bare_ledger_repo, "tag", "books/live", "HEAD")
+        # A stale origin/<name> or a detached HEAD cannot replace the bound branch.
+        with pytest.raises(GitServiceError):
+            manager.acquire("owner", "ignored", branch="books/live")
+        with pytest.raises(GitServiceError):
+            manager.acquire("another", "ignored", branch="books/live")
+    finally:
+        manager.close()
+
+
+def test_recreated_repository_does_not_inherit_recent_checkout(
+    tmp_path, bare_ledger_repo, monkeypatch,
+):
+    from agent_core.tests.test_standalone_runtime import _git
+
+    manager = manager_for(tmp_path, bare_ledger_repo, monkeypatch)
+    _git(bare_ledger_repo, "branch", "books", "HEAD")
+    args = ("owner", "ignored", None)
+    try:
+        cache = manager.acquire(*args, branch="books", github_repository_id="1001")
+        # A marker that exists only in the first cached clone.
+        (Path(cache) / "old").touch()
+        other = tmp_path / "second"
+        manager.acquire_and_copy(
+            *args, str(other), branch="books", github_repository_id="1002", read_recent=True,
+        )
+        assert (other / "data/main.beancount").is_file() and not (other / "old").exists()
+        assert Path(cache, "old").exists()
+        manager.invalidate(*args, branch="books", github_repository_id="1001")
+        keys = ("owner", str(bare_ledger_repo), "books")
+        assert not manager._recent(manager._cache_key(*keys, "1001"))
+        assert manager._recent(manager._cache_key(*keys, "1002"))
     finally:
         manager.close()

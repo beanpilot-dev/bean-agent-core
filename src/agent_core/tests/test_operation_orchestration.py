@@ -56,7 +56,8 @@ def test_request_workspace_lifecycle_cleans_successful_workspace(tmp_path: Path)
 
     git.validate_request_credentials.assert_called_once_with("repo", "token")
     cache.acquire_and_copy.assert_called_once_with(
-        "user", "repo", "token", str(workspace), None, read_recent=False, admitted_at=None
+        "user", "repo", "token", str(workspace), None, github_repository_id=None,
+        read_recent=False, admitted_at=None
     )
     git.destroy.assert_called_once_with(str(workspace))
 
@@ -191,12 +192,20 @@ async def test_read_and_warmup_handlers_preserve_failure_envelopes(tmp_path: Pat
     )
     assert stats == {
         "status": "error",
-        "error": {"code": "REPO_AUTH_FAILED", "message": "secret"},
+        "error": {"code": "REPO_AUTH_FAILED", "message": "Repository authorization failed"},
     }
+    accounts = await reads.run_accounts(
+        repo_url="repo", token="token", user_id="user", request_id="request",
+    )
+    assert accounts == stats
 
     busy_cache = Mock()
     busy_cache.acquire_and_copy.side_effect = CacheLockTimeoutError("secret cache path")
     busy_lifecycle, _, _, _ = _lifecycle(tmp_path, cache=busy_cache)
+    busy_read = await LedgerReadOperationHandler(busy_lifecycle).run_accounts(
+        repo_url="repo", token="token", user_id="user", request_id="request",
+    )
+    assert busy_read["error"]["message"] == "Workspace cache is busy"
     warmup = await CacheWarmupOperationHandler(busy_lifecycle).run(
         repo_url="repo",
         token="token",
@@ -241,15 +250,16 @@ def test_publication_invalidates_before_and_after_even_with_renamed_prefix(
     tmp_path: Path, fail: bool
 ) -> None:
     lifecycle, cache, git, workspace = _lifecycle(tmp_path)
-    invalidation = call("user", "repo", "token", "topic")
+    invalidation = call("user", "repo", "token", "topic", github_repository_id="123")
 
     def run() -> None:
         with lifecycle.open(
             repo_url="repo", token="token", user_id="user",
-            prefix="renamed_", branch="topic", publish=True,
+            prefix="renamed_", branch="topic", github_repository_id="123", publish=True,
         ):
             assert cache.invalidate.call_args_list == [invalidation]
             assert cache.acquire_and_copy.call_args.kwargs["read_recent"] is False
+            assert cache.acquire_and_copy.call_args.kwargs["github_repository_id"] == "123"
             if fail:
                 raise RuntimeError("publish failed")
 
@@ -268,7 +278,9 @@ def test_read_freshness_is_independent_of_workspace_prefix(tmp_path: Path) -> No
         repo_url="repo", token="token", user_id="user",
         prefix="bean_apply_read_", read_recent=True, admitted_at=10.0,
     ):
-        assert cache.acquire_and_copy.call_args.kwargs == {"read_recent": True, "admitted_at": 10.0}
+        assert cache.acquire_and_copy.call_args.kwargs == {
+            "read_recent": True, "admitted_at": 10.0, "github_repository_id": None
+        }
     cache.invalidate.assert_not_called()
 
 
@@ -316,12 +328,15 @@ async def test_onboarding_invalidates_only_when_confirmed(
         sidecar_main_path=None,
         sidecar_write_dir=None,
     )
-    assert cache.invalidate.call_args_list == [call("user", "repo", "token", None)] * 2
+    assert cache.invalidate.call_args_list == [
+        call("user", "repo", "token", None, github_repository_id=None)
+    ] * 2
 
 
 def test_non_chat_entry_points_keep_keyword_only_contracts() -> None:
     host = AgentOrchestrator(Mock(), Mock(), Mock())
-    common = {"repo_url": str, "token": str | None, "user_id": str, "request_id": str | None}
+    source = {"repo_url": str, "token": str | None}
+    common = {"user_id": str, "request_id": str | None}
     config = {"ledger_config": LedgerConfig | None}
     paths = {
         "entry_path": str | None,
@@ -329,7 +344,7 @@ def test_non_chat_entry_points_keep_keyword_only_contracts() -> None:
         "sidecar_write_dir": str | None,
     }
     settings = {"ledger_title": str | None, "operating_currency": str | None}
-    optional = {*config, *settings, "approval_proof"}
+    optional = {*config, *settings, "approval_proof", "branch", "github_repository_id"}
     for method, specific in (
         (host.run_accounts, config),
         (host.run_cache_warmup, config),
@@ -351,7 +366,11 @@ def test_non_chat_entry_points_keep_keyword_only_contracts() -> None:
         assert iscoroutinefunction(method)
         public = signature(method)
         assert public.return_annotation is dict
-        expected = {**common, **specific}
+        branch = (
+            {"branch": str | None, "github_repository_id": str | None}
+            if "ledger_config" in specific else {}
+        )
+        expected = {**source, **branch, **common, **specific}
         assert list(public.parameters) == list(expected)
         for name, parameter in public.parameters.items():
             assert parameter.kind is Parameter.KEYWORD_ONLY

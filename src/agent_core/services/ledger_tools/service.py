@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 from typing import Any, Literal, overload
 
 from ..beancount import Beancount, LedgerServiceError
+from ..ledger_calendar import context_day
 from ..ledger_guide import read_guide
 from ..queries import LedgerQueryService
 from ..runtime_protocol import LedgerRead, RuntimeProtocolError
@@ -26,6 +28,7 @@ class LedgerSession:
     scope: list[str] | None = None
     guide_access: bool = True
     git_env: dict[str, str] | None = None
+    as_of: date = field(default_factory=context_day)
 
     @classmethod
     def from_checkout(
@@ -93,6 +96,8 @@ class LedgerSession:
                     "sidecar_main_path": config.sidecar_main_path,
                     "included_file_count": len(included_sources(workspace, config)),
                     "operating_currencies": list(parsed.options.get("operating_currency", [])),
+                    "account_types": parsed.account_types._asdict(),
+                    "as_of": self.as_of.isoformat(),
                     "booking": str(parsed.options.get("booking_method", "")),
                     "processing_mode": "raw" if raw else "default",
                     "directive_kinds": list(catalog.KINDS),
@@ -100,7 +105,8 @@ class LedgerSession:
                     "max_argument_bytes": catalog.MAX_ARGUMENT_BYTES,
                 },
             }
-            if self.guide_access and not self.scope and not parsed.errors and not raw:
+            # Other failures were rejected above. Raw mode bypasses assertion checks.
+            if self.guide_access and not self.scope and not raw:
                 guide = read_guide(
                     workspace, config, self.head_sha, include=args.include_guide, env=self.git_env
                 )
@@ -108,6 +114,7 @@ class LedgerSession:
                 result["guide"] = {key: value for key, value in guide.items() if key != "editable"}
             return result
         if isinstance(args, catalog.Accounts):
+            day = date.fromisoformat(args.as_of) if args.as_of else self.as_of
             found = LedgerQueryService.find_accounts(
                 workspace,
                 args.query,
@@ -117,11 +124,13 @@ class LedgerSession:
                 self.scope,
                 config,
                 offset=args.offset,
+                as_of=day,
             )
             if found.status != "SUCCESS":
                 raise RuntimeProtocolError("INVALID_ARGUMENTS", "Invalid account search")
             return {
                 "rows": found.candidates,
+                "as_of": day.isoformat(),
                 "offset": args.offset,
                 "count": found.count,
                 "total": found.total,
