@@ -1,12 +1,17 @@
 """Preview and confirmed setup mutations for ledger onboarding."""
 
+import hashlib
+import hmac
+import json
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 from ..beancount import Beancount, LedgerFormatError
-from ..ledger_paths import has_direct_include
+from ..git_index import LOCAL_GIT_ENV, staged_files_match
+from ..ledger_paths import SIDECAR_HEADER, has_direct_include
 from ..workspace import GitService
 from .discovery import OnboardingDiscoveryService
 from .paths import SafePathService
@@ -58,7 +63,7 @@ class OnboardingSetupService:
                     "head_sha": head_sha,
                     "changes": [],
                 }
-        return {
+        preview: dict[str, Any] = {
             "status": "preview",
             "operation": operation,
             "head_sha": head_sha,
@@ -76,6 +81,19 @@ class OnboardingSetupService:
             "events": [{"code": f"{operation}_previewed", "severity": "info"}],
         }
 
+        if operation == "initialize_ledger":
+            with tempfile.TemporaryDirectory(prefix="bean_initial_") as folder:
+                cls.apply_initialize(folder, preview)
+                files = {}
+                for change in preview["changes"]:
+                    cls.bean_format(folder, change["path"])
+                    files[change["path"]] = Path(folder, change["path"]).read_text()
+            preview["initial_files"] = files
+            preview["digest"] = hashlib.sha256(
+                json.dumps([head_sha, files], sort_keys=True).encode()
+            ).hexdigest()
+        return preview
+
     preview = preview_setup
 
     @classmethod
@@ -85,6 +103,7 @@ class OnboardingSetupService:
         *,
         operation: SetupOperation,
         expected_head_sha: str,
+        approved_digest: str | None = None,
         repo_url: str,
         git_service: GitService,
         token: str | None,
@@ -118,6 +137,10 @@ class OnboardingSetupService:
         )
         if preview["status"] != "preview":
             return preview
+        if approved_digest is not None and not hmac.compare_digest(
+            approved_digest, preview.get("digest", "")
+        ):
+            return {"status": "error", "code": "STALE_REPOSITORY"}
         backup = Path(f"{workspace}.onboarding_backup")
         if backup.exists():
             shutil.rmtree(backup, ignore_errors=True)
@@ -142,6 +165,14 @@ class OnboardingSetupService:
             try:
                 for change in preview["changes"]:
                     formatter(workspace, change["path"])
+                    if approved_digest is not None:
+                        name = change["path"]
+                        if (
+                            Path(workspace, name).read_bytes()
+                            != preview["initial_files"][name].encode()
+                        ):
+                            cls.restore_workspace(workspace, backup)
+                            return {"status": "error", "code": "STALE_REPOSITORY"}
                 ok, _ = (bean_check or OnboardingDiscoveryService.bean_check)(
                     workspace, paths["entry_path"]
                 )
@@ -168,6 +199,7 @@ class OnboardingSetupService:
                 git_service,
                 token,
                 [change["path"] for change in preview["changes"]],
+                expected_head_sha,
             )
             if not commit["ok"]:
                 return {
@@ -175,10 +207,10 @@ class OnboardingSetupService:
                     "code": "GIT_COMMIT_FAILED",
                     "message": "Setup changes validated but could not be committed",
                 }
-            if isinstance(commit.get("push"), str) and commit["push"].startswith("PUSH_FAILED"):
+            if commit.get("push") != "PUSHED: ok":
                 return {
                     "status": "dependency_unavailable",
-                    "code": "GIT_PUSH_FAILED",
+                    "code": commit["error"] or "GIT_PUSH_FAILED",
                     "message": "Setup commit could not be pushed",
                 }
             return {
@@ -224,7 +256,7 @@ class OnboardingSetupService:
             f"{paths['include_line']}\n",
             encoding="utf-8",
         )
-        sidecar.write_text("; Agent sidecar - auto-managed\n", encoding="utf-8")
+        sidecar.write_text(SIDECAR_HEADER + "\n", encoding="utf-8")
 
     @staticmethod
     def apply_install_sidecar(workspace: str, paths: dict[str, str | None]) -> None:
@@ -232,7 +264,7 @@ class OnboardingSetupService:
         sidecar = Path(workspace, str(paths["sidecar_main_path"]))
         sidecar.parent.mkdir(parents=True, exist_ok=True)
         if not sidecar.exists():
-            sidecar.write_text("; Agent sidecar - auto-managed\n", encoding="utf-8")
+            sidecar.write_text(SIDECAR_HEADER + "\n", encoding="utf-8")
         content = entry.read_text(encoding="utf-8")
         directive = paths["include_line"]
         if not directive:
@@ -260,7 +292,7 @@ class OnboardingSetupService:
 
     @classmethod
     def starter_ledger_title(cls, value: str | None) -> str:
-        title = (value or cls.DEFAULT_LEDGER_TITLE).strip()
+        title = " ".join((value or cls.DEFAULT_LEDGER_TITLE).splitlines()).strip()
         return title[:80] or cls.DEFAULT_LEDGER_TITLE
 
     @classmethod
@@ -291,14 +323,22 @@ class OnboardingSetupService:
         git_service: GitService,
         token: str | None,
         changed_paths: list[str],
+        expected_head: str = "",
     ) -> dict[str, Any]:
         staged = subprocess.run(
-            ["git", "add", "--", *changed_paths], cwd=workspace, capture_output=True, text=True
+            ["git", "--literal-pathspecs", "add", "--", *changed_paths],
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            env=LOCAL_GIT_ENV,
         )
-        if staged.returncode != 0:
+        if staged.returncode != 0 or not staged_files_match(
+            workspace, changed_paths, LOCAL_GIT_ENV
+        ):
             return {"ok": False, "error": "stage_failed", "push": None}
         result = subprocess.run(
-            ["git", "commit", "-m", message, "--", *changed_paths],
+            ["git", "-c", "core.hooksPath=/dev/null", "commit", "-m", message],
+            env=LOCAL_GIT_ENV,
             cwd=workspace,
             capture_output=True,
             text=True,
@@ -306,7 +346,10 @@ class OnboardingSetupService:
         if result.returncode != 0:
             return {"ok": False, "error": "commit_failed", "push": None}
         try:
-            push = git_service.push(workspace, repo_url, token)
-        except Exception:
-            return {"ok": True, "error": None, "push": "PUSH_FAILED"}
+            push = git_service.push(workspace, repo_url, token, expected_parent=expected_head)
+        except Exception as exc:
+            code = getattr(exc, "failure_code", None)
+            if code not in {"PUBLICATION_CONFLICT", "PUSH_REJECTED", "PUBLICATION_UNCONFIRMED"}:
+                code = "PUBLICATION_UNCONFIRMED"
+            return {"ok": True, "error": code, "push": "PUSH_FAILED"}
         return {"ok": True, "error": None, "push": push}

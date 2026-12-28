@@ -153,6 +153,11 @@ def test_cost_purchase_approved_apply_and_tamper_rejection(
     cost_workspace: Path,
     tmp_path: Path,
 ) -> None:
+    from .conftest import MANAGED_LEDGER, mark_managed_files
+
+    mark_managed_files(cost_workspace)
+    _git(cost_workspace, "commit", "-am", "managed")
+    config = LedgerConfig(**MANAGED_LEDGER)
     remote = tmp_path / "cost-remote.git"
     _git(tmp_path, "clone", "--bare", str(cost_workspace), str(remote))
     git_service = LocalGitService(str(remote))
@@ -169,6 +174,7 @@ def test_cost_purchase_approved_apply_and_tamper_rejection(
         RuntimeExecuteRequest.model_validate(
             {
                 "execution_id": "cost_prepare",
+                "ledger": MANAGED_LEDGER,
                 "operation": "prepare_change_set",
                 "repo": {"url": str(remote), "token": "ignored-local-mode"},
                 "branch": "main",
@@ -189,6 +195,7 @@ def test_cost_purchase_approved_apply_and_tamper_rejection(
     }
     request = RuntimeExecuteRequest(
         execution_id="cost_apply",
+        ledger=MANAGED_LEDGER,
         operation="apply_sealed_plan",
         user_id="user_cost",
         branch="main",
@@ -203,10 +210,10 @@ def test_cost_purchase_approved_apply_and_tamper_rejection(
     tampered.sealed_action["payload_digest"] = "sha256:" + digest_payload(action)
     try:
         with pytest.raises(RuntimeProtocolError) as captured:
-            runtime._apply_sealed(tampered, "main", LedgerConfig())
+            runtime._apply_sealed(tampered, "main", config)
         assert captured.value.code == "PROPOSAL_INTEGRITY_FAILED"
         assert _git(remote, "rev-parse", "HEAD") == base_head
-        result = runtime._apply_sealed(request, "main", LedgerConfig())
+        result = runtime._apply_sealed(request, "main", config)
         assert result["status"] == "ok"
         assert result["receipt"]["commit_sha"] == _git(remote, "rev-parse", "HEAD")
         checkout = tmp_path / "published"

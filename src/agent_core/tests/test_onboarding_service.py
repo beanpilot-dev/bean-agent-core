@@ -154,7 +154,7 @@ class FakeGit:
     def __init__(self, fail_push: bool = False):
         self.fail_push = fail_push
 
-    def push(self, workspace: str, repo_url: str, token: str | None = None) -> str:
+    def push(self, workspace: str, repo_url: str, token=None, expected_parent=None) -> str:
         if self.fail_push:
             raise RuntimeError("push failed")
         return "PUSHED: ok"
@@ -431,7 +431,7 @@ def test_confirm_reports_push_failure(tmp_path: Path) -> None:
     )
 
     assert result["status"] == "dependency_unavailable"
-    assert result["code"] == "GIT_PUSH_FAILED"
+    assert result["code"] == "PUBLICATION_UNCONFIRMED"
 
 
 def test_onboarding_package_entry_points_preserve_facade_behavior(tmp_path: Path) -> None:

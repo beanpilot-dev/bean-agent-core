@@ -15,6 +15,7 @@ from agent_core.agent import PersonalFinanceAgent
 from agent_core.provider import RELAY_MODELS, ModelFactory, relay_url
 from agent_core.tests import test_standalone_runtime as local
 from agent_core.tests import test_standalone_ssh as ssh
+from agent_core.tests.conftest import MANAGED_LEDGER
 from agent_core.tests.test_runtime_contract import Provider, calls
 from agent_core.tests.test_standalone_runtime import (
     BASE,
@@ -153,7 +154,8 @@ async def test_private_grants_follow_tools_and_title_and_require_approval(
             await client.post(PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"})
         ).json()["binding"]
         base = _git(origin, "rev-parse", BRANCH)
-        chat = {**TURN, "conversation": {"id": "test-chat"}, "binding": binding}
+        chat = {**TURN, "conversation": {"id": "test-chat"}, "binding": binding,
+                "management_id": "a" * 32}
         response = await client.post("/agent/v1/chat", headers=AUTH, json=chat)
         result = events(response)
         assert result[-1]["type"] == "history_snapshot"
@@ -184,7 +186,7 @@ async def test_private_grants_follow_tools_and_title_and_require_approval(
         assert "Expenses:Review" not in json.dumps(sent[-1])
         intercept.assert_not_called()
         approved = _approved(binding, {"action": action, "base_head_sha": base})
-        body = approved.model_dump()
+        body = approved.model_dump(exclude_unset=True)
         applied = await client.post(PRIVATE, json=body, headers=AUTH)
         assert applied.json()["receipt"]["commit_sha"] == _git(origin, "rev-parse", BRANCH)
         replay = await client.post(PRIVATE, json=body, headers=AUTH)
@@ -222,7 +224,7 @@ async def test_hosted_relay_uses_explicit_target(monkeypatch, bare_ledger_repo, 
             **TURN,
             "conversation": {"id": "test-chat"},
             "repo": {"url": "local", "token": "ignored"},
-            "ledger": {"entry_path": "data/main.beancount", "sidecar_write_dir": "data/agent_inc"},
+            "ledger": MANAGED_LEDGER,
             "messages": [{"role": "user", "content": "previous question"}],
         }
         for path in ("chat", "conversation-title"):
@@ -344,7 +346,8 @@ async def test_chat_guide_is_snapshot_bound_and_transient(origin, monkeypatch, t
         binding = (
             await client.post(PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"})
         ).json()["binding"]
-        chat = {**TURN, "conversation": {"id": "test-chat"}, "binding": binding}
+        chat = {**TURN, "conversation": {"id": "test-chat"}, "binding": binding,
+                "management_id": "a" * 32}
         for stale_head, stale_digest in [(head, "0" * 64), ("1" * 40, digest)]:
             response = await client.post(
                 "/agent/v1/chat",
@@ -435,7 +438,7 @@ async def test_hosted_transaction_bound_to_snapshot(
             )
         ),
     )
-    ledger = {"entry_path": "data/main.beancount", "sidecar_write_dir": "data/agent_inc"}
+    ledger = MANAGED_LEDGER
     target = {
         "user_id": TURN["user_id"],
         "repo": {"url": "local", "token": "ignored"},
@@ -562,7 +565,7 @@ async def test_hosted_chat_only_drafts_isolated_guide_changes(
         "conversation": {"id": "test-chat"},
         "query": query,
         "repo": {"url": "local", "token": "ignored"},
-        "ledger": {"entry_path": "data/main.beancount", "sidecar_write_dir": "data/agent_inc"},
+        "ledger": MANAGED_LEDGER,
         "guide_context": {"branch": branch, "head_sha": head},
     }
     file = {"filename": "fixture.txt", "content_base64": base64.b64encode(query.encode()).decode()}
@@ -627,7 +630,8 @@ async def test_same_backfill_through_chat_and_mcp_has_identical_review(
         ).json()["binding"]
 
         async def execute(name, arguments):
-            payload = {**BASE, "binding": binding, "operation": name, "arguments": arguments}
+            payload = {**BASE, "binding": binding, "operation": name, "arguments": arguments,
+                       "management_id": "a" * 32}
             reply = await client.post(PRIVATE, headers=AUTH, json=payload)
             assert reply.status_code == 200
             return reply.json()
@@ -668,7 +672,7 @@ async def test_same_backfill_through_chat_and_mcp_has_identical_review(
             await client.post(
                 "/agent/v1/chat",
                 headers=AUTH,
-                json={**TURN, "conversation": {}, "binding": binding},
+                json={**TURN, "conversation": {}, "binding": binding, "management_id": "a" * 32},
             )
         )
         assert json.loads(sent[1]["messages"][-1]["content"]) == direct

@@ -187,6 +187,8 @@ class ChatOperationHandler:
                     from ...workflow.guide import resolve_guide
 
                     try:
+                        if (ledger_config and not ledger_config.managed):
+                            raise ValueError("No approved guide")
                         if preflight.validation_unchecked or conversation_meta.get(
                             "account_whitelist"
                         ):
@@ -242,6 +244,13 @@ class ChatOperationHandler:
                         if chunk.get("type") == "history_snapshot":
                             pending_history_snapshot = {**chunk, "run_id": run_id}
                             continue
+                        if (chunk.get("type") == "approval_required"
+                                and ledger_config and not ledger_config.managed):
+                            yield {
+                                "type": "fatal", "code": "WRITE_DISABLED",
+                                "message": "No approved write area",
+                            }
+                            return
                         if self._seal_preview and chunk.get("type") == "approval_required":
                             action = await run_blocking(
                                 self._seal_preview, prepared.path, user_id, chunk["pending_action"]

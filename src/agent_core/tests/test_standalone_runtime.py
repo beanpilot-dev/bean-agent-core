@@ -22,6 +22,7 @@ from pydantic import ValidationError
 
 from agent_core.services.approvals.contracts import digest_payload
 from agent_core.services.beancount import Beancount
+from agent_core.services.onboarding.management import manage_ledger
 from agent_core.services.operations.lifecycle import RequestWorkspaceLifecycle
 from agent_core.services.runtime import (
     PrivateLedgerRuntime,
@@ -82,12 +83,14 @@ def runtime_factory(tmp_path: Path, request: pytest.FixtureRequest):
 
 
 def _command(operation: str, **kwargs: object) -> StandaloneExecuteRequest:
-    return StandaloneExecuteRequest.model_validate({**BASE, "operation": operation, **kwargs})
+    return StandaloneExecuteRequest.model_validate(
+        {**BASE, "operation": operation, "management_id": "a" * 32, **kwargs}
+    )
 
 
 async def _prepare(runtime: PrivateLedgerRuntime) -> tuple[dict[str, Any], dict[str, Any]]:
     info = await runtime.execute(_command("identify_binding"))
-    assert set(info) == {"status", "binding", "preflight", "capabilities"}
+    assert set(info) == {"status", "binding", "preflight", "capabilities", "source"}
     assert info["status"] == "ok" and info["preflight"] == {"status": "CLEAN"}
     assert set(info["binding"]) == {"source_id", "branch", "config_version"}
     assert "apply_sealed_plan" in info["capabilities"]
@@ -617,7 +620,9 @@ async def test_private_http_auth_routes_and_redaction(
         result = await client.post(PRIVATE, headers=headers, json=command)
         assert result.status_code == 200 and result.json()["status"] == "ok"
         assert copied and not copied[0].exists()
-        for private in (str(origin), "Expenses:", "beancount", "head_sha", secret):
+        assert "prepare_change_set" not in result.json()["capabilities"]
+        assert result.json()["source"]["sidecar_write_dir"] is None
+        for private in (str(origin), "Expenses:", "agent_inc", "head_sha", secret):
             assert private not in result.text
         for body in (
             {**command, "repo": {"url": str(origin), "token": secret}},
@@ -716,3 +721,134 @@ async def test_origin_rejection_never_returns_a_local_commit_as_published(
     assert "receipt" not in result
     assert "private-rejection" not in json.dumps(result) + caplog.text
     assert _git(origin, "rev-parse", BRANCH) == preview["base_head_sha"]
+
+
+def _management(runtime: PrivateLedgerRuntime, approved=None):
+    git = runtime._standalone
+    assert git
+    return manage_ledger(
+        runtime._lifecycle, owner="owner", branch=BRANCH, repo_url=git.cache_identity,
+        token=None, repository_id=None, entry=git.config.entry_path, approved=approved,
+    )
+
+
+async def test_native_then_explicit_install_and_zero_commit_adoption(
+    origin: Path, runtime_factory,
+) -> None:
+    seed = origin.parent / "seed"
+    entry = seed / "data/main.beancount"
+    original = b'option "title" "Native"\r\n2020-01-01 open Assets:Cash CNY\r\n'
+    entry.write_bytes(original)
+    shutil.rmtree(seed / "data/agent_inc")
+    _git(seed, "commit", "-am", "native")
+    _git(seed, "push", "origin", "HEAD:" + BRANCH)
+    before = _git(origin, "rev-parse", BRANCH)
+    runtime = runtime_factory()
+    info = await runtime.execute(_command("identify_binding", management_id=None))
+    binding = info["binding"]
+    assert info["preflight"]["status"] == "CLEAN"
+    assert info["source"]["sidecar_write_dir"] is None
+    assert "ledger_query" in info["capabilities"]
+    assert "prepare_change_set" not in info["capabilities"]
+    common = {"binding": binding, "management_id": None}
+    result = await runtime.execute(_command(
+        "ledger_query", **common, arguments={"bql": "SELECT account FROM #accounts"},
+    ))
+    assert result["status"] == "ok" and result["count"] > 0
+    status = await runtime.execute(_command("ledger_status", **common))
+    assert status["status"] == "ok"
+    for name in ("ledger_simulate", "prepare_guide_change", "prepare_change_set"):
+        blocked = await runtime.execute(_command(name, **common))
+        assert blocked["error"]["code"] == "WRITE_DISABLED"
+    plan = _management(runtime)
+    assert plan["kind"] == "install" and plan["existing_files"] == []
+    assert _git(origin, "rev-parse", BRANCH) == before == plan["head_sha"]
+    with pytest.raises(RuntimeProtocolError, match="Recheck"):
+        _management(runtime, "0" * 64)
+    assert _git(origin, "rev-parse", BRANCH) == before
+    published = _management(runtime, plan["digest"])
+    after = _git(origin, "rev-parse", BRANCH)
+    assert after == published["head_sha"] and before == _git(origin, "rev-parse", BRANCH + "^")
+    actual = subprocess.check_output(["git", "show", BRANCH + ":data/main.beancount"], cwd=origin)
+    assert actual == original + b'include "agent_inc/main.beancount"\r\n'
+    existing = _management(runtime)
+    assert existing["kind"] == "adopt" and len(existing["existing_files"]) == 1
+    assert _management(runtime, existing["digest"])["head_sha"] == after
+    assert _git(origin, "rev-parse", BRANCH) == after
+    assert (await runtime.execute(_command(
+        "identify_binding", management_id="a" * 32,
+    )))["binding"] == binding
+
+
+@pytest.mark.parametrize("kind", [
+    "indirect", "unrelated", "wildcard", "guide", "authored_main", "authored_month",
+])
+async def test_native_never_claims_an_unrelated_layout(origin, runtime_factory, kind) -> None:
+    seed = origin.parent / "seed"
+    entry = seed / "data/main.beancount"
+    folder = seed / "data/agent_inc"
+    if kind.startswith("authored"):
+        path = (
+            folder / "main.beancount" if kind == "authored_main"
+            else next(folder.glob("20*.beancount"))
+        )
+        path.write_text(path.read_text().split("\n", 1)[1])
+    elif kind == "unrelated":
+        (folder / "personal.bean").write_text("; private\n")
+    elif kind == "guide":
+        (folder / "LEDGER.md").write_text("private\n")
+    elif kind == "indirect":
+        (seed / "data/child.bean").write_bytes(entry.read_bytes())
+        entry.write_text('include "child.bean"\n')
+    else:
+        entry.write_text('include "agent_inc/main*.beancount"\n')
+    _git(seed, "add", "data")
+    _git(seed, "commit", "-m", "ambiguous")
+    _git(seed, "push", "origin", "HEAD:" + BRANCH)
+    runtime = runtime_factory()
+    before = _git(origin, "rev-parse", BRANCH)
+    info = await runtime.execute(_command("identify_binding", management_id=None))
+    assert info["status"] == "ok" and "guide" not in info
+    with pytest.raises(RuntimeProtocolError) as exc:
+        _management(runtime)
+    assert exc.value.code == "LAYOUT_CONFLICT"
+    assert _git(origin, "rev-parse", BRANCH) == before
+
+
+async def test_reopening_does_not_restore_an_old_approval(origin, runtime_factory) -> None:
+    runtime = runtime_factory()
+    binding = (await runtime.execute(_command("identify_binding", management_id=None)))["binding"]
+    before = _git(origin, "rev-parse", BRANCH)
+    preview = await runtime.execute(_command(
+        "prepare_change_set", binding=binding, management_id="1" * 32,
+        arguments={"operations": OPERATIONS, "expected_head_sha": before},
+    ))
+    assert preview["action"]["execution_spec"]["runtime_binding"]["management_id"] == "1" * 32
+    denied = await runtime.execute(_approved(binding, preview, management_id=None))
+    assert denied["error"]["code"] == "WRITE_DISABLED"
+    with pytest.raises(RuntimeProtocolError):
+        await runtime.execute(_approved(binding, preview, management_id="2" * 32))
+    assert _git(origin, "rev-parse", BRANCH) == before
+
+
+def test_handwritten_files_added_after_activation_are_read_only(ledger_workspace: Path) -> None:
+    from agent_core.services.ledger_tools.source import SourceIndex
+    from agent_core.services.mutations.sidecar import append, splice
+    from agent_core.services.types import LedgerConfig
+
+    config = LedgerConfig(management_id="1" * 32)
+    folder = ledger_workspace / "data/agent_inc"
+    target = next(folder.glob("20*.beancount"))
+    original = target.read_bytes()
+    main = folder / "main.beancount"
+    main.write_text("; Agent sidecar - auto-managed\n" + main.read_text())
+    path = target.relative_to(ledger_workspace).as_posix()
+    workspace = str(ledger_workspace)
+    index = SourceIndex(workspace, config)
+    item = next(i for i in index._table.newest if i.path == path)
+    assert not index.get(item.ref).editable
+    with pytest.raises(ValueError, match="not marked"):
+        append(workspace, "; blocked", config)
+    with pytest.raises(ValueError, match="not marked"):
+        splice(workspace, path, [(item.start, item.text, "")], config)
+    assert target.read_bytes() == original

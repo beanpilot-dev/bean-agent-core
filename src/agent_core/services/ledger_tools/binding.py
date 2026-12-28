@@ -52,14 +52,16 @@ def runtime_binding(
     deployment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Standalone deployments identify their local source without a remote URL."""
-    target = (
+    target: dict[str, Any] = (
         {"deployment": deployment}
         if deployment is not None
         else {
-            "ledger": asdict(config),
+            "ledger": config.layout(),
             "source_digest": hashlib.sha256(repo_url.encode()).hexdigest(),
         }
     )
+    if config.management_id != "legacy":
+        target["management_id"] = config.management_id
     return {"owner": owner, "branch": branch, "base_head_sha": head, **target}
 
 

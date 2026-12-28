@@ -25,10 +25,21 @@ class SafePathService:
     def validate_repo_path(
         workspace: str, path: str, *, must_exist: bool
     ) -> PathValidation:
-        if not path or path.startswith("/"):
+        if ".." in path.split("/"):
+            return PathValidation(False, error_code="PATH_TRAVERSAL")
+        if (
+            not path or path.startswith("/") or len(path) > 300
+            or any(part in {"", ".", "..", ".git"} for part in path.split("/"))
+            or any(ord(char) < 32 or char == "\\" for char in path)
+        ):
             return PathValidation(False, error_code="INVALID_ENTRY_PATH")
         root = Path(workspace).resolve()
-        resolved = (root / path).resolve()
+        current = root
+        for part in Path(path).parts:
+            current /= part
+            if current.is_symlink():
+                return PathValidation(False, error_code="PATH_TRAVERSAL")
+        resolved = current.resolve()
         try:
             resolved.relative_to(root)
         except ValueError:

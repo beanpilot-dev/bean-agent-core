@@ -15,7 +15,7 @@ import re
 import secrets
 import subprocess
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date
 from typing import Any, get_args
 
@@ -96,6 +96,7 @@ def _config(payload: RuntimeLedger) -> LedgerConfig:
             entry_path=payload.entry_path,
             sidecar_main_path=payload.sidecar_main_path,
             sidecar_write_dir=payload.sidecar_write_dir,
+            management_id=payload.management_id,
         )
     except ValueError as exc:
         raise RuntimeProtocolError(
@@ -131,7 +132,9 @@ class PrivateLedgerRuntime:
             git = self._standalone
             if request.operation != "identify_binding" and request.binding != git.binding:
                 raise RuntimeProtocolError("BINDING_MISMATCH", "deployment binding changed")
-            return git.binding.branch, git.config, git.cache_identity, None
+            grant = request.management_id if git.write_available else None
+            config = replace(git.config, management_id=grant)
+            return git.binding.branch, config, git.cache_identity, None
         if not self._standalone and isinstance(request, RuntimeExecuteRequest):
             return (
                 _safe_branch(request.branch), _config(request.ledger),
@@ -158,6 +161,10 @@ class PrivateLedgerRuntime:
             return result
 
         try:
+            if not config.managed and request.operation in {
+                "ledger_simulate", "prepare_change_set", "prepare_guide_change", "apply_sealed_plan",
+            }:
+                return runtime_error("WRITE_DISABLED", "No approved write area")
             if request.operation == "apply_sealed_plan":
                 return self._apply_sealed(request, branch, config)
             with self._lifecycle.open(
@@ -194,13 +201,26 @@ class PrivateLedgerRuntime:
                             "status": "ok",
                             "binding": self._standalone.binding.model_dump(),
                             "preflight": response["preflight"],
-                            "capabilities": list(get_args(LedgerOperation)),
+                            "capabilities": [
+                                operation for operation in get_args(LedgerOperation)
+                                if config.managed or operation not in {
+                                    "ledger_simulate", "prepare_change_set",
+                                    "prepare_guide_change", "apply_sealed_plan",
+                                }
+                            ],
+                        }
+                        response["source"] = {
+                            "kind": self._standalone.source_kind,
+                            "entry_path": config.entry_path,
+                            "sidecar_write_dir": config.layout()["sidecar_write_dir"],
+                            "write_access": "unknown" if self._standalone.write_available
+                            else "read",
                         }
                         if request.operation == "identify_binding":
                             return response
                         response.update({"head_sha": head_sha, "branch": branch, "review_diff": True})
                     status = response["preflight"]["status"]
-                    if status in {"CLEAN", "BALANCE_ERRORS"}:
+                    if config.managed and status in {"CLEAN", "BALANCE_ERRORS"}:
                         response["guide"] = read_guide(
                             prepared.path, config, head_sha,
                             include=request.arguments.get("include_guide", False),
@@ -275,7 +295,7 @@ class PrivateLedgerRuntime:
             "status": "ok" if status != "ERROR" else "error",
             "branch": branch,
             "head_sha": head_sha,
-            "ledger": asdict(config),
+            "ledger": config.layout(),
             "preflight": {"status": status},
         }
 
@@ -490,6 +510,7 @@ class PrivateLedgerRuntime:
 
     def seal_chat_preview(
         self, workspace: str, owner: str, action: dict[str, Any],
+        *, management_id: str | None = None,
     ) -> dict[str, Any]:
         """Bind a verified chat tool result to the same review contract as MCP.
 
@@ -497,7 +518,7 @@ class PrivateLedgerRuntime:
         fetched revision, model-selected commit label or publisher for preview.
         """
         git = self._standalone
-        if not git or PendingActionService.verify_pending_action(action):
+        if not git or not management_id or PendingActionService.verify_pending_action(action):
             raise RuntimeProtocolError("VALIDATION_FAILED", "invalid chat preview")
         plan = MutationPlan.from_spec(action["execution_spec"]["mutation_plan"])
         if not plan.preconditions or not 1 <= len(plan.operations) <= MAX_OPERATIONS:
@@ -511,7 +532,8 @@ class PrivateLedgerRuntime:
             display["diff"], display["target_files"],
         )
         result = self._review(
-            workspace, git.config, owner, git.binding.branch, head, proposal, chat_action=action,
+            workspace, replace(git.config, management_id=management_id), owner,
+            git.binding.branch, head, proposal, chat_action=action,
         )
         if result.get("status") != "approval_required":
             raise RuntimeProtocolError("VALIDATION_FAILED", "cannot render chat preview")

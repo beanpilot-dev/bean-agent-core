@@ -49,12 +49,15 @@ from agent_core.services.runtime_protocol import LedgerOperation
 def test_workspace_errors_are_consistent_for_reads_and_apply(
     operation: str, failure: Exception, code: str, message: str, retryable: bool
 ) -> None:
+    from .conftest import MANAGED_LEDGER
+
     lifecycle = Mock(spec=RequestWorkspaceLifecycle)
     lifecycle.open.side_effect = failure
     runtime = PrivateLedgerRuntime(lifecycle)
     request = RuntimeExecuteRequest.model_validate(
         {
             "execution_id": "execution",
+            "ledger": MANAGED_LEDGER,
             "operation": operation,
             "repo": {"url": "fixture", "token": "fixture"},
             "user_id": "owner",

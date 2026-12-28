@@ -53,6 +53,22 @@ def ledger_workspace(tmp_path: Path) -> Path:
     return tmp_path
 
 
+MANAGED_LEDGER = {
+    "management_id": "a" * 32,
+    "entry_path": "data/main.beancount",
+    "sidecar_main_path": "data/agent_inc/main.beancount",
+    "sidecar_write_dir": "data/agent_inc",
+}
+
+
+def mark_managed_files(seed: Path) -> None:
+    from agent_core.services.ledger_paths import SIDECAR_HEADER, monthly_header
+
+    for path in (seed / "data/agent_inc").glob("*.beancount"):
+        header = SIDECAR_HEADER if path.name == "main.beancount" else monthly_header(path.stem)
+        path.write_text(header + "\n" + path.read_text())
+
+
 @pytest.fixture
 def bare_ledger_repo(tmp_path: Path, ledger_workspace: Path) -> Path:
     """Create a bare remote containing the minimal ledger."""
@@ -68,6 +84,7 @@ def bare_ledger_repo(tmp_path: Path, ledger_workspace: Path) -> Path:
         check=True,
         capture_output=True,
     )
+    mark_managed_files(seed)
     run_git(["add", "data"], seed)
     run_git(["commit", "-m", "seed ledger"], seed)
     run_git(["push", "origin", "HEAD"], seed)

@@ -24,6 +24,8 @@ def include_line(entry_path: str, sidecar_main_path: str) -> str:
 
 def check_sidecar_include(workspace: str, ledger_config: LedgerConfig | None = None) -> bool:
     config = _cfg(ledger_config)
+    if not config.managed:
+        return True
     assert config.sidecar_main_path is not None
     try:
         with open(_repo_path(workspace, config.entry_path)) as handle:
@@ -40,20 +42,20 @@ def preflight_report(
 ) -> PreflightResult:
     """Validate exactly the snapshot that subsequent read and prepare tools see."""
     config = _cfg(ledger_config)
-    assert config.sidecar_main_path is not None
     timings: dict[str, float] = {}
     validation_started = time.perf_counter()
-    if not check_sidecar_include(workspace, config):
+    if config.managed and not check_sidecar_include(workspace, config):
+        assert config.sidecar_main_path is not None
         sidecar_include = include_line(config.entry_path, config.sidecar_main_path)[9:-1]
         return PreflightResult(
             status="SETUP_REQUIRED",
             action=f'Add include "{sidecar_include}" to {config.entry_path}',
             timings_ms={"validation": _elapsed_ms(validation_started)},
         )
-    target = sidecar_target_file(config)
-    target_path = _repo_path(workspace, target)
-    populated = os.path.isfile(target_path) and os.path.getsize(target_path) > 0
-    if populated and not has_direct_include(
+    target = sidecar_target_file(config) if config.managed else None
+    target_path = _repo_path(workspace, target) if target else None
+    populated = bool(target_path and os.path.isfile(target_path) and os.path.getsize(target_path))
+    if populated and config.sidecar_main_path and target and not has_direct_include(
         _read_target(workspace, config.sidecar_main_path),
         f'include "{os.path.basename(target)}"',
         allow_glob=True,
@@ -68,8 +70,8 @@ def preflight_report(
     clean, output = Beancount.bean_check(workspace, config)
     timings["validation"] = _elapsed_ms(validation_started)
     parsed = Beancount.parsed_ledger(workspace, config)
-    required = [config.sidecar_main_path, *([target] if populated else [])]
-    if not loaded_sources_cover(workspace, parsed, required):
+    required = [path for path in (config.sidecar_main_path, target if populated else None) if path]
+    if required and not loaded_sources_cover(workspace, parsed, required):
         return PreflightResult(
             status="ERROR",
             target=target,
@@ -99,8 +101,8 @@ def preflight_report(
             parsed.entries,
             as_of=day,
             account_types=parsed.account_types,
-            target=target,
-            raw_text=_read_target(workspace, target),
+            target=target or "",
+            raw_text=_read_target(workspace, target) if target else "",
             bean_check_passed=clean and not unchecked,
             timings_ms=timings,
             facts=(

@@ -17,6 +17,8 @@ from agent_core.services.runtime import (
 )
 from agent_core.services.types import LedgerConfig
 
+from .conftest import MANAGED_LEDGER, mark_managed_files
+
 
 def _git(args: list[str], cwd: Path) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
@@ -53,7 +55,32 @@ def test_plugin_policy_scans_non_beancount_includes(tmp_path: Path) -> None:
         enforce_plugin_policy(str(tmp_path), LedgerConfig())
 
 
+@pytest.mark.parametrize("pattern", ["*/ledger.bean", "**/ledger.bean", "books/*/*.bean"])
+def test_scans_every_glob_component_before_loading(tmp_path: Path, pattern: str) -> None:
+    data = tmp_path / "data"
+    book = data / "books" / "2026" if pattern.startswith("books") else data / "books"
+    book.mkdir(parents=True)
+    (data / "main.beancount").write_text(f'include "{pattern}"\n')
+    (book / "ledger.bean").write_text('; plugin "disabled by comment"\n')
+    enforce_plugin_policy(str(tmp_path), LedgerConfig(management_id=None))
+    (book / "ledger.bean").write_text('plugin "untrusted.module"\n')
+    with pytest.raises(RepositoryPluginRejectedError):
+        enforce_plugin_policy(str(tmp_path), LedgerConfig(management_id=None))
+
+
+def test_rejects_symlink_ancestors_in_entry_and_globs(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "main.beancount").write_text('include "*/*.bean"\n')
+    (data / "books").symlink_to(tmp_path)
+    (tmp_path / "plain.bean").write_text("; ledger\n")
+    for path in ["data/main.beancount", "data/books/plain.bean"]:
+        with pytest.raises(RepositoryPluginRejectedError):
+            enforce_plugin_policy(str(tmp_path), LedgerConfig(path, management_id=None))
+
+
 def _initialize_runtime_repo(workspace: Path) -> None:
+    mark_managed_files(workspace)
     _git(["init", "-b", "main"], workspace)
     _git(["config", "user.email", "test@example.com"], workspace)
     _git(["config", "user.name", "Test"], workspace)
@@ -82,6 +109,7 @@ def _hosted(workspace):
                     "execution_id": "fixture",
                     "operation": operation,
                     "repo": {"url": "https://example.invalid/repo", "token": "token"},
+                    "ledger": MANAGED_LEDGER,
                     "user_id": "owner",
                     "branch": "main",
                     "arguments": arguments,
@@ -99,7 +127,9 @@ def test_private_runtime_tools_are_model_independent(ledger_workspace):
 
     _initialize_runtime_repo(ledger_workspace)
     call = _hosted(ledger_workspace)
-    session = LedgerSession.from_checkout(str(ledger_workspace), LedgerConfig(), None, True)
+    session = LedgerSession.from_checkout(
+        str(ledger_workspace), LedgerConfig(management_id="a" * 32), None, True
+    )
     head = call("ledger_status")["head_sha"]
     assert session.head_sha == head
     ref = call("ledger_directives", text="Lunch")["rows"][0]["ref"]
@@ -228,3 +258,19 @@ def test_hosted_publication_never_guesses_or_retries_ambiguous_push(ledger_works
         response = apply({"ok": False, "failure_code": code})
         assert response["error"]["code"] == code
         assert not response["error"]["retryable"]
+
+
+@pytest.mark.parametrize("directory, main", [
+    ("data/agent_inc", None),
+    ("data/agent_inc", "other/main.beancount"),
+    ("data/agent_inc", "data/agent_inc/other.beancount"),
+    (".", "./main.beancount"),
+    (".git", ".git/main.beancount"),
+    ("data", "data/main.beancount"),
+    ("data//inc", "data/inc/main.beancount"),
+])
+def test_explicit_scope_is_never_inferred_or_corrected(directory, main):
+    with pytest.raises(ValueError):
+        LedgerConfig(
+            management_id="b" * 32, sidecar_write_dir=directory, sidecar_main_path=main,
+        )

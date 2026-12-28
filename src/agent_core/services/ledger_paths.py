@@ -13,12 +13,16 @@ from .types import LedgerConfig
 
 def sidecar_target_file(ledger_config: LedgerConfig | None = None) -> str:
     config = _cfg(ledger_config)
+    if not config.managed:
+        raise ValueError("No managed write area")
     return f"{config.sidecar_write_dir}/{date.today():%Y-%m}.beancount"
 
 
 def is_sidecar_path(relative_path: str, ledger_config: LedgerConfig | None = None) -> bool:
     """Return whether a normalized repository path is inside the sidecar."""
     config = _cfg(ledger_config)
+    if not config.managed:
+        return False
     path = PurePosixPath(relative_path)
     write_dir = PurePosixPath(config.sidecar_write_dir)
     return (
@@ -42,6 +46,30 @@ def is_managed_ledger_path(relative_path: str, config: LedgerConfig) -> bool:
             or re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])\.beancount", path.name) is not None
         )
     )
+
+
+SIDECAR_HEADER = "; Agent sidecar - auto-managed"
+LEGACY_SIDECAR_HEADER = "; Agent sidecar — auto-managed, do not edit manually"
+
+
+def monthly_header(stem: str) -> str:
+    return f"; Agent-generated transactions — {stem}"
+
+
+def has_management_header(path: Path, config: LedgerConfig) -> bool:
+    """A matching name alone never designates an existing file for writes."""
+    if path.is_symlink() or not path.is_file() or not config.sidecar_main_path:
+        return False
+    headers = (
+        (SIDECAR_HEADER, LEGACY_SIDECAR_HEADER)
+        if path.name == PurePosixPath(config.sidecar_main_path).name
+        else (monthly_header(path.stem),)
+    )
+    try:
+        with path.open("rb") as source:
+            return source.readline(128).rstrip(b"\r\n") in {h.encode() for h in headers}
+    except OSError:
+        return False
 
 
 _INCLUDE = re.compile(r'\s*include\s+"([^"]+)"\s*(?:;.*)?')

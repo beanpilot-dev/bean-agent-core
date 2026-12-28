@@ -221,3 +221,39 @@ async def test_lost_push_response_gets_one_read_only_check(
         assert result["error"]["code"] == "PUBLICATION_UNCONFIRMED"
         assert not result["error"]["retryable"]
         assert "receipt" not in result
+
+
+async def test_read_first_ssh_never_probes_with_a_push(peer, origin, runtime_factory):
+    seed = origin.parent / "seed"
+    (seed / "data/main.beancount").write_text("2025-01-01 open Assets:Cash CNY\n")
+    shutil.rmtree(seed / "data/agent_inc")
+    _git(seed, "commit", "-am", "native")
+    _git(seed, "push", "origin", "HEAD:" + BRANCH)
+    (peer.directory / "readonly").touch()
+    before = _git(origin, "rev-parse", BRANCH)
+    runtime = runtime_factory()
+    for _ in range(2):
+        info = await runtime.execute(_command("identify_binding", management_id=None))
+        assert info["status"] == "ok" and info["source"]["kind"] == "ssh"
+        assert info["source"]["write_access"] == "unknown"
+        assert "prepare_change_set" not in info["capabilities"]
+        result = await runtime.execute(_command(
+            "ledger_query", binding=info["binding"], management_id=None,
+            arguments={"bql": "SELECT account FROM #accounts"},
+        ))
+        assert result["count"] > 0
+    preview = local._management(runtime)
+    assert preview["kind"] == "install" and preview["head_sha"] == before
+    assert _git(origin, "rev-parse", BRANCH) == before
+    with pytest.raises(RuntimeProtocolError) as failure:
+        local._management(runtime, preview["digest"])
+    assert failure.value.code in {"PUSH_REJECTED", "REPO_AUTH_FAILED", "PUBLICATION_UNCONFIRMED"}
+    assert _git(origin, "rev-parse", BRANCH) == before
+    (peer.directory / "readonly").unlink()
+    configured = local._management(runtime, preview["digest"])
+    assert configured["head_sha"] == _git(origin, "rev-parse", BRANCH)
+    assert _git(origin, "rev-parse", BRANCH + "^") == before
+    (peer.directory / "readonly").touch()
+    adopted = local._management(runtime)
+    assert adopted["kind"] == "adopt"
+    assert local._management(runtime, adopted["digest"])["head_sha"] == configured["head_sha"]

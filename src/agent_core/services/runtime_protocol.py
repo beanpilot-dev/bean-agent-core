@@ -27,12 +27,17 @@ class RuntimeRepo(BaseModel):
     github_repository_id: GitHubRepositoryId | None = None
 
 
+# Omitted and null grants both mean native read-only, including during upgrades.
+ManagementId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+
+
 class RuntimeLedger(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     entry_path: str = Field(default="data/main.beancount", max_length=300)
     sidecar_main_path: str | None = Field(default=None, max_length=300)
     sidecar_write_dir: str = Field(default="data/agent_inc", max_length=300)
+    management_id: ManagementId | None = None
 
 
 class _RuntimeCommand(BaseModel):
@@ -108,6 +113,7 @@ class StandaloneExecuteRequest(_RuntimeCommand):
     execution_id: str = Field(pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
     request_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
     operation: LedgerOperation | Literal["identify_binding"]
+    management_id: ManagementId | None = None
     binding: DeploymentBinding | None = None
 
     @model_validator(mode="after")

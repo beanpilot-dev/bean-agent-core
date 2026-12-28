@@ -128,3 +128,13 @@ def test_seeded_demo_approval_is_the_same_bound_native_candidate(tmp_path: Path)
         assert isinstance(receipt, ApplyReceipt)
     finally:
         git.close()
+
+
+def test_demo_template_has_fixed_local_writes_without_an_owner_grant(monkeypatch):
+    from agent_core import main
+
+    monkeypatch.setattr(main, "_demo", True)
+    payload = main.LedgerPayload(entry_path="other.bean", sidecar_write_dir="other")
+    config = main._ledger_config(payload)
+    assert config.managed and config.entry_path == "data/main.beancount"
+    assert config.sidecar_write_dir == "data/agent_inc"

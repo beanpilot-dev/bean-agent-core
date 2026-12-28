@@ -66,6 +66,15 @@ async def test_cloud_requires_selected_repository_on_bound_routes(monkeypatch):
                                 json={"user_id": "test", "execution_id": "test", "repo": repo,
                                       "branch": "main", "operation": "preflight"})
         assert res.status_code == 422
+        assert main._ledger_config(None).managed is False
+        for grant in ({}, {"management_id": None}):
+            res = await client.post(
+                "/ledger/v1/execute", headers={"x-agent-core-secret": "fixture"},
+                json={"user_id": "test", "execution_id": "test",
+                      "repo": {**repo, "github_repository_id": "42"},
+                      "branch": "main", "operation": "prepare_change_set", "ledger": grant},
+            )
+            assert res.json()["error"]["code"] == "WRITE_DISABLED"
         res = await client.post("/agent/run", json={
             "repo_url": "fixture", "token": "private", "query": "fixture",
         })
@@ -547,6 +556,7 @@ async def test_stats_and_accounts_json_endpoints(
         "user_id": "user",
         "request_id": "request",
         "ledger": {
+            "management_id": "a" * 32,
             "entry_path": "books/root.beancount",
             "sidecar_main_path": "books/agent_sidecar/main.beancount",
             "sidecar_write_dir": "books/agent_sidecar",
@@ -602,10 +612,14 @@ async def test_onboarding_confirm_accepts_empty_expected_head_for_clean_repo(
         response = await client.post(
             "/agent/onboarding/setup/confirm",
             json={
-                "repo": {"url": "ignored", "token": "ignored"},
+                "repo": {
+                    "url": "ignored", "token": "ignored",
+                    "branch": "main", "github_repository_id": "123",
+                },
                 "user_id": "user",
                 "request_id": "request",
                 "operation": "initialize_ledger",
+                "approved_digest": "1" * 64,
                 "entry_path": "data/main.beancount",
                 "sidecar_main_path": "data/agent_inc/main.beancount",
                 "sidecar_write_dir": "data/agent_inc",

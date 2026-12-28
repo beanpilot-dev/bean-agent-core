@@ -66,8 +66,13 @@ from agent_core.provider import (
     validate_model_name,
 )
 from agent_core.services.demo_git import DemoGitService, prepare_example
+from agent_core.services.onboarding.management import manage_ledger
 from agent_core.services.operations.blocking import run_blocking
-from agent_core.services.operations.lifecycle import RequestWorkspaceLifecycle
+from agent_core.services.operations.lifecycle import (
+    RequestWorkspaceLifecycle,
+    WorkspaceGitError,
+    WorkspacePluginError,
+)
 from agent_core.services.orchestrator import AgentOrchestrator
 from agent_core.services.runtime import (
     PrivateLedgerRuntime,
@@ -75,7 +80,7 @@ from agent_core.services.runtime import (
     RuntimeProtocolError,
     StandaloneExecuteRequest,
 )
-from agent_core.services.runtime_protocol import DeploymentBinding, GitHubRepositoryId
+from agent_core.services.runtime_protocol import DeploymentBinding, GitHubRepositoryId, ManagementId
 from agent_core.services.standalone_git import StandaloneGitService
 from agent_core.services.tool_ports import create_workflow_tool_dependencies
 from agent_core.services.types import LedgerConfig
@@ -224,13 +229,10 @@ def _ledger_workspace(prefix: str) -> str:
     return tempfile.mkdtemp(prefix=prefix, dir=parent)
 
 
-_runtime = PrivateLedgerRuntime(
-    RequestWorkspaceLifecycle(
-        _cache_manager,
-        _git_service,
-        workspace_factory=_ledger_workspace,
-    )
+_ledger_lifecycle = RequestWorkspaceLifecycle(
+    _cache_manager, _git_service, workspace_factory=_ledger_workspace,
 )
+_runtime = PrivateLedgerRuntime(_ledger_lifecycle)
 
 try:
     _cache_manager.cleanup_expired()
@@ -454,6 +456,7 @@ class StatsConversationMeta(BaseModel):
 
 
 class LedgerPayload(BaseModel):
+    management_id: ManagementId | None = None
     entry_path: str
     sidecar_main_path: str | None = None
     sidecar_write_dir: str
@@ -505,6 +508,7 @@ class ChatGuide(BaseModel):
 
 
 class RelayChatRequest(RelayTitleRequest):
+    management_id: ManagementId | None = None
     as_of: CalendarDay | None = None
     guide_context: ChatGuide | None = None
     agent_run_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
@@ -587,7 +591,7 @@ class CheckPendingActionBatchRequest(BaseModel):
 
 
 class OnboardingDiscoveryRequest(BaseModel):
-    repo: RepoInfo
+    repo: SelectedRepo
     user_id: str
     request_id: str | None = None
     entry_path: str | None = None
@@ -595,7 +599,8 @@ class OnboardingDiscoveryRequest(BaseModel):
 
 
 class OnboardingSetupRequest(BaseModel):
-    repo: RepoInfo
+    approved_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    repo: SelectedRepo
     user_id: str
     request_id: str | None = None
     operation: str
@@ -608,12 +613,16 @@ class OnboardingSetupRequest(BaseModel):
 
 
 def _ledger_config(payload: LedgerPayload | None) -> LedgerConfig | None:
+    if _demo:
+        # Guest workspaces have a fixed isolated template with no external origin.
+        return LedgerConfig()
     if payload is None:
-        return None
+        return LedgerConfig(management_id=None) if _mode == "cloud" else None
     return LedgerConfig(
         entry_path=payload.entry_path,
         sidecar_main_path=payload.sidecar_main_path,
         sidecar_write_dir=payload.sidecar_write_dir,
+        management_id=payload.management_id,
     )
 
 
@@ -651,7 +660,7 @@ async def health():
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
-    if request.url.path == "/ledger/v1/execute" or request.url.path.startswith("/agent/"):
+    if request.url.path.startswith("/ledger/v1/") or request.url.path.startswith("/agent/"):
         # FastAPI's default validation response includes rejected input values.
         return _error_envelope("INVALID_REQUEST", "Invalid private ledger request", 422)
     return await request_validation_exception_handler(request, exc)
@@ -673,6 +682,52 @@ def _private_auth(request: Request) -> JSONResponse | None:
     ):
         return _error_envelope("UNAUTHORIZED", "Private ledger runtime authentication failed", 401)
     return None
+
+
+class ManagementRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(min_length=1, max_length=200)
+    request_id: str | None = Field(default=None, max_length=128)
+    repo: SelectedRepo | None = None
+    entry_path: str | None = Field(default=None, min_length=1, max_length=300)
+    binding: DeploymentBinding | None = None
+    approved_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+@app.post("/ledger/v1/management")
+async def ledger_management(req: ManagementRequest, request: Request):
+    """Owner setup only. The caller must claim an exact preview before confirmation."""
+    if error := _private_auth(request):
+        return error
+    if isinstance(_git_service, StandaloneGitService):
+        if req.repo or req.entry_path or req.binding != _git_service.binding:
+            return _error_envelope("BINDING_MISMATCH", "Check the configured binding", 409)
+        branch = _git_service.binding.branch
+        entry = _git_service.config.entry_path
+        url, token, repository_id = _git_service.cache_identity, None, None
+    elif (
+        not _demo and req.repo and req.repo.branch and req.repo.github_repository_id
+        and not req.binding and req.entry_path
+    ):
+        branch, entry = req.repo.branch, req.entry_path
+        url, token, repository_id = req.repo.url, req.repo.token, req.repo.github_repository_id
+    else:
+        return _error_envelope("INVALID_REQUEST", "Expected a selected ledger", 400)
+    try:
+        return await run_blocking(
+            manage_ledger, _ledger_lifecycle, owner=req.user_id, branch=branch, repo_url=url,
+            token=token, repository_id=repository_id, entry=entry, approved=req.approved_digest,
+        )
+    except RuntimeProtocolError as exc:
+        return _error_envelope(exc.code, "Check the ledger setup", 409)
+    except WorkspacePluginError:
+        return _error_envelope("UNSAFE_LEDGER", "Check the ledger setup", 409)
+    except WorkspaceGitError as exc:
+        return _error_envelope(exc.code, "Check repository access", 409)
+    except Exception as exc:
+        logger.error("ledger-management failed error_type=%s", type(exc).__name__)
+        code = "PUBLICATION_UNCONFIRMED" if req.approved_digest else "LAYOUT_CONFLICT"
+        return _error_envelope(code, "Check the repository before continuing", 409)
 
 
 @app.post("/ledger/v1/execute")
@@ -806,10 +861,14 @@ def _stream_chat(req: ChatRequest | RelayChatRequest, factory: ModelFactory | No
             model_factory=ModelFactory(_relay, relay_provider=req.provider),
             standalone=_standalone,
         )
+        from functools import partial
+
         orchestrator = AgentOrchestrator(
             agent, _cache_manager, _git_service, workspace_factory=_ledger_workspace,
             branch=git.binding.branch if git else None,
-            seal_preview=_runtime.seal_chat_preview if git else None,
+            seal_preview=partial(
+                _runtime.seal_chat_preview, management_id=req.management_id
+            ) if git else None,
         )
     else:
         api_key = req.api_key
@@ -830,7 +889,12 @@ def _stream_chat(req: ChatRequest | RelayChatRequest, factory: ModelFactory | No
             return _error_envelope("BINDING_MISMATCH", "Deployment binding changed", 409)
         repo_url, token = _git_service.cache_identity, None
         workspace_path = None
-        ledger_config = _git_service.config
+        from dataclasses import replace
+
+        ledger_config = replace(
+            _git_service.config,
+            management_id=req.management_id if _git_service.write_available else None,
+        )
     else:
         if req.repo is None:
             return _error_envelope("INVALID_REQUEST", "Repository required", 400)
@@ -1288,6 +1352,8 @@ async def agent_onboarding_discover(req: OnboardingDiscoveryRequest):
     )
     result = await _orchestrator.run_onboarding_discovery(
         repo_url=req.repo.url,
+        branch=req.repo.branch,
+        github_repository_id=req.repo.github_repository_id,
         token=req.repo.token,
         user_id=req.user_id,
         request_id=req.request_id,
@@ -1312,7 +1378,9 @@ async def agent_onboarding_discover(req: OnboardingDiscoveryRequest):
 
 
 def _valid_setup_operation(operation: str) -> bool:
-    return operation in {"initialize_ledger", "install_sidecar"}
+    return operation == "initialize_ledger" or (
+        _mode != "cloud" and operation == "install_sidecar"
+    )
 
 
 @_agent_routes.post("/agent/onboarding/setup/preview")
@@ -1328,6 +1396,8 @@ async def agent_onboarding_setup_preview(req: OnboardingSetupRequest):
     )
     result = await _orchestrator.run_onboarding_setup_preview(
         repo_url=req.repo.url,
+        branch=req.repo.branch,
+        github_repository_id=req.repo.github_repository_id,
         token=req.repo.token,
         user_id=req.user_id,
         request_id=req.request_id,
@@ -1363,6 +1433,8 @@ async def agent_onboarding_setup_confirm(req: OnboardingSetupRequest):
     start_time = time.monotonic()
     if not _valid_setup_operation(req.operation):
         return _error_envelope("INVALID_REQUEST", "Unsupported setup operation", 400)
+    if _mode == "cloud" and not req.approved_digest:
+        return _error_envelope("PREVIEW_REQUIRED", "Confirm the current preview", 409)
     if req.expected_head_sha is None:
         return _error_envelope("INVALID_REQUEST", "expected_head_sha is required", 400)
     logger.info(
@@ -1374,11 +1446,14 @@ async def agent_onboarding_setup_confirm(req: OnboardingSetupRequest):
     )
     result = await _orchestrator.run_onboarding_setup_confirm(
         repo_url=req.repo.url,
+        branch=req.repo.branch,
+        github_repository_id=req.repo.github_repository_id,
         token=req.repo.token,
         user_id=req.user_id,
         request_id=req.request_id,
         operation=req.operation,  # type: ignore[arg-type]
         expected_head_sha=req.expected_head_sha,
+        approved_digest=req.approved_digest,
         entry_path=req.entry_path,
         sidecar_main_path=req.sidecar_main_path,
         sidecar_write_dir=req.sidecar_write_dir,

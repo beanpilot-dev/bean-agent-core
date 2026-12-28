@@ -9,9 +9,12 @@ from typing import Sequence
 
 from ..beancount import Beancount, _cfg, _repo_path
 from ..ledger_paths import (
+    LEGACY_SIDECAR_HEADER,
     has_direct_include,
+    has_management_header,
     is_managed_ledger_path,
     is_sidecar_path,
+    monthly_header,
     sidecar_target_file,
 )
 from ..types import LedgerConfig
@@ -48,6 +51,11 @@ def _require_sidecar_path(
         or not resolved_candidate.is_relative_to(resolved_write_root)
     ):
         raise ValueError("Sidecar mutation path must stay inside the workspace")
+    if (
+        not guide and config.management_id != "legacy" and candidate.exists()
+        and not has_management_header(candidate, config)
+    ):
+        raise ValueError("Existing ledger file is not marked for managed writes")
     return normalized
 
 
@@ -62,7 +70,7 @@ def ensure_sidecar(workspace: str, ledger_config: LedgerConfig | None = None) ->
     target_existed = os.path.exists(target_path)
     if not target_existed:
         with open(target_path, "w") as handle:
-            handle.write(f"; Agent-generated transactions — {date.today():%Y-%m}\n")
+            handle.write(monthly_header(f"{date.today():%Y-%m}") + "\n")
     main_path = _repo_path(workspace, config.sidecar_main_path)
     os.makedirs(os.path.dirname(main_path), exist_ok=True)
     include_line = f'include "{date.today():%Y-%m}.beancount"\n'
@@ -81,7 +89,7 @@ def ensure_sidecar(workspace: str, ledger_config: LedgerConfig | None = None) ->
                 if not existing.endswith("\n"):
                     handle.write("\n")
             else:
-                handle.write("; Agent sidecar — auto-managed, do not edit manually\n")
+                handle.write(LEGACY_SIDECAR_HEADER + "\n")
             handle.write(include_line)
     Beancount.invalidate_cache(workspace, config)
     return target

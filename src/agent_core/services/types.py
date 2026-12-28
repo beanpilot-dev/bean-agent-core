@@ -254,9 +254,42 @@ class LedgerConfig:
     entry_path: str = "data/main.beancount"
     sidecar_main_path: str | None = "data/agent_inc/main.beancount"
     sidecar_write_dir: str = "data/agent_inc"
+    # The host sends null for an unadopted source, even if a directory exists.
+    management_id: str | None = "legacy"
+
+    @property
+    def managed(self) -> bool:
+        return bool(self.management_id)
+
+    def layout(self) -> dict[str, str | None]:
+        return {
+            "entry_path": self.entry_path,
+            "sidecar_main_path": self.sidecar_main_path,
+            "sidecar_write_dir": self.sidecar_write_dir if self.managed else None,
+        }
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "entry_path", _normalize_repo_path(self.entry_path))
+        entry = self.entry_path
+        object.__setattr__(self, "entry_path", _normalize_repo_path(entry))
+        if not self.managed:
+            object.__setattr__(self, "sidecar_main_path", None)
+            object.__setattr__(self, "sidecar_write_dir", "")
+            return
+        if self.management_id != "legacy":
+            # Never repair or infer a different scope on an authorized request.
+            for path in (entry, self.sidecar_write_dir, self.sidecar_main_path):
+                if (
+                    not path or _normalize_repo_path(path) != path
+                    or any(part in {"", ".", ".git"} for part in path.split("/"))
+                    or any(ord(char) < 32 or char == "\\" for char in path)
+                ):
+                    raise ValueError("invalid management scope")
+            if (
+                self.sidecar_main_path != f"{self.sidecar_write_dir}/main.beancount"
+                or PurePosixPath(self.entry_path).is_relative_to(self.sidecar_write_dir)
+            ):
+                raise ValueError("invalid management scope")
+            return
         object.__setattr__(
             self,
             "sidecar_write_dir",

@@ -5,9 +5,12 @@ directives.  Private runtime requests must inspect the repository before any
 loader/parser call so untrusted repository code is never executed implicitly.
 """
 
-import re
 from collections import deque
+from fnmatch import fnmatchcase
+from glob import has_magic
 from pathlib import Path
+
+from beancount.parser import lexer
 
 from .types import LedgerConfig
 
@@ -16,17 +19,18 @@ class RepositoryPluginRejectedError(ValueError):
     """The repository asks Beancount to execute a plugin."""
 
 
-_INCLUDE_RE = re.compile(r'^\s*include\s+"([^"]+)"\s*(?:;.*)?$')
-_PLUGIN_RE = re.compile(r"^\s*plugin(?:\s|\t)")
 _MAX_FILES = 256
-_MAX_FILE_BYTES = 2_000_000
+MAX_FILE_BYTES = 2_000_000
 _MAX_TOTAL_BYTES = 16_000_000
 
 
 def _relative_include(root: Path, including: Path, included: str) -> list[Path]:
     """Resolve one include without allowing path or symlink escapes."""
     requested = Path(included)
-    if requested.is_absolute() or ".." in requested.parts or "\\" in included:
+    if (
+        not including.is_relative_to(root) or requested.is_absolute()
+        or ".." in requested.parts or "\\" in included
+    ):
         raise RepositoryPluginRejectedError(
             "Repository include paths must stay inside the private workspace"
         )
@@ -34,31 +38,48 @@ def _relative_include(root: Path, including: Path, included: str) -> list[Path]:
         raise RepositoryPluginRejectedError(
             "Repository include paths must stay inside the ledger workspace"
         )
-    pattern = including.parent / requested
-    matches = (
-        sorted(pattern.parent.glob(pattern.name))
-        if any(char in included for char in "*?[")
-        else [pattern]
-    )
-    safe: list[Path] = []
-    for candidate in matches:
-        if candidate.is_symlink() or any(parent.is_symlink() for parent in candidate.parents):
-            raise RepositoryPluginRejectedError(
-                "Repository include symlinks are disabled for private runtime requests"
+    # Beancount uses recursive glob expansion relative to each source. Check
+    # every directory component *before* descending, including wildcard matches.
+    if not requested.parts or any(ord(char) < 32 for char in included):
+        raise RepositoryPluginRejectedError("Invalid repository include")
+    paths: list[Path] = []
+    remaining = [(including.parent, 0)]
+    visited: set[tuple[Path, int]] = set()
+    while remaining:
+        parent, index = remaining.pop()
+        if (parent, index) in visited:
+            continue
+        visited.add((parent, index))
+        if len(visited) > 4096:
+            raise RepositoryPluginRejectedError("Repository include expansion exceeds limit")
+        part = requested.parts[index]
+        last = index == len(requested.parts) - 1
+        if part == "**" and not last:
+            remaining.append((parent, index + 1))
+        if has_magic(part):
+            candidates = (
+                child for child in parent.iterdir()
+                if (part.startswith(".") or not child.name.startswith("."))
+                and fnmatchcase(child.name, part)
             )
-        try:
-            resolved = candidate.resolve(strict=False)
-            resolved.relative_to(root)
-        except (OSError, ValueError) as exc:
-            raise RepositoryPluginRejectedError(
-                "Repository include paths must stay inside the private workspace"
-            ) from exc
-        if not candidate.exists() or not candidate.is_file():
-            raise RepositoryPluginRejectedError(
-                "Repository include could not be evaluated safely"
-            )
-        safe.append(candidate)
-    return safe
+        else:
+            candidates = iter((parent / part,))
+        for child in candidates:
+            if child.is_symlink() or child.name == ".git":
+                raise RepositoryPluginRejectedError("Unsafe repository include")
+            if last and child.is_file():
+                paths.append(child)
+            elif child.is_dir() and not last:
+                if has_magic(child.name):
+                    raise RepositoryPluginRejectedError("Ambiguous include directory")
+                remaining.append((child, index if part == "**" else index + 1))
+            elif last and child.is_dir():
+                raise RepositoryPluginRejectedError("Include must match files")
+            if len(paths) > _MAX_FILES or len(remaining) > 4096:
+                raise RepositoryPluginRejectedError("Repository include expansion exceeds limit")
+    if not paths:
+        raise RepositoryPluginRejectedError("Repository include could not be evaluated safely")
+    return paths
 
 
 def enforce_plugin_policy(workspace: str, config: LedgerConfig | None = None) -> None:
@@ -74,8 +95,11 @@ def enforce_plugin_policy(workspace: str, config: LedgerConfig | None = None) ->
     ledger_config = config or LedgerConfig()
     try:
         entry = root / ledger_config.entry_path
+        entry.relative_to(root)
+        if entry.resolve(strict=False) != entry or has_magic(str(entry.parent)):
+            raise ValueError("Unsafe entry path")
         entry.resolve(strict=False).relative_to(root)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         raise RepositoryPluginRejectedError(
             "Repository plugin policy could not be evaluated"
         ) from exc
@@ -102,26 +126,26 @@ def enforce_plugin_policy(workspace: str, config: LedgerConfig | None = None) ->
                     "Repository ledger files must be regular files"
                 )
             size = path.stat().st_size
-            if size > _MAX_FILE_BYTES or total_bytes + size > _MAX_TOTAL_BYTES:
+            if size > MAX_FILE_BYTES or total_bytes + size > _MAX_TOTAL_BYTES:
                 raise RepositoryPluginRejectedError(
                     "Repository ledger input exceeds the private runtime bound"
                 )
             total_bytes += size
             text = path.read_text(encoding="utf-8", errors="strict")
-            # Both patterns require these exact case-sensitive keywords.
-            # Ordinary transaction shards can reject both in native string
-            # searches without allocating a line list or running two regexes
-            # per posting. Always validate size, encoding and paths above.
+            # Shards without either keyword need no second tokenization.
+            # Use the native lexer so escapes, multiline strings and comments
+            # have exactly the same meaning here and in the loader.
             if "include" not in text and "plugin" not in text:
                 continue
-            for line in text.splitlines():
-                if _PLUGIN_RE.match(line):
+            include = False
+            for token, _, _, value in lexer.lex_iter_string(text):
+                if token == "PLUGIN":
                     raise RepositoryPluginRejectedError(
                         "Executable Beancount plugins are disabled for private runtime requests"
                     )
-                include = _INCLUDE_RE.match(line)
-                if include:
-                    pending.extend(_relative_include(root, path, include.group(1)))
+                if include and token == "STRING" and isinstance(value, str):
+                    pending.extend(_relative_include(root, path, value))
+                include = token == "INCLUDE"
         except UnicodeDecodeError as exc:
             raise RepositoryPluginRejectedError(
                 "Repository ledger text is not valid UTF-8"

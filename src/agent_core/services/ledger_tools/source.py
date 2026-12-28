@@ -16,7 +16,7 @@ from beancount.core import data, getters
 from beancount.parser import lexer, parser
 
 from ..beancount import Beancount, _ParsedLedger
-from ..ledger_paths import is_managed_ledger_path
+from ..ledger_paths import has_management_header, is_managed_ledger_path
 from ..mutations.facts import SemanticFact
 from ..mutations.sidecar import _require_sidecar_path
 from ..runtime_protocol import RuntimeProtocolError
@@ -249,7 +249,7 @@ class SourceIndex:
         self._scope = scope
         self._workspace = workspace
         self._config = config
-        self._managed: set[str] = set()
+        self._managed: dict[str, bool] = {}
         self._table = parsed.index(SourceTable, lambda: SourceTable(root, parsed, paths))
 
     def _authorize(self, item: Authored) -> Authored:
@@ -258,9 +258,14 @@ class SourceIndex:
         # All includes have already passed _sources. Check write eligibility
         # only for files actually on this page and never across requests.
         if item.path not in self._managed:
-            if not is_managed_ledger_path(item.path, self._config):
-                return item
-            self._managed.add(_require_sidecar_path(self._workspace, item.path, self._config))
+            self._managed[item.path] = is_managed_ledger_path(item.path, self._config) and (
+                self._config.management_id == "legacy"
+                or has_management_header(Path(self._workspace, item.path), self._config)
+            )
+            if self._managed[item.path]:
+                _require_sidecar_path(self._workspace, item.path, self._config)
+        if not self._managed[item.path]:
+            return item
         scope = self._scope
         if scope and (not item.names or not all(account_in_scope(n, scope) for n in item.names)):
             return item

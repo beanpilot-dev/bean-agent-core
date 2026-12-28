@@ -1,13 +1,13 @@
 """Read-only ledger-entry discovery for onboarding."""
 
-import csv
-import io
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 from ..beancount import Beancount
 from ..ledger_paths import has_direct_include
+from ..plugin_policy import MAX_FILE_BYTES, enforce_plugin_policy
+from ..types import LedgerConfig
 from .paths import SafePathService
 
 DiscoveryStatus = Literal[
@@ -75,7 +75,10 @@ class OnboardingDiscoveryService:
             candidate = cls._validated_candidate_for_path(
                 workspace, validation.path, bean_check=check, account_count=count_accounts
             )
-            selected = candidate if candidate["validation"]["status"] == "valid" else None
+            selected = (
+                candidate if candidate["validation"]["status"] in {"valid", "balance_errors"}
+                else None
+            )
             return {
                 "status": "ok",
                 "discovery_status": "one_candidate" if selected else "invalid_request",
@@ -91,7 +94,10 @@ class OnboardingDiscoveryService:
         candidates = cls._discover_candidates(
             workspace, bean_check=check, account_count=count_accounts
         )
-        valid_candidates = [item for item in candidates if item["validation"]["status"] == "valid"]
+        valid_candidates = [
+            item for item in candidates
+            if item["validation"]["status"] in {"valid", "balance_errors"}
+        ]
         valid_candidates.sort(
             key=lambda item: (item["confidence"], item["path"] == cls.DEFAULT_ENTRY_PATH),
             reverse=True,
@@ -146,18 +152,25 @@ class OnboardingDiscoveryService:
 
     @staticmethod
     def bean_check(workspace: str, entry_path: str) -> tuple[bool, str]:
-        result = Beancount._run_cli(workspace, "bean-check", str(Path(workspace, entry_path)))
-        return result.returncode == 0, result.stdout + result.stderr
+        if not SafePathService.validate_repo_path(workspace, entry_path, must_exist=True).ok:
+            return False, "invalid_path"
+        config = LedgerConfig(entry_path=entry_path, management_id=None)
+        try:
+            enforce_plugin_policy(workspace, config)
+            parsed = Beancount.parsed_ledger(workspace, config)
+            if parsed.options.get("plugin_processing_mode") == "raw":
+                return False, "unchecked"
+            if parsed.balance_errors_only:
+                return False, "balance_errors"
+            return not parsed.errors, ""
+        except (ValueError, RuntimeError, OSError):
+            return False, "unsafe"
 
     @staticmethod
     def account_count(workspace: str, entry_path: str) -> tuple[bool, int]:
-        result = Beancount._run_cli(
-            workspace, "bean-query", "-f", "csv", str(Path(workspace, entry_path)),
-            "SELECT DISTINCT account ORDER BY account",
-        )
-        if result.returncode != 0:
-            return False, 0
-        return True, len(list(csv.DictReader(io.StringIO(result.stdout))))
+        config = LedgerConfig(entry_path=entry_path, management_id=None)
+        parsed = Beancount.parsed_ledger(workspace, config)
+        return True, len(parsed.account_index)
 
     @classmethod
     def _discover_candidates(
@@ -197,7 +210,7 @@ class OnboardingDiscoveryService:
     def _candidate_paths(cls, workspace: str) -> list[str]:
         all_files = cls._beancount_files(workspace)
         hinted = {path for path in all_files if Path(path).name.lower() in cls.ROOT_NAME_HINTS}
-        return sorted(hinted | set(cls._rg_candidate_files(workspace)))
+        return sorted(hinted | set(cls._rg_candidate_files(workspace)).intersection(all_files))
 
     @staticmethod
     def _beancount_files(workspace: str) -> list[str]:
@@ -207,7 +220,11 @@ class OnboardingDiscoveryService:
                 path.relative_to(root).as_posix()
                 for pattern in ("*.beancount", "*.bean")
                 for path in root.rglob(pattern)
-                if ".git" not in path.parts and path.is_file()
+                if ".git" not in path.parts and not path.is_symlink() and path.is_file()
+                and path.stat().st_size <= MAX_FILE_BYTES
+                and SafePathService.validate_repo_path(
+                    workspace, path.relative_to(root).as_posix(), must_exist=True
+                ).ok
             }
         )
 
@@ -272,9 +289,10 @@ class OnboardingDiscoveryService:
     def _cheap_candidate_for_path(cls, workspace: str, path: str) -> dict[str, Any]:
         file_path = Path(workspace, path)
         try:
-            content = file_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            content = file_path.read_text(errors="ignore")
+            content = (
+                file_path.read_text(encoding="utf-8", errors="ignore")
+                if file_path.is_file() and file_path.stat().st_size <= MAX_FILE_BYTES else ""
+            )
         except OSError:
             content = ""
         reasons: list[str] = []
@@ -312,9 +330,10 @@ class OnboardingDiscoveryService:
         account_count: Callable[[str, str], tuple[bool, int]] | None = None,
     ) -> dict[str, Any]:
         candidate = base_candidate or cls._cheap_candidate_for_path(workspace, path)
-        ok, _ = (bean_check or cls.bean_check)(workspace, path)
+        ok, reason = (bean_check or cls.bean_check)(workspace, path)
         accounts_listed, count = (
-            (account_count or cls.account_count)(workspace, path) if ok else (False, 0)
+            (account_count or cls.account_count)(workspace, path)
+            if ok or reason == "balance_errors" else (False, 0)
         )
         confidence = int(candidate["confidence"])
         reasons = [str(candidate["reason"])] if candidate["reason"] else []
@@ -326,7 +345,9 @@ class OnboardingDiscoveryService:
             "confidence": max(0, min(confidence, 100)),
             "reason": "; ".join(reason for reason in reasons if reason),
             "validation": {
-                "status": "valid" if ok and accounts_listed else "invalid",
+                "status": (
+                    ("valid" if ok else "balance_errors") if accounts_listed else "invalid"
+                ),
                 "account_count": count,
             },
         }

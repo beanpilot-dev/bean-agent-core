@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
+from pathlib import Path
 
 from ..beancount import Beancount
 from ..plugin_policy import RepositoryPluginRejectedError, enforce_plugin_policy
@@ -102,6 +103,7 @@ class RequestWorkspaceLifecycle:
         reuse_read: bool = False,
         publish: bool = False,
         fresh_default: bool = False,
+        discover: bool = False,
         admitted_at: float | None = None,
     ) -> Iterator[PreparedWorkspace]:
         """Yield an isolated copy of the latest cached repository state."""
@@ -120,7 +122,13 @@ class RequestWorkspaceLifecycle:
                 if active_path is None:
                     active_path = self._workspace_factory(prefix)
                 with stage_timer("workspace_acquisition"):
-                    if fresh_default:
+                    if discover:
+                        # Initial repositories may have no refs. Clone the current
+                        # default and verify it before any discovery or setup.
+                        self._git_service.clone(active_path, repo_url, token)
+                        if branch:
+                            self._git_service._require_branch(active_path, branch)
+                    elif fresh_default:
                         # Pulling a cached clone follows its original upstream even
                         # after the remote points HEAD to another branch.
                         if branch is not None or read_recent:
@@ -143,7 +151,13 @@ class RequestWorkspaceLifecycle:
                 raise WorkspaceGitError(git_error_code(error), str(error)) from error
 
             try:
-                enforce_plugin_policy(active_path, ledger_config)
+                if ledger_config and ledger_config.managed and ledger_config.sidecar_main_path:
+                    main = Path(active_path, ledger_config.sidecar_main_path)
+                    if preflight_mode != PreflightMode.NONE and not main.is_file():
+                        raise WorkspaceSetupRequiredError("Managed layout is incomplete")
+                if not discover:
+                    # Discovery checks each actual candidate before parsing it.
+                    enforce_plugin_policy(active_path, ledger_config)
             except RepositoryPluginRejectedError as error:
                 raise WorkspacePluginError(str(error)) from error
 

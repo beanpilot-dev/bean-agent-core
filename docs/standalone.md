@@ -17,7 +17,7 @@ and inode. The process needs access to its directory descriptors through
 `git clone --bare /path/to/ledger /srv/ledger.git` once.
 The bare copy becomes the publication target. The
 original working tree will require a separate fetch and update. Check that
-the branch exists and that the entry file already includes the sidecar.
+the branch exists and its configured Beancount entry can be loaded.
 
 Configure the following once for a **new** binding. Save the UUID with the
 deployment settings. The command records it in the bare repository's local
@@ -105,9 +105,28 @@ with `uv run python -m agent_core.main --host 127.0.0.1 --port 8000`.
 | `STANDALONE_SIDECAR_MAIN_PATH` | `main.beancount` inside the configured write directory |
 
 Use canonical repository-relative paths. Keep the entry outside the sidecar.
-For the defaults, create the sidecar main file and add
-`include "agent_inc/main.beancount"` to the entry yourself. Commit both to the
-selected branch. The runtime never installs the include or initializes a repository.
+The original ledger can be read with no sidecar or extra include. The
+configured directory is a potential destination. Its existence grants no
+permission. A read-only local mount disables writes. SSH push permission
+can be unknown until a publication attempt. Never use a test push.
+
+### Optional management
+
+Only the trusted host calls `POST /ledger/v1/management` with the private
+header, `user_id` and the complete deployment `binding`. The first call
+returns a preview. An installation appends the displayed include to the
+entry and creates a marked sidecar main file. Adopting existing, directly
+included, marked files leaves Git unchanged. A conflict or failed check
+requires manual review. There is no implicit initialization.
+
+After owner confirmation, claim the exact preview once in the host and pass
+its `approved_digest` with the same request. Core recomputes the plan against
+the source and verifies its digest before acting. Record a fresh host-owned
+`management_id` (32 lowercase hex characters) only after success. Include
+it at top level in bound execution and chat requests. Missing or null means
+read-only. Compare the ID in the sealed plan before every handoff. Disabling
+or rebinding retires this ID and all unexecuted approvals. The host must
+never reuse it. Restarting Core also invalidates outstanding seals.
 
 ## Optional model relay
 
@@ -159,9 +178,11 @@ Send JSON with the `X-Agent-Core-Secret` header. Start with this read-only call.
 
 A successful response contains `status: "ok"`, `binding` with `source_id`,
 `branch` and `config_version`, a clean `preflight` and the supported
-operation names in `capabilities`. Identification omits the revision, repository
-location, layout paths, account list and ledger text. A failed preflight or
-unavailable source blocks access. Correct the mount, branch or ledger manually.
+operation names in `capabilities`. The `source` summary includes the transport,
+entry, managed directory when enabled and whether writes are known to be
+blocked. Identification omits the revision, repository location, secrets,
+account list and ledger text. Balance assertion failures permit diagnostic
+reads. A failed preflight or unavailable source blocks normal access.
 
 If the bare repository identity is verified, `identify_binding` and a matching
 `preflight` can also return HTTP 200 with `status: "error"`, the same `binding`,
@@ -173,7 +194,7 @@ see what needs repair. They grant no ledger operations.
 | --- | --- |
 | `BRANCH_UNAVAILABLE` | Restore the exact branch. A descendant with the same prefix does not count. |
 | `LAYOUT_INVALID` | Check the entry and sidecar paths, file types and symbolic links. |
-| `LEDGER_SETUP_REQUIRED` | Create the sidecar main file and include it from the entry. |
+| `WRITE_DISABLED` | Check the mount and request a new owner-approved scope if needed. |
 | `LEDGER_INVALID` | Fix the ledger with Beancount and publish the correction to the bound branch. |
 
 Retry preflight after repair. Invalid configuration, an unverified origin
@@ -184,12 +205,13 @@ preflight and operator confirmation before switching an existing binding.
    a top-level object on every other operation. Never substitute a newly
    discovered binding during an existing request. The connection survives a
    normal change of branch tip. A bound `preflight` returns the current `head_sha`.
-2. Read with `search_accounts`, `search_transactions`, `get_transaction` or
-   `run_report`. For example, send `"arguments":{"report_kind":"trial_balance"}`
-   with `run_report`. Use a new `execution_id` per dispatch. Correlation IDs
-   may contain ASCII letters, digits, dot, underscore, colon and hyphen.
+2. Read with `ledger_status`, `ledger_accounts`, `ledger_directives`,
+   `ledger_get_directive`, `ledger_inventory` or `ledger_query`. Use a new
+   `execution_id` per dispatch. In an enabled directory `ledger_simulate`
+   validates a candidate without publishing. Check the returned capabilities.
 3. Call `prepare_change_set` with structured `arguments.operations`. The
-   host must check `preflight.review_diff` before enabling proposals. The
+   host must verify the active management ID, client scope and
+   `preflight.review_diff` before enabling proposals. The
    runtime uses a fixed commit message. Custom messages are rejected. The
    response includes `status: "approval_required"`, the exact `review`, the
    `action` and `base_head_sha`. Keep the action private and unchanged, including

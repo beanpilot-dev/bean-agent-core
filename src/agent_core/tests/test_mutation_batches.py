@@ -241,19 +241,23 @@ def test_account_closes_preserve_elevated_review(ledger_workspace: Path) -> None
 
 @pytest.mark.asyncio
 async def test_batch_guard_checks_without_publishing(ledger_workspace: Path) -> None:
+    from .conftest import MANAGED_LEDGER
+
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         actions = opens(str(ledger_workspace))
         response = await client.post(
-            "/agent/actions/check-batch", json={"pending_actions": actions}
+            "/agent/actions/check-batch",
+            json={"ledger": MANAGED_LEDGER, "pending_actions": actions}
         )
         assert response.status_code == 200
         assert response.json()["error"]["code"] == "BATCH_REPREPARE_REQUIRED"
         assert response.json()["publication_outcome"] == "not_published"
         composite = coordinate_prepared_actions(str(ledger_workspace), actions)
         response = await client.post(
-            "/agent/actions/check-batch", json={"pending_actions": composite}
+            "/agent/actions/check-batch",
+            json={"ledger": MANAGED_LEDGER, "pending_actions": composite}
         )
         assert response.json()["status"] == "ok"
 

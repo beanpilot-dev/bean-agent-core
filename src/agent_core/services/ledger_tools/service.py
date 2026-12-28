@@ -91,9 +91,7 @@ class LedgerSession:
                     "error_count": len(parsed.errors),
                 },
                 "ledger": {
-                    "entry_path": config.entry_path,
-                    "sidecar_write_dir": config.sidecar_write_dir,
-                    "sidecar_main_path": config.sidecar_main_path,
+                    **config.layout(),
                     "included_file_count": len(included_sources(workspace, config)),
                     "operating_currencies": list(parsed.options.get("operating_currency", [])),
                     "account_types": parsed.account_types._asdict(),
@@ -106,7 +104,7 @@ class LedgerSession:
                 },
             }
             # Other failures were rejected above. Raw mode bypasses assertion checks.
-            if self.guide_access and not self.scope and not raw:
+            if config.managed and self.guide_access and not self.scope and not raw:
                 guide = read_guide(
                     workspace, config, self.head_sha, include=args.include_guide, env=self.git_env
                 )
@@ -146,5 +144,7 @@ class LedgerSession:
         if isinstance(args, catalog.Query):
             return query(parsed, args.bql)
         if isinstance(args, (catalog.Prepare, catalog.Simulate)):
+            if not config.managed:
+                raise RuntimeProtocolError("WRITE_DISABLED", "No approved write area")
             return evaluate(workspace, config, self.scope, args)
         raise RuntimeProtocolError("UNSUPPORTED_OPERATION", "Unknown ledger tool")

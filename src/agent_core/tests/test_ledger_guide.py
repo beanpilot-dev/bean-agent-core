@@ -32,6 +32,7 @@ from agent_core.services.workspace import CachedWorkspaceManager, LocalGitServic
 
 from . import test_standalone_runtime as local
 from . import test_standalone_ssh as ssh
+from .conftest import MANAGED_LEDGER
 from .test_standalone_runtime import BASE, BRANCH, OPERATIONS, _approved, _command, _git
 
 origin = local.origin
@@ -39,7 +40,10 @@ runtime_factory = local.runtime_factory
 peer = ssh.peer
 TARGET = "data/agent_inc/LEDGER.md"
 ADD = {"action": "add", "after": "单列油费，排除已记支出。"}
-HOST = {**BASE, "repo": {"url": "fixture", "token": "unused"}, "branch": BRANCH}
+HOST = {
+    **BASE, "repo": {"url": "fixture", "token": "unused"}, "branch": BRANCH,
+    "ledger": MANAGED_LEDGER,
+}
 
 
 @pytest.mark.parametrize("arguments", [

@@ -87,7 +87,10 @@ class PersonalFinanceAgent:
         emitter = activity_emitter
         try:
             repair = bool(ledger_context and ledger_context.balance_errors_only)
-            tools = list(self.model_tools)
+            readonly = ledger_config is not None and not ledger_config.managed
+            tools = [tool for tool in self.model_tools if not readonly or tool.name not in {
+                "ledger_simulate", "prepare_change_set", "prepare_guide_change",
+            }]
             guide = None if whitelist or self._model_factory.demo else meta.get("guide_context")
             # A revision without a verified digest cannot authorize a second
             # read through ledger_status. Only a verified absent document
@@ -101,7 +104,7 @@ class PersonalFinanceAgent:
             ):
                 guide = None
             blocks = list(meta.get("attachment_blocks", []))
-            if guide and not repair and meta.get("guide_editable") and not blocks:
+            if guide and not readonly and not repair and meta.get("guide_editable") and not blocks:
                 tools.append(GUIDE_TOOL)
             ports = self._tool_dependencies_factory()
             if meta.get("attachment_store") is not None:
@@ -117,6 +120,13 @@ class PersonalFinanceAgent:
             )
             language = detect_preferred_language(query)
             prompt = build_prompt(conversation_context(meta, repair), ledger_context, language)
+            if readonly:
+                guide = None
+                prompt += (
+                    "\nThis ledger is read-only. No write area is adopted. "
+                    "Do not simulate, edit or publish. If asked to write, explain how to "
+                    "enable writing in the workspace overview.\n"
+                )
             if workspace and Path(workspace, ".git").exists():
                 ledger_session = await run_blocking(
                     ports.open_ledger, workspace, ledger_config, whitelist, bool(guide)

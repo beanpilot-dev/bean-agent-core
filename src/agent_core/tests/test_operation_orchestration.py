@@ -344,7 +344,9 @@ def test_non_chat_entry_points_keep_keyword_only_contracts() -> None:
         "sidecar_write_dir": str | None,
     }
     settings = {"ledger_title": str | None, "operating_currency": str | None}
-    optional = {*config, *settings, "approval_proof", "branch", "github_repository_id"}
+    optional = {
+        *config, *settings, "approved_digest", "approval_proof", "branch", "github_repository_id",
+    }
     for method, specific in (
         (host.run_accounts, config),
         (host.run_cache_warmup, config),
@@ -360,16 +362,14 @@ def test_non_chat_entry_points_keep_keyword_only_contracts() -> None:
         (host.run_onboarding_setup_preview, {"operation": SetupOperation, **paths, **settings}),
         (
             host.run_onboarding_setup_confirm,
-            {"operation": SetupOperation, "expected_head_sha": str, **paths, **settings},
+            {"operation": SetupOperation, "expected_head_sha": str,
+             "approved_digest": str | None, **paths, **settings},
         ),
     ):
         assert iscoroutinefunction(method)
         public = signature(method)
         assert public.return_annotation is dict
-        branch = (
-            {"branch": str | None, "github_repository_id": str | None}
-            if "ledger_config" in specific else {}
-        )
+        branch = {"branch": str | None, "github_repository_id": str | None}
         expected = {**source, **branch, **common, **specific}
         assert list(public.parameters) == list(expected)
         for name, parameter in public.parameters.items():

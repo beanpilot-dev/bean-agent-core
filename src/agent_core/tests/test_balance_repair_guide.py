@@ -13,6 +13,7 @@ from agent_core.services.ledger_tools.service import LedgerSession
 from agent_core.services.types import PreflightResult
 
 from . import test_standalone_runtime as local
+from .conftest import MANAGED_LEDGER
 from .test_ledger_guide import commit_guide
 from .test_model_relay import AUTH, TURN, deployment, events
 from .test_runtime_contract import Provider, calls
@@ -60,9 +61,7 @@ async def test_bound_repair_reads_and_chat_are_read_only(
         if hosted:
             target = {
                 "repo": {"url": "local", "token": "ignored"},
-                "ledger": {
-                    "entry_path": "data/main.beancount", "sidecar_write_dir": "data/agent_inc",
-                },
+                "ledger": MANAGED_LEDGER,
             }
             endpoint = "/agent/v1/builtin/chat"
             chat = {
@@ -79,7 +78,7 @@ async def test_bound_repair_reads_and_chat_are_read_only(
                 PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"}
             )).json()
             assert "guide" not in status and status["preflight"]["status"] == "BALANCE_ERRORS"
-            target = {"binding": status["binding"]}
+            target = {"binding": status["binding"], "management_id": "a" * 32}
             endpoint = "/agent/v1/chat"
             chat = {**target, **TURN, "conversation": {}}
 

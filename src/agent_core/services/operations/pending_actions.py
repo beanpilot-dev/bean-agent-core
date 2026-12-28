@@ -79,6 +79,11 @@ class PendingActionOperationHandler:
     ) -> dict:
         start_time = time.monotonic()
         try:
+            if ledger_config is not None and not ledger_config.managed:
+                return {
+                    "status": "error", "publication_outcome": "not_published",
+                    "error": {"code": "WRITE_DISABLED", "message": "No approved write area"},
+                }
             spec = pending_action.get("execution_spec")
             with self._lifecycle.open(
                 repo_url=repo_url,

@@ -339,7 +339,10 @@ class GitService(ABC):
                 status, base, _ = self._run_git(
                     ["git", "rev-parse", "--verify", "HEAD^"], cwd=workspace
                 )
-                if rc or status or base != expected_parent or not ref.startswith("refs/heads/"):
+                matches = (
+                    not status and base == expected_parent if expected_parent else bool(status)
+                )
+                if rc or not matches or not ref.startswith("refs/heads/"):
                     raise PushRejectedError(
                         "Reviewed branch changed", failure_code="PUBLICATION_CONFLICT"
                     )

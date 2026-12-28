@@ -8,7 +8,6 @@ import os
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 from uuid import UUID
 
@@ -109,7 +108,7 @@ class StandaloneGitService(GitService):
             self.binding = DeploymentBinding(
                 source_id=identity,
                 branch=branch,
-                config_version=_fingerprint(asdict(config)),
+                config_version=_fingerprint(config.layout()),
             )
             # No inherited Git config, credentials, service secrets or network transport.
             self._local_git_env = {
@@ -129,6 +128,22 @@ class StandaloneGitService(GitService):
             self.validate_request_credentials(self.cache_identity, None)
         except (OSError, ValueError, RepoUnreachableError):
             raise ValueError("Invalid standalone Git origin, source ID or branch") from None
+
+    @property
+    def source_kind(self) -> str:
+        return "ssh" if self._ssh else "local"
+
+    @property
+    def write_available(self) -> bool:
+        # Never try a test push. SSH policies and branch rules are checked on publish.
+        if self._ssh:
+            return True
+        try:
+            return not (os.statvfs(self._path).f_flag & os.ST_RDONLY) and all(
+                os.access(self._path / name, os.W_OK) for name in ("refs", "objects")
+            )
+        except OSError:
+            return False
 
     @property
     def cache_identity(self) -> str:
@@ -295,20 +310,15 @@ class StandaloneGitService(GitService):
                 self._ref,
             )
         self._git(workspace, "reset", "--hard", "FETCH_HEAD")
-        # The plugin guard also checks included files. Distinguish a missing
-        # sidecar from a rejected plugin without ever opening the ledger here.
-        for relative in (self.config.entry_path, self.config.sidecar_main_path):
-            if not relative:
+        # A pinned entry alone is sufficient for a native read. The caller's
+        # explicit management grant controls whether a sidecar must also exist.
+        path = Path(workspace)
+        for part in PurePosixPath(self.config.entry_path).parts:
+            path /= part
+            if path.is_symlink():
                 raise LayoutError()
-            path = Path(workspace)
-            for part in PurePosixPath(relative).parts:
-                path /= part
-                if path.is_symlink():
-                    raise LayoutError()
-            if not path.is_file():
-                raise LayoutError(
-                    missing_sidecar=relative == self.config.sidecar_main_path and not path.exists()
-                )
+        if not path.is_file():
+            raise LayoutError()
         return "REFRESHED"
 
     def push(
