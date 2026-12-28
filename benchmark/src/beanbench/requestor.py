@@ -22,6 +22,7 @@ class ChatBinding:
 
 
 def ledger_target() -> dict[str, Any]:
+    """Use the same synthetic write grant for preflight and all fixture turns."""
     return {
         "repo": {"url": "placeholder", "token": "placeholder"},
         "user_id": "beanbench",
@@ -29,6 +30,7 @@ def ledger_target() -> dict[str, Any]:
             "entry_path": "main.beancount",
             "sidecar_main_path": "data/agent_inc/main.beancount",
             "sidecar_write_dir": "data/agent_inc",
+            "management_id": "bead" * 8,
         },
     }
 

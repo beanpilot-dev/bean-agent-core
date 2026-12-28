@@ -2,11 +2,13 @@
 
 import asyncio
 import json
+import re
 import time
+from pathlib import Path
 
 import pytest
 from beanbench.evidence import EvidenceError, digest, verify_approvals
-from beanbench.requestor import _build_chat_payload, _read_stream
+from beanbench.requestor import _build_chat_payload, _read_stream, ledger_target
 
 PATHS = ["data/agent_inc/2026-06.beancount"]
 QUERY = "same"
@@ -24,6 +26,19 @@ def read(*events, prior=HISTORY):
     result = {"pending_actions": []}
     asyncio.run(_read_stream(lines(), payload, time.monotonic(), result))
     return result
+
+
+def test_fixtures_have_an_explicit_managed_write_scope():
+    ledger = ledger_target()["ledger"]
+    assert re.fullmatch(r"[a-f0-9]{32}", ledger["management_id"])
+    assert _build_chat_payload("q", [], "model", "dummy", "case")["ledger"] == ledger
+    roots = list((Path(__file__).resolve().parents[1] / "fixtures").glob("*/main.beancount"))
+    assert roots
+    for entry in roots:
+        sidecar = entry.parent / ledger["sidecar_main_path"]
+        assert sidecar.read_text().splitlines()[0] == "; Agent sidecar - auto-managed"
+        month = entry.parent / ledger["sidecar_write_dir"] / "2026-06.beancount"
+        assert month.read_text().splitlines()[0] == "; Agent-generated transactions — 2026-06"
 
 
 def test_trigger_may_repeat_and_snapshot_is_authoritative():

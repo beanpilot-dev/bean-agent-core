@@ -141,7 +141,7 @@ python -m beanbench report [--results-dir results/] [--output benchmark-report.h
 ## How the policy-supplied suite works
 
 1. The runner reads `requirements.yaml` and tier case files from `cases/`.
-2. For each case, the corresponding fixture is copied to a temp directory and initialized as a git repo.
+2. For each case, the corresponding fixture is copied to a temp directory and initialized as a git repo. The bundled fixtures represent already adopted ledgers. Their sidecar files carry the management headers and the harness sends a stable synthetic management ID on preflight and chat requests. This allows proposals to be evaluated while the judge still requires an unchanged fixture.
 3. Agent-core is started in local mode (`AGENT_MODE=local`) pointing at the temp fixture.
 4. `POST /agent/chat` requests are sent via SSE for each case turn.
 5. Tier 1 scores the exact gateway-approved directives, including every posting, cost and price. A private child socket correlates ordered approval digests with this run across preparation and batch coordination. The runner checks SSE termination, history, unchanged fixture and approval policy per turn. It never infers approval from Markdown.

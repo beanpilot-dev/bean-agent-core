@@ -1,2 +1,3 @@
+; Agent sidecar - auto-managed
 ; agent_inc aggregator
 include "2026-06.beancount"
