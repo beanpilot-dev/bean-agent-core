@@ -3,9 +3,16 @@
 import base64
 import json
 import logging
+import secrets
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
+import httpx
+
+from . import cold_start
+from .cold_start import ColdStartCase
 from .config import (
     BenchmarkConfig,
     Tier1Case,
@@ -13,9 +20,10 @@ from .config import (
     Tier3Case,
     load_tier_cases,
 )
+from .evidence import EvidenceError
 from .fixture_manager import fixture_context
 from .llm_judge import judge_tier2, judge_tier3
-from .requestor import run_multi_turn
+from .requestor import run_multi_turn, send_chat_request
 from .result_store import (
     BenchmarkResult,
     CaseResult,
@@ -52,7 +60,11 @@ class RunConfig:
         results_dir: Path | None = None,
         agent_root: Path | None = None,
         agent_python: Path | None = None,
+        suite: Literal["policy-supplied", "cold-start"] = "policy-supplied",
     ):
+        if suite == "cold-start" and (tiers or judge_tier1):
+            raise ValueError("cold-start has no tiers or judge")
+        self.suite = suite
         self.model = model
         self.api_key = api_key
         self.base_url = base_url
@@ -64,9 +76,11 @@ class RunConfig:
         self.langfuse_public_key = langfuse_public_key
         self.langfuse_secret_key = langfuse_secret_key
         self.langfuse_base_url = langfuse_base_url
-        self.tiers = tiers or ["tier_1", "tier_2", "tier_3"]
+        self.tiers = tiers or ([] if suite == "cold-start" else ["tier_1", "tier_2", "tier_3"])
         self.case_id = case_id
-        self.results_dir = results_dir or RESULTS_DIR
+        self.results_dir = results_dir or (
+            BENCHMARK_DIR / "results-cold-start" if suite == "cold-start" else RESULTS_DIR
+        )
 
         self.agent_root = agent_root or BENCHMARK_DIR.parent
         self.agent_python = agent_python or self.agent_root / ".venv/bin/python"
@@ -210,7 +224,7 @@ def _matches_quote(action: dict, quote: dict[str, str]) -> bool:
 
 
 def _evaluate(
-    case: BenchmarkCase,
+    case: BenchmarkCase | ColdStartCase,
     turns: list[dict],
     outcomes: list[dict],
     config: BenchmarkConfig,
@@ -265,9 +279,13 @@ def _evaluate(
     result = CaseResult(case.id, 0, maximum, False, details)
     if violations:
         return result
-    if isinstance(case, Tier1Case):
-        evaluation = evaluate_tier1(outcomes[0]["preview"], case.deterministic_assertions)
-        quote = case.deterministic_assertions.price_assertion
+    if isinstance(case, (Tier1Case, ColdStartCase)):
+        if isinstance(case, ColdStartCase):
+            evaluation = cold_start.evaluate(case, outcomes[0])
+            quote = None
+        else:
+            evaluation = evaluate_tier1(outcomes[0]["preview"], case.deterministic_assertions)
+            quote = case.deterministic_assertions.price_assertion
         if quote is not None:
             actions = outcomes[0]["pending_actions"]
             if len(actions) != 1 or not _matches_quote(actions[0], quote):
@@ -276,7 +294,7 @@ def _evaluate(
         details["errors"] = evaluation.errors
         if evaluation.mismatch_fields:
             details["mismatch_fields"] = evaluation.mismatch_fields
-        if evaluation.passed or not run.judge_tier1:
+        if isinstance(case, ColdStartCase) or evaluation.passed or not run.judge_tier1:
             return result
     try:
         verdict = _judge(case, turns, outcomes, config, run)
@@ -301,9 +319,60 @@ def _evaluate(
     return result
 
 
-async def run_case(
-    case: BenchmarkCase, run: RunConfig, config: BenchmarkConfig, maximum: int
+async def run_cold_case(
+    case: ColdStartCase, run: RunConfig, config: BenchmarkConfig
 ) -> CaseResult:
+    secret = secrets.token_urlsafe(32)
+    with fixture_context(
+        cold_start.FIXTURE,
+        {**_build_agent_env(run), "LEDGER_RUNTIME_SECRET": secret},
+        root=run.agent_root,
+        python=run.agent_python,
+        fixed_clock=config.fixed_clock,
+        guide=case.guide_path,
+    ) as worker:
+        try:
+            binding = await cold_start.discover(worker, secret, run.base_url, case.guide_path)
+        except (EvidenceError, httpx.HTTPError, ValueError) as error:
+            code = error.code if isinstance(error, EvidenceError) else "discovery_failed"
+            if not worker.unchanged():
+                code = "fixture_mutated"
+            return CaseResult(case.id, 0, 1, False, {"violations": [code]})
+        # A new owner conversation carries neither a case identifier nor a policy.
+        outcome = await send_chat_request(
+            case.user_prompt,
+            [],
+            run.model,
+            run.api_key,
+            uuid.uuid4().hex,
+            worker.port,
+            observe=worker.observe,
+            approval="required" if case.deterministic_assertions else "forbidden",
+            allowed_paths=["data/agent_inc/2026-06.beancount"],
+            binding=binding,
+        )
+        metrics = outcome.get("metrics", {})
+        attempts = metrics.get("provider_attempts")
+        if not worker.unchanged():
+            outcome["error"] = "fixture_mutated"
+        elif attempts and attempts[0].get("first_turn_verified") is not True:
+            outcome["error"] = "provider_context_mismatch"
+        elif not outcome["error"]:
+            if not attempts:
+                outcome["error"] = "provider_context_mismatch"
+            elif case.clarification_options and metrics.get("preparation_results") != 0:
+                outcome["error"] = "premature_preparation"
+    result = _evaluate(case, [{"content": case.user_prompt}], [outcome], config, run, 1)
+    result.details.update(worker.timings)
+    result.details["guide_state"] = "available" if "digest" in binding.guide_context else "absent"
+    return result
+
+
+async def run_case(
+    case: BenchmarkCase | ColdStartCase, run: RunConfig, config: BenchmarkConfig, maximum: int
+) -> CaseResult:
+    if isinstance(case, ColdStartCase):
+        return await run_cold_case(case, run, config)
     fixture = config.fixtures[case.fixture]
     turns = _fixture_turns(case, config)
     with fixture_context(
@@ -329,6 +398,9 @@ async def run_case(
 
 
 def selected_cases(config: BenchmarkConfig, run: RunConfig) -> list[tuple[BenchmarkCase, int]]:
+    """Resolve the original policy-supplied tiers, including paired trials."""
+    if run.suite != "policy-supplied":
+        raise ValueError("the historical tiers require the policy-supplied suite")
     selected = []
     for tier_id in dict.fromkeys(run.tiers):
         tier = config.tiers[tier_id]
@@ -344,14 +416,20 @@ def selected_cases(config: BenchmarkConfig, run: RunConfig) -> list[tuple[Benchm
 
 
 async def run_benchmark(config: BenchmarkConfig, run_config: RunConfig) -> BenchmarkResult:
-    selected = selected_cases(config, run_config)
+    cold = run_config.suite == "cold-start"
+    selected = (
+        cold_start.selected_cases(run_config.case_id)
+        if cold
+        else selected_cases(config, run_config)
+    )
     result = BenchmarkResult(
-        benchmark_id=config.benchmark_id,
+        benchmark_id=cold_start.BENCHMARK_ID if cold else config.benchmark_id,
+        suite=run_config.suite,
         model_id=run_config.model,
         agent_core_commit=get_git_commit(run_config.agent_root),
         fixture_commit=get_git_commit(BENCHMARK_DIR / "fixtures"),
         started_at=datetime.now(timezone.utc),
-        judge_model=run_config.judge_model or "gpt-4o",
+        judge_model="none" if cold else run_config.judge_model or "gpt-4o",
     )
     result.planned_case_ids = [case.id for case, _ in selected]
     for ix, (case, maximum) in enumerate(selected, start=1):

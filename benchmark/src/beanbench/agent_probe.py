@@ -49,7 +49,13 @@ def install_observer(channel: socket.socket) -> None:
         return PriceService._error("UNAVAILABLE", "No live quotes in the fixture.")
 
     PriceService.fetch_market_price = staticmethod(unavailable_quote)
-    install_http_meter(current_work)
+    # Only the single-turn owner suite starts an authenticated private runtime.
+    guide_path = (
+        Path(os.environ["LOCAL_REPO_URL"]) / "data/agent_inc/LEDGER.md"
+        if os.environ.get("LEDGER_RUNTIME_SECRET")
+        else None
+    )
+    install_http_meter(current_work, guide_path=guide_path)
     coordinate = batches.coordinate_prepared_actions
     record = ChatWork.record
 
@@ -208,7 +214,7 @@ def main() -> None:
     sys.path.append(str(Path(__file__).parent))
     install_observer(channel)
     from agent_core import main as agent
-    from agent_core.services import inspection, ledger_paths
+    from agent_core.services import ledger_paths
     from agent_core.services.mutations import sidecar
 
     class FixtureDate(date):
@@ -216,7 +222,16 @@ def main() -> None:
         def today(cls) -> date:
             return datetime.fromisoformat(sys.argv[4]).date()
 
-    inspection.date = ledger_paths.date = sidecar.date = FixtureDate
+    if importlib.util.find_spec("agent_core.services.ledger_calendar") is not None:
+        from agent_core.services import ledger_calendar
+
+        ledger_calendar.utc_today = FixtureDate.today
+    else:
+        # Older checkouts in paired trials sourced preflight dates directly.
+        from agent_core.services import inspection
+
+        inspection.date = FixtureDate
+    ledger_paths.date = sidecar.date = FixtureDate
     agent._cache_manager.CACHE_ROOT = os.path.join(os.environ["HOME"], "cache")
     if Path(agent.__file__).resolve() != source / "agent_core/main.py":
         raise RuntimeError("unexpected source root")

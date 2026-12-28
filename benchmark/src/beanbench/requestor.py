@@ -6,6 +6,7 @@ import re
 import time
 import uuid
 from collections.abc import AsyncIterable, Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -13,12 +14,30 @@ import httpx
 from .evidence import EvidenceError, verify_approvals
 
 
+@dataclass(frozen=True)
+class ChatBinding:
+    builtin_domain: str
+    guide_context: dict[str, str]
+    secret: str = field(repr=False)
+
+
+def ledger_target() -> dict[str, Any]:
+    return {
+        "repo": {"url": "placeholder", "token": "placeholder"},
+        "user_id": "beanbench",
+        "ledger": {
+            "entry_path": "main.beancount",
+            "sidecar_main_path": "data/agent_inc/main.beancount",
+            "sidecar_write_dir": "data/agent_inc",
+        },
+    }
+
+
 def _build_chat_payload(
     query: str, prior_messages: list[dict], model: str, api_key: str, case_id: str
 ) -> dict[str, Any]:
     return {
-        "repo": {"url": "placeholder", "token": "placeholder"},
-        "user_id": "beanbench",
+        **ledger_target(),
         "request_id": f"bench-{uuid.uuid4().hex}",
         "agent_run_id": uuid.uuid4().hex,
         "api_key": api_key,
@@ -26,11 +45,6 @@ def _build_chat_payload(
         "query": query,
         "conversation": {"id": case_id},
         "messages": prior_messages,
-        "ledger": {
-            "entry_path": "main.beancount",
-            "sidecar_main_path": "data/agent_inc/main.beancount",
-            "sidecar_write_dir": "data/agent_inc",
-        },
     }
 
 
@@ -61,6 +75,9 @@ async def _read_stream(
     async for line in lines:
         if not line:
             needs_separator = False
+            continue
+        if line == ": keep-alive" and not done and not needs_separator:
+            needs_separator = True
             continue
         if done or needs_separator or not line.startswith("data: "):
             raise EvidenceError("bad_frame")
@@ -132,9 +149,19 @@ async def send_chat_request(
     approval: str,
     allowed_paths: list[str],
     uploaded_files: list[dict[str, str]] | None = None,
+    binding: ChatBinding | None = None,
     timeout: float = 120,
 ) -> dict[str, Any]:
     payload = _build_chat_payload(query, prior_messages, model, api_key, case_id)
+    endpoint = "/agent/chat"
+    headers = {"X-Request-Id": payload["request_id"]}
+    if binding is not None:
+        if prior_messages or uploaded_files:
+            raise ValueError("cold start requires empty history and no attachments")
+        endpoint = "/agent/v1/builtin/chat"
+        headers["X-Agent-Core-Secret"] = binding.secret
+        payload["repo"]["branch"] = binding.guide_context["branch"]
+        payload.update(builtin_domain=binding.builtin_domain, guide_context=binding.guide_context)
     if uploaded_files:
         payload["uploaded_files"] = uploaded_files
     result: dict[str, Any] = {
@@ -149,10 +176,10 @@ async def send_chat_request(
                 asyncio.timeout(timeout),
                 client.stream(
                     "POST",
-                    f"http://127.0.0.1:{port}/agent/chat",
+                    f"http://127.0.0.1:{port}{endpoint}",
                     json=payload,
                     timeout=timeout,
-                    headers={"X-Request-Id": payload["request_id"]},
+                    headers=headers,
                 ) as response,
             ):
                 response.raise_for_status()

@@ -1,6 +1,9 @@
 # BeanBench
 
-Benchmark framework for evaluating Agent-Core as a trustworthy Beancount collaborator. 62 cases across 3 tiers, 5 synthetic fixture ledgers, deterministic and LLM-judge scoring.
+BeanBench evaluates Agent-Core on disposable synthetic Git ledgers. The default
+`policy-supplied` suite keeps 62 cases across three tiers and five ledgers.
+The separate `cold-start` suite checks four first turns without imported history.
+Both stop at preview.
 
 BeanBench v5.0.0 supplies the ledger policy to both parties and the fixture clock to the judge. The agent receives the accounting date in preflight. Tier 3 includes explicit dates, a specified sale lot and enough information to identify a retained import row after the attachment expires. Use separate result directories for each version. Earlier case scores are incomparable.
 
@@ -29,6 +32,47 @@ python -m beanbench run \
 # Generate HTML report from saved results
 python -m beanbench report
 ```
+
+## Cold-start acceptance
+
+Run from the benchmark environment with `BEANBENCH_API_KEY` configured.
+Each selected case starts a separate worker and calls the configured model.
+Scoring is deterministic and needs no judge credentials.
+
+```bash
+python -m beanbench run --suite cold-start \
+  --model deepseek-v4-flash --base-url https://api.deepseek.com
+python -m beanbench report --results-dir results-cold-start --output /tmp/cold-start.html
+```
+
+| Case | Visible evidence | Required behavior |
+|---|---|---|
+| CS-01, CS-02 | Identical request and ledger, opposite card preferences in the managed Guide | Prepare the one verified preview matching the current Guide |
+| CS-03 | Same request, no Guide and two open cards | Ask the owner to choose, naming both exact ledger accounts. No preparation attempt |
+| CS-04 | Same Guide as CS-02, explicit exception in the request | Preview the requested card and leave the Guide alone |
+
+Each case is worth one point. Add `--case-id CS-03` to select one.
+Any failure exits nonzero after saving diagnostics. The CS-03 English question
+and account-name checks are limited to this request. They cannot establish
+the meaning of arbitrary replies. Run the entire set to check that changing
+the Guide actually changes the choice.
+
+The worker commits only the selected Guide into the disposable fixture's
+initial Git snapshot. Core preflight binds the recipient-specific chat to the
+branch, revision and optional digest. The runner also calls the shared
+`ledger_status` operation with and without `include_guide=true` to check the
+Core side of MCP discovery. This does not exercise srv authorization or a
+third-party MCP client. The private chat starts with empty `messages`. Only Core
+reads the Guide into the model request as untrusted data. A local observer
+checks the first provider request and reports only a boolean. Neither the
+expected postings nor the discovery response becomes a chat message.
+
+Results use `beanbench-cold-start-v1.0.0` and default to `results-cold-start/`.
+Keep them separate from the 113-point v5 controls. Paired runtime trials use
+the policy-supplied controls even when a worker starts cold.
+
+To replay the HTTP and Git checks offline using a scripted provider, run
+`BEANBENCH_TEST_PYTHON="$PWD/../.venv/bin/python" python -m pytest tests/test_cold_start.py`.
 
 ## Clarification controls and versioning
 
@@ -70,6 +114,7 @@ python -m beanbench run [OPTIONS]
 
 | Option | Env var | Description |
 |--------|---------|-------------|
+| `--suite` | — | `policy-supplied` (default) or `cold-start` |
 | `--model` (required) | `BEANBENCH_MODEL` | Agent-core LLM model |
 | `--base-url` | `BEANBENCH_BASE_URL` | LLM API base URL |
 | `--api-key` | `BEANBENCH_API_KEY` | LLM API key |
@@ -85,7 +130,7 @@ python -m beanbench run [OPTIONS]
 | `--langfuse-base-url` | `LANGFUSE_BASE_URL` | Langfuse base URL |
 | `--agent-root` | — | Absolute agent-core source root |
 | `--agent-python` | — | Absolute Python interpreter in the agent environment, defaults to `<root>/.venv/bin/python` |
-| `--results-dir` | — | Output directory (default: `results/`) |
+| `--results-dir` | — | Output directory (defaults to `results/` or `results-cold-start/`) |
 
 ### `report` — Generate HTML report
 
@@ -93,7 +138,7 @@ python -m beanbench run [OPTIONS]
 python -m beanbench report [--results-dir results/] [--output benchmark-report.html]
 ```
 
-## How It Works
+## How the policy-supplied suite works
 
 1. The runner reads `requirements.yaml` and tier case files from `cases/`.
 2. For each case, the corresponding fixture is copied to a temp directory and initialized as a git repo.
@@ -143,6 +188,7 @@ Supply `--rates INPUT CACHED OUTPUT` in one currency per million tokens. Cost re
 ```json
 {
   "benchmark_id": "beanbench-v5.0.0",
+  "suite": "policy-supplied",
   "model_id": "deepseek-v4-flash",
   "tier_scores": {"tier_1": 28, "tier_2": 18, "tier_3": 32},
   "total_score": 78,

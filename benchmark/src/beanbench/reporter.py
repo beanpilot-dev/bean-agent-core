@@ -124,7 +124,7 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
 <body>
 
 <h1>BeanBench Report</h1>
-<h2>{{ report_title }}</h2>
+<h2>{{ suite|e }} · {{ report_title }}</h2>
 
 <div class="controls">
   <div>
@@ -152,9 +152,11 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
       <th>Model</th>
       <th>Run ID</th>
       <th>Date</th>
+      {% if not cold %}
       <th>Tier 1</th>
       <th>Tier 2</th>
       <th>Tier 3</th>
+      {% endif %}
       <th>Total</th>
       <th>Violations</th>
     </tr>
@@ -180,8 +182,12 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
 <script>
   const DATA = {{ data_json }};
 
+  {% if cold %}
+  function totalMax(run) { return run.planned_case_ids.length; }
+  {% else %}
   const MAX_SCORES = { "tier_1": 35, "tier_2": 30, "tier_3": 48 };
-  const TOTAL_MAX = 113;
+  function totalMax(run) { return 113; }
+  {% endif %}
 
   function scorePct(score, max) {
     if (!max || max <= 0) return 0;
@@ -271,12 +277,15 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
     const models = `${uniqueModels} model${uniqueModels !== 1 ? 's' : ''}`;
     const cards = [card("Total Runs", filtered.length, models)];
     if (latest) {
-      cards.push(card("Latest Total", `${latest.total_score} / ${TOTAL_MAX}`, latest.model_id));
+      const scoreLabel = latest.total_score + " / " + totalMax(latest);
+      cards.push(card("Latest Total", scoreLabel, latest.model_id));
+      {% if not cold %}
       for (const tier of [1, 2, 3]) {
         const key = `tier_${tier}`;
         const score = latest.tier_scores?.[key] ?? '--';
         cards.push(card(`Latest T${tier}`, score, '/ ' + MAX_SCORES[key]));
       }
+      {% endif %}
     } else {
       cards.push(card("No Data", "--", ""));
     }
@@ -336,11 +345,13 @@ REPORT_TEMPLATE = """<!DOCTYPE html>
         <td style="color:var(--muted);font-size:0.75rem">
           ${escapeHtml((r._file || '').replace(/\\.[^.]+$/, ''))}</td>
         <td style="color:var(--muted)">${fmtDate(r.completed_at)}</td>
+        {% if not cold %}
         <td>${renderBar(tier1, MAX_SCORES.tier_1)}</td>
         <td>${renderBar(tier2, MAX_SCORES.tier_2)}</td>
         <td>${renderBar(tier3, MAX_SCORES.tier_3)}</td>
+        {% endif %}
         <td><strong>${escapeHtml(r.total_score)}</strong>
-          <span style="color:var(--muted);font-size:0.7rem">/ ${TOTAL_MAX}</span></td>
+          <span style="color:var(--muted);font-size:0.7rem">/ ${totalMax(r)}</span></td>
         <td>${renderViolations(r.global_invariant_violations)}</td>
       </tr>`;
     });
@@ -364,13 +375,17 @@ def generate_report(all_results: list[dict]) -> str:
     from jinja2 import Template
 
     versions = {r.get("benchmark_id") for r in all_results}
-    if len(versions) != 1:
+    suites = {r.get("suite", "policy-supplied") for r in all_results}
+    if len(versions) != 1 or len(suites) != 1:
         raise ValueError("Use a separate results directory for each benchmark version.")
+    suite = next(iter(suites))
     model_list = sorted(set(r.get("model_id", "?") for r in all_results))
 
     template = Template(REPORT_TEMPLATE)
     return template.render(
         benchmark_id=next(iter(versions)) or "unknown",
+        suite=suite,
+        cold=suite == "cold-start",
         report_title=f"Snapshot — {datetime.now().strftime('%Y-%m-%d %H:%M')}",
         model_list=model_list,
         data_json=json.dumps(all_results, default=str, indent=2).replace("<", r"\u003c"),

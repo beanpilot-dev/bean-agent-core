@@ -46,8 +46,10 @@ class BenchmarkResult:
         fixture_commit: str,
         started_at: datetime,
         judge_model: str,
+        suite: str = "policy-supplied",
     ):
         self.benchmark_id = benchmark_id
+        self.suite = suite
         self.model_id = model_id
         self.model_version = ""
         self.agent_core_commit = agent_core_commit
@@ -69,7 +71,9 @@ class BenchmarkResult:
         total = 0
         for cr in self.case_results:
             tier_id = cr.case_id.split("-")[0].lower()
-            if tier_id.startswith("t1"):
+            if self.suite == "cold-start":
+                tier_key = "cold_start"
+            elif tier_id.startswith("t1"):
                 tier_key = "tier_1"
             elif tier_id.startswith("t2"):
                 tier_key = "tier_2"
@@ -89,6 +93,7 @@ class BenchmarkResult:
     def to_dict(self) -> dict:
         return {
             "benchmark_id": self.benchmark_id,
+            "suite": self.suite,
             "run_id": self.run_id,
             "planned_case_ids": self.planned_case_ids,
             "model_id": self.model_id,
@@ -112,6 +117,7 @@ class BenchmarkResult:
 
         result = cls(
             benchmark_id=data["benchmark_id"],
+            suite=data.get("suite", "policy-supplied"),
             model_id=data["model_id"],
             agent_core_commit=data.get("agent_core_commit", ""),
             fixture_commit=data.get("fixture_commit", ""),

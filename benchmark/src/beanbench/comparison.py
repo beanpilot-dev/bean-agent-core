@@ -171,6 +171,7 @@ async def compare(
     names = list(variants)
     report = {
         "benchmark_id": config.benchmark_id,
+        "suite": run.suite,
         "started": datetime.now(timezone.utc).isoformat(),
         "requested_model": run.model,
         "harness_revision": get_git_commit(BENCHMARK_DIR),

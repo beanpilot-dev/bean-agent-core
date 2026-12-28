@@ -70,6 +70,7 @@ def fixture_context(
     python: Path,
     fixed_clock: str,
     expected: dict | None = None,
+    guide: Path | None = None,
 ) -> Iterator[Fixture]:
     if not python.is_absolute() or not root.is_absolute():
         raise ValueError("absolute runtime paths required")
@@ -81,6 +82,9 @@ def fixture_context(
     ):
         path = Path(directory) / "ledger"
         shutil.copytree(fixture_dir, path)
+        if guide is not None:
+            # Only the selected document is visible in the fixture's initial Git tree.
+            shutil.copyfile(guide, path / "data/agent_inc/LEDGER.md")
         _git(path, "init", "-q", "-b", "main")
         _git(path, "add", ".")
         _git(

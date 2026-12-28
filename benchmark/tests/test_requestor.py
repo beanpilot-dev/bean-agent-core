@@ -34,6 +34,17 @@ def test_trigger_may_repeat_and_snapshot_is_authoritative():
     assert a["request_id"] != b["request_id"] and a["agent_run_id"] != b["agent_run_id"]
 
 
+def test_core_heartbeat_is_not_a_message_or_a_terminal_frame():
+    async def lines():
+        for line in (": keep-alive", "", "data: " + json.dumps(SNAP), "", "data: [DONE]", ""):
+            yield line
+
+    payload = {"agent_run_id": "id", "query": QUERY, "messages": HISTORY}
+    result = {"pending_actions": []}
+    asyncio.run(_read_stream(lines(), payload, time.monotonic(), result))
+    assert result["history_messages"] == HISTORY * 2
+
+
 @pytest.mark.parametrize(
     "events",
     [

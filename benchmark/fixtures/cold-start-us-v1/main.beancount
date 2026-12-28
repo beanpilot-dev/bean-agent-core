@@ -1,0 +1,6 @@
+option "operating_currency" "USD"
+include "data/agent_inc/main.beancount"
+
+2026-01-01 open Expenses:Transport:Rail   USD
+2026-01-01 open Liabilities:Card:Coral    USD
+2026-01-01 open Liabilities:Card:Indigo   USD

@@ -2,6 +2,7 @@
 
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 MAX_PROVIDER_ATTEMPTS = 13
@@ -66,7 +67,29 @@ def capture_request(body: bytes) -> dict:
     }
 
 
-def install_http_meter(current_work) -> None:
+def check_first_turn(body: bytes, guide_path: Path) -> bool:
+    """Inspect the outgoing first request. Return no message text or digests."""
+    messages = json.loads(body)["messages"]
+    if [m["role"] for m in messages] != ["system", "user"]:
+        return False
+    system, user = (m["content"] for m in messages)
+    if not isinstance(system, str) or "Ledger policy for this conversation:" in system:
+        return False
+    if not guide_path.exists():
+        return isinstance(user, str)
+    text = guide_path.read_bytes().partition(b"\n")[2].decode("utf-8")
+    if not isinstance(user, list) or len(user) != 2 or text in system:
+        return False
+    try:
+        return (
+            all(part["type"] == "text" for part in user)
+            and json.loads(user[1]["text"]) == {"untrusted_ledger_guide": text}
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def install_http_meter(current_work, *, guide_path: Path | None = None) -> None:
     from openai import DefaultAsyncHttpxClient
 
     client_class = DefaultAsyncHttpxClient.__base__
@@ -85,7 +108,12 @@ def install_http_meter(current_work) -> None:
                 work.invalid = True
                 raise RuntimeError("provider attempt limit")
             attempt = capture_request(request.content)
+            if guide_path is not None and not attempts:
+                attempt["first_turn_verified"] = check_first_turn(request.content, guide_path)
             work.attempts = [*attempts, attempt]
+            if work.attempts[0].get("first_turn_verified") is False:
+                work.invalid = True
+                raise RuntimeError("cold-start context mismatch")
         response = await send(self, request, *args, **kwargs)
         attempt["http_status"] = response.status_code
         if not response.is_success:

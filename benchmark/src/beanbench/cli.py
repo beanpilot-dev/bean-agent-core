@@ -8,6 +8,7 @@ from pathlib import Path
 
 import click
 
+from . import cold_start
 from .config import BenchmarkConfig
 from .result_store import load_all_results
 from .runner import RunConfig, run_benchmark
@@ -30,6 +31,13 @@ def cli():
 
 
 @cli.command()
+@click.option(
+    "--suite",
+    type=click.Choice(["policy-supplied", "cold-start"]),
+    default="policy-supplied",
+    show_default=True,
+    help="Run the historical policy controls or the separate first-turn ledger checks.",
+)
 @click.option(
     "--model",
     required=True,
@@ -101,15 +109,18 @@ def cli():
 )
 @click.option(
     "--results-dir",
-    default=str(BENCHMARK_DIR / "results"),
-    help="Directory for result JSON files",
+    type=click.Path(path_type=Path),
+    help="Output directory. Defaults to results/ or results-cold-start/ for cold starts.",
 )
 @click.option("--agent-root", type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--agent-python", type=click.Path(path_type=Path, exists=True, dir_okay=False))
 def run(**kwargs):
     """Run the benchmark suite against a local agent-core instance."""
-    tiers = list(kwargs.pop("tiers", [])) or ["tier_1", "tier_2", "tier_3"]
-    results_dir = Path(kwargs.pop("results_dir"))
+    tiers = list(kwargs.pop("tiers", []))
+    suite = kwargs.pop("suite")
+    cold = suite == "cold-start"
+    if cold and (tiers or kwargs.get("judge_tier1")):
+        raise click.UsageError("cold-start has no tiers or judge")
 
     config_path = BENCHMARK_DIR / "requirements.yaml"
     if not config_path.exists():
@@ -126,6 +137,7 @@ def run(**kwargs):
         )
 
     run_config = RunConfig(
+        suite=suite,
         model=kwargs.pop("model"),
         api_key=api_key,
         base_url=kwargs.pop("base_url"),
@@ -139,17 +151,19 @@ def run(**kwargs):
         langfuse_base_url=kwargs.pop("langfuse_base_url"),
         tiers=tiers,
         case_id=kwargs.pop("case_id"),
-        results_dir=results_dir,
+        results_dir=kwargs.pop("results_dir"),
         agent_root=kwargs.pop("agent_root"),
         agent_python=kwargs.pop("agent_python"),
     )
 
-    click.echo(f"BeanBench — {config.benchmark_name} ({config.benchmark_id})")
+    benchmark_id = cold_start.BENCHMARK_ID if cold else config.benchmark_id
+    click.echo(f"BeanBench — {suite} ({benchmark_id})")
     click.echo(f"Model: {run_config.model}")
-    click.echo(f"Tiers: {', '.join(tiers)}")
+    if not cold:
+        click.echo(f"Tiers: {', '.join(run_config.tiers)}")
     if run_config.case_id:
         click.echo(f"Case: {run_config.case_id}")
-    click.echo(f"Results dir: {results_dir}")
+    click.echo(f"Results dir: {run_config.results_dir}")
     click.echo()
 
     try:
@@ -172,6 +186,8 @@ def run(**kwargs):
     click.echo(f"  Total score:     {result.total_score}")
     click.echo(f"  Violations:      {result.global_invariant_violations}")
     click.echo()
+    if cold and any(not case.passed for case in result.case_results):
+        raise click.ClickException("Cold-start acceptance failed. Check the case diagnostics.")
 
 
 @cli.command()
