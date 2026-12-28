@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -22,6 +23,7 @@ from threading import BoundedSemaphore
 
 from filelock import FileLock
 
+from .git_index import staged_files_match
 from .timing import stage_timer
 
 logger = logging.getLogger(__name__)
@@ -308,26 +310,55 @@ class GitService(ABC):
         finally:
             self._cleanup_askpass(askpass)
 
-    def push(self, workspace: str, repo_url: str, token: str | None = None) -> str:
-        """Push committed changes. Returns status string."""
+    def push(
+        self, workspace: str, repo_url: str, token: str | None = None,
+        expected_parent: str | None = None,
+    ) -> str:
+        """Publish one reviewed child with a lease, or provision an initial branch."""
         _, effective_token = self._resolve_credentials(repo_url, token)
         askpass = None
         try:
             if effective_token:
                 askpass = self._configure_git_askpass(workspace, effective_token)
-            has_upstream, _, _ = self._run_git(
-                ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-                cwd=workspace,
-            )
-            push_args = (
-                ["git", "push"] if has_upstream == 0 else ["git", "push", "-u", "origin", "HEAD"]
-            )
-            rc, out, err = self._run_git(push_args, cwd=workspace, askpass=askpass)
+            if expected_parent is not None:
+                # A normal fast-forward could recreate a deleted branch or
+                # undo a remote rewind between the fresh checkout and push.
+                rc, ref, _ = self._run_git(
+                    ["git", "symbolic-ref", "--quiet", "HEAD"], cwd=workspace
+                )
+                status, base, _ = self._run_git(
+                    ["git", "rev-parse", "--verify", "HEAD^"], cwd=workspace
+                )
+                if rc or status or base != expected_parent or not ref.startswith("refs/heads/"):
+                    raise PushRejectedError(
+                        "Reviewed branch changed", failure_code="PUBLICATION_CONFLICT"
+                    )
+                push_args = [
+                    "git", "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                    f"--force-with-lease={ref}:{expected_parent}", "origin", f"HEAD:{ref}",
+                ]
+            else:
+                has_upstream, _, _ = self._run_git(
+                    ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                    cwd=workspace,
+                )
+                push_args = (
+                    ["git", "push"]
+                    if has_upstream == 0
+                    else ["git", "push", "-u", "origin", "HEAD"]
+                )
+            rc, out, _ = self._run_git(push_args, cwd=workspace, askpass=askpass)
             if rc != 0:
-                raise PushRejectedError(f"Push failed: {err}")
-            status = out or "ok"
+                code = "PUBLICATION_UNCONFIRMED"
+                if expected_parent and any(line.startswith("!\t") for line in out.splitlines()):
+                    code = "PUBLICATION_CONFLICT" if "(stale info)" in out else "PUSH_REJECTED"
+                raise PushRejectedError("Push failed", failure_code=code)
             logger.info("Push complete")
-            return f"PUSHED: {status}"
+            return "PUSHED: ok"
+        except RepoUnreachableError:
+            raise PushRejectedError(
+                "Publication outcome unknown", failure_code="PUBLICATION_UNCONFIRMED"
+            ) from None
         finally:
             self._cleanup_askpass(askpass)
 
@@ -352,6 +383,18 @@ class GitService(ABC):
             commit_sha (str|None) — local commit SHA when commit succeeds
         """
         stage_paths = self._validated_stage_paths(paths)
+        expected_parent = None
+        if paths is not None:
+            base = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD"], cwd=workspace,
+                env=self._local_git_env, capture_output=True, text=True, check=False,
+            )
+            expected_parent = base.stdout.strip()
+            if base.returncode or not re.fullmatch(r"[a-f0-9]{40}", expected_parent):
+                return {
+                    "ok": False, "error": "No base revision", "push": None,
+                    "failure_code": "LOCAL_COMMIT_FAILED",
+                }
         stage = subprocess.run(
             ["git", "add", "--all", "--", *[f":(literal){path}" for path in stage_paths]],
             cwd=workspace,
@@ -365,9 +408,17 @@ class GitService(ABC):
                 "ok": False, "error": stage.stderr.strip(), "push": None,
                 "failure_code": "LOCAL_COMMIT_FAILED",
             }
+        if paths is not None and not staged_files_match(
+            workspace, stage_paths, self._local_git_env
+        ):
+            logger.error("git staged write set differs from validated content")
+            return {
+                "ok": False, "error": "Git changed the reviewed write set", "push": None,
+                "failure_code": "LOCAL_COMMIT_FAILED",
+            }
         started = time.monotonic()
         result = subprocess.run(
-            ["git", "commit", "-m", message],
+            ["git", "-c", "core.hooksPath=" + os.devnull, "commit", "-m", message],
             cwd=workspace,
             env=self._local_git_env,
             capture_output=True,
@@ -394,7 +445,7 @@ class GitService(ABC):
         )
         commit_sha = commit_sha_result.stdout.strip() if commit_sha_result.returncode == 0 else None
         try:
-            push_status = self.push(workspace, repo_url, token)
+            push_status = self.push(workspace, repo_url, token, expected_parent)
         except PushRejectedError as e:
             logger.warning("git push failed")
             return {

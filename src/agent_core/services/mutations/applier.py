@@ -31,7 +31,8 @@ class MutationApplier:
                 if not operation.target_file or operation.old_text is None:
                     raise ValueError("Replace mutation plan is missing its precondition")
                 target = self._store.replace(
-                    workspace, operation.target_file, operation.old_text, operation.text, config
+                    workspace, operation.target_file, operation.old_text, operation.text, config,
+                    operation.target_start_line,
                 )
             elif operation.kind == "delete":
                 if not operation.target_file or operation.old_text is None:

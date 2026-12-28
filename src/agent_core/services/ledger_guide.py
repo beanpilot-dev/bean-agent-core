@@ -7,17 +7,16 @@ an exact change in an isolated runtime workspace.
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 import subprocess
 import tempfile
 import unicodedata
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .approvals.contracts import PendingActionService
 from .beancount import Beancount
+from .git_index import LOCAL_GIT_ENV
 from .mutations.sidecar import _require_sidecar_path
 from .runtime_protocol import RuntimeProtocolError
 from .standalone_review import StandaloneReview
@@ -26,14 +25,6 @@ from .types import LedgerConfig
 MARKER = "<!-- BeanPilot guide v1 -->"
 MAX_BYTES = 8192
 MAX_RULE = 500
-_LOCAL_ENV = {
-    "PATH": os.defpath,
-    "GIT_CONFIG_NOSYSTEM": "1",
-    "GIT_CONFIG_GLOBAL": os.devnull,
-    "GIT_NO_REPLACE_OBJECTS": "1",
-    "GIT_ALLOW_PROTOCOL": "",
-    "GIT_TERMINAL_PROMPT": "0",
-}
 
 
 class _GuideError(Exception):
@@ -61,7 +52,7 @@ def _git(workspace: str, env: dict[str, str] | None, *args: str) -> bytes:
         return subprocess.run(
             ["git", "--literal-pathspecs", *args],
             cwd=workspace,
-            env=env or _LOCAL_ENV,
+            env=env or LOCAL_GIT_ENV,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -70,46 +61,6 @@ def _git(workspace: str, env: dict[str, str] | None, *args: str) -> bytes:
         ).stdout
     except (OSError, subprocess.SubprocessError):
         raise _GuideError("invalid_file") from None
-
-
-def hosted_chat_binding(
-    workspace: str, owner: str | None, repo_url: str, config: LedgerConfig | None,
-) -> dict[str, Any] | None:
-    """Bind the entire snapshot, including preferences outside the transaction write set."""
-    if not owner or not repo_url:
-        return None
-    try:
-        head, ref = _git(
-            workspace, None, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD"
-        ).decode().splitlines()
-    except (_GuideError, ValueError):
-        return None
-    if not re.fullmatch(r"[a-f0-9]{40}", head) or not ref.startswith("refs/heads/"):
-        return None
-    return {
-        "owner": owner,
-        "branch": ref.removeprefix("refs/heads/"),
-        "base_head_sha": head,
-        "ledger": asdict(config or LedgerConfig()),
-        "source_digest": hashlib.sha256(repo_url.encode()).hexdigest(),
-    }
-
-
-def bind_hosted_preview(
-    action: dict[str, Any], binding: dict[str, Any],
-) -> dict[str, Any]:
-    """Issue a final approval contract before the original tool output leaves Core."""
-    if PendingActionService.verify_pending_action(action):
-        raise ValueError("Invalid chat preview")
-    return asdict(PendingActionService.create_pending_action(
-        action_type=action["action_type"],
-        execution_spec={**action["execution_spec"], "guide_binding": binding},
-        display=action["display"],
-        validation=action["validation"],
-        continue_after_approval=action["continue_after_approval"],
-        continuation_reason=action["continuation_reason"],
-        next_intent_summary=action["next_intent_summary"],
-    ))
 
 
 def _blob(
@@ -452,7 +403,7 @@ def guide_review(
     change: GuideChange, env: dict[str, str] | None, **kwargs: Any
 ) -> StandaloneReview:
     return StandaloneReview(
-        env or _LOCAL_ENV,
+        env or LOCAL_GIT_ENV,
         deleted_path=change.target if change.new is None else None,
         **kwargs,
     )

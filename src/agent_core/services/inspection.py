@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import PurePosixPath
 
 from .beancount import Beancount, _cfg, _repo_path
-from .ledger_paths import has_direct_include, sidecar_target_file
+from .ledger_paths import has_direct_include, loaded_sources_cover, sidecar_target_file
 from .preflight_context import all_accounts, build_ledger_context
 from .types import LedgerConfig, PreflightResult
 
@@ -48,7 +48,8 @@ def preflight_report(workspace: str, ledger_config: LedgerConfig | None = None) 
         )
     target = sidecar_target_file(config)
     target_path = _repo_path(workspace, target)
-    if os.path.isfile(target_path) and os.path.getsize(target_path) and not has_direct_include(
+    populated = os.path.isfile(target_path) and os.path.getsize(target_path) > 0
+    if populated and not has_direct_include(
         _read_target(workspace, config.sidecar_main_path),
         f'include "{os.path.basename(target)}"',
         allow_glob=True,
@@ -63,6 +64,15 @@ def preflight_report(workspace: str, ledger_config: LedgerConfig | None = None) 
     clean, output = Beancount.bean_check(workspace, config)
     timings["validation"] = _elapsed_ms(validation_started)
     parsed = Beancount.parsed_ledger(workspace, config)
+    required = [config.sidecar_main_path, *([target] if populated else [])]
+    if not loaded_sources_cover(workspace, parsed, required):
+        return PreflightResult(
+            status="ERROR",
+            target=target,
+            errors="Required sidecar is outside the active ledger",
+            timings_ms=timings,
+        )
+    unchecked = parsed.options.get("plugin_processing_mode") == "raw"
     balance_errors_only = (
         not clean
         and os.environ.get("BEANPILOT_BEANCOUNT_VALIDATE_MODE") != "cli"
@@ -74,7 +84,7 @@ def preflight_report(workspace: str, ledger_config: LedgerConfig | None = None) 
             as_of=date.today(),
             target=target,
             raw_text=_read_target(workspace, target),
-            bean_check_passed=clean,
+            bean_check_passed=clean and not unchecked,
             timings_ms=timings,
         )
     except Exception as error:
@@ -87,6 +97,7 @@ def preflight_report(workspace: str, ledger_config: LedgerConfig | None = None) 
             target=target,
             errors=output.strip() if not clean else None,
             balance_errors_only=balance_errors_only,
+            validation_unchecked=unchecked,
             timings_ms=timings,
         )
     return PreflightResult(
@@ -102,6 +113,7 @@ def preflight_report(workspace: str, ledger_config: LedgerConfig | None = None) 
         accounts_omitted=context["accounts_omitted"],
         errors=output.strip() if not clean else None,
         balance_errors_only=balance_errors_only,
+        validation_unchecked=unchecked,
         recent=context["recent_ledger_text"].get("text", ""),
         ledger_meta=context["ledger_meta"],
         balance_snapshot=context["balance_snapshot"],

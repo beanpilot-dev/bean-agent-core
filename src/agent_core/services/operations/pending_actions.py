@@ -4,7 +4,13 @@ import time
 
 from ...context import agent_request_id
 from ..mutations.application import PendingActionApplicationService
-from ..types import IntegrityFailed, InvariantViolation, LedgerConfig, ValidationFailed
+from ..types import (
+    ApplyReceipt,
+    IntegrityFailed,
+    InvariantViolation,
+    LedgerConfig,
+    ValidationFailed,
+)
 from ..workspace import GitService
 from .blocking import run_blocking
 from .lifecycle import (
@@ -74,22 +80,29 @@ class PendingActionOperationHandler:
                 user_id=user_id,
                 prefix="bean_apply_",
                 publish=True,
-                fresh_default=isinstance(spec, dict) and "guide_binding" in spec,
+                fresh_default=isinstance(spec, dict) and "runtime_binding" in spec,
                 preflight_mode=PreflightMode.VALIDATE,
                 ledger_config=ledger_config,
             ) as prepared:
                 preflight = prepared.preflight
-                # Only an explicitly prepared checkpoint repair may start from a
-                # failed assertion. The application service still verifies the
-                # signed action, approval and complete replay before publication.
+                # A reviewed candidate can repair a failed assertion using any supported
+                # native edit. Publication still requires a fully clean final ledger.
                 repair = (
-                    preflight is not None
-                    and preflight.balance_errors_only
-                    and pending_action.get("action_type") == "balance_reconciliation"
-                    and isinstance(spec, dict)
-                    and spec.get("is_checkpoint_update") is True
+                    preflight is not None and preflight.balance_errors_only
+                    and isinstance(spec, dict) and (
+                        (pending_action.get("action_type") == "change_set"
+                         and spec.get("base_head_sha")
+                         and isinstance(spec.get("mutation_plan"), dict)
+                         and spec["mutation_plan"].get("output_digest"))
+                        or (pending_action.get("action_type") == "balance_reconciliation"
+                            and spec.get("is_checkpoint_update") is True)
+                    )
                 )
-                if preflight is None or (preflight.status != "CLEAN" and not repair):
+                if (
+                    preflight is None
+                    or preflight.validation_unchecked
+                    or (preflight.status != "CLEAN" and not repair)
+                ):
                     return {
                         "status": "error",
                         "publication_outcome": "not_published",
@@ -113,6 +126,22 @@ class PendingActionOperationHandler:
                     "result": getattr(result, "__dict__", {}),
                     "usage": {"duration_ms": int((time.monotonic() - start_time) * 1000)},
                 }
+                if (
+                    isinstance(result, ApplyReceipt)
+                    and isinstance(spec, dict)
+                    and isinstance(binding := spec.get("runtime_binding"), dict)
+                ):
+                    # The host can confirm only a receipt for the exact approval.
+                    return {
+                        "status": "ok",
+                        "receipt": {
+                            "status": "published",
+                            "operation_id": result.pending_action_id,
+                            "branch": binding["branch"],
+                            "commit_sha": result.receipt["commit_sha"],
+                        },
+                        "usage": payload["usage"],
+                    }
                 if result.status in {"APPLIED", "SUCCESS"}:
                     return payload
                 return {

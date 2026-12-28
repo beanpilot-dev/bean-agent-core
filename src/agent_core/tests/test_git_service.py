@@ -132,8 +132,9 @@ def test_push_failure_is_dependency_unavailable() -> None:
     )
 
     assert isinstance(result, DependencyUnavailable)
-    assert result.retryable is True
-    assert "push failed" in result.error.lower()
+    assert result.retryable is False
+    assert "permission denied" not in result.error
+    assert "verify" in result.error.lower()
 
 
 def test_git_error_codes_use_exception_types() -> None:

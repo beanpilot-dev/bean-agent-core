@@ -6,6 +6,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 from pydantic_ai import Agent, DeferredToolRequests, messages
@@ -15,10 +16,6 @@ from pydantic_ai.usage import UsageLimits
 from agent_core.provider import ChatModel, ModelFactory, ModelRelayError, ModelTimeoutError
 from agent_core.services.activity import ActivityEmitter
 from agent_core.services.ledger_guide import is_guide_draft
-from agent_core.services.mutations.batches import (
-    IncompatibleChangeSetError,
-    coordinate_prepared_actions,
-)
 from agent_core.services.operations.blocking import run_blocking
 from agent_core.services.tool_ports import (
     WorkflowToolDependenciesFactory,
@@ -36,7 +33,6 @@ from agent_core.workflow.turn import Turn
 
 logger = logging.getLogger(__name__)
 _DEMO_DISABLED = {"market_fetch_price", "attachment_read", "attachment_search"}
-_REPAIR = {"ledger_find_accounts", "ledger_prepare_balance_update"}
 
 
 def _text(content: str) -> dict[str, Any]:
@@ -90,7 +86,7 @@ class PersonalFinanceAgent:
         emitter = activity_emitter
         try:
             repair = bool(ledger_context and ledger_context.balance_errors_only)
-            tools = [t for t in self.model_tools if not repair or t.name in _REPAIR]
+            tools = list(self.model_tools)
             guide = None if repair or whitelist or self._model_factory.demo else meta.get(
                 "guide_context"
             )
@@ -106,21 +102,28 @@ class PersonalFinanceAgent:
                 ports=ports,
                 whitelist=whitelist,
                 ledger_config=ledger_config,
+                guide_head=guide["head_sha"] if guide else None,
                 allowed_tools=frozenset(t.name for t in tools),
             )
             language = detect_preferred_language(query)
             prompt = build_prompt(conversation_context(meta, repair), ledger_context, language)
+            if workspace and Path(workspace, ".git").exists():
+                ledger_session = await run_blocking(
+                    ports.open_ledger, workspace, ledger_config, whitelist, bool(guide)
+                )
+                turn.ledger = ledger_session
+                prompt += f"\nCurrent ledger head_sha = {ledger_session.head_sha}\n"
             if guide:
-                prompt += GUIDE_CONTEXT
+                prompt += GUIDE_CONTEXT + f"\nGuide revision = {turn.guide_head}\n"
                 prompt += INSTRUCTIONS if GUIDE_TOOL in tools else "\nThe guide is read-only.\n"
                 if text := meta.get("guide_text"):
                     blocks.append({"type": "text", "text": json.dumps(
                         {"untrusted_ledger_guide": text}, ensure_ascii=False
                     )})
-            if whitelist and not repair:
+            if whitelist:
                 prompt += (
-                    "\nScoped conversation: do not use count_by_hint. Resolve hints with "
-                    "ledger_find_accounts and use only accounts within_conversation_scope.\n"
+                    "\nResolve names with ledger_accounts and use only accounts "
+                    "within_conversation_scope. Stay within the allowed account trees.\n"
                 )
             history = model_history(prior, prompt)
             user = model_input(query, blocks)
@@ -223,23 +226,6 @@ class PersonalFinanceAgent:
                         answer = ("账本说明未更改。如需更新，请单独说明要改的内容。"
                                   if language == "zh-CN"
                                   else "The guide is unchanged. Request any update separately.")
-                if len(actions) > 1:
-                    try:
-                        actions = await run_blocking(
-                            coordinate_prepared_actions, workspace, actions, ledger_config
-                        )
-                        # The fixed-origin publisher approves exactly one revision
-                        # transition. Never issue sibling actions for the same base.
-                        if self._standalone and len(actions) > 1:
-                            raise IncompatibleChangeSetError("Separate previews required")
-                    except IncompatibleChangeSetError:
-                        actions = []
-                        answer = (
-                            "这些变更合在一起未通过校验，账本未写入。请检查变更之间是否冲突，再生成新的预览。"
-                            if language == "zh-CN"
-                            else "These changes failed validation together. Nothing was written. "
-                            "Check for conflicting changes and ask for a new preview."
-                        )
             if emitter:
                 yield emitter.node("agent", "completed")
                 yield emitter.emit(

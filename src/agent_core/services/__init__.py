@@ -5,18 +5,16 @@ sealed plan through the application service without a second model turn.
 """
 
 from .approvals.contracts import PendingActionService, digest_payload
-from .approvals.gateway import ToolExecutionGateway
 from .ledger import LedgerService
+from .ledger_tools.service import LedgerSession
 from .orchestrator import AgentOrchestrator
 from .preflight import PreflightService
 from .prices import PriceService
 from .queries import LedgerQueryService
 from .tool_ports import (
     AttachmentToolPort,
-    MutationToolPort,
     NullAttachmentToolAdapter,
     PriceToolPort,
-    QueryToolPort,
     WorkflowToolDependencies,
     WorkflowToolDependenciesFactory,
     create_workflow_tool_dependencies,
@@ -44,9 +42,6 @@ from .types import (
     PriceResult,
     QueryResult,
     ServiceResult,
-    ToolApprovalRequired,
-    ToolCompleted,
-    ToolRepairableError,
     ValidationFailed,
 )
 from .workspace import GitService
@@ -64,12 +59,10 @@ __all__ = [
     "PendingActionService",
     "PreflightService",
     "PriceService",
-    "ToolExecutionGateway",
+    "LedgerSession",
     "AttachmentToolPort",
-    "MutationToolPort",
     "NullAttachmentToolAdapter",
     "PriceToolPort",
-    "QueryToolPort",
     "WorkflowToolDependencies",
     "WorkflowToolDependenciesFactory",
     "create_workflow_tool_dependencies",
@@ -90,9 +83,6 @@ __all__ = [
     "PriceResult",
     "QueryResult",
     "ServiceResult",
-    "ToolApprovalRequired",
-    "ToolCompleted",
-    "ToolRepairableError",
     "ValidationFailed",
     "digest_payload",
 ]

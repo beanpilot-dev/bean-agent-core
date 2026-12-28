@@ -20,65 +20,13 @@ import pytest
 
 from agent_core.agent import PersonalFinanceAgent
 from agent_core.services.approvals.contracts import PendingActionService
+from agent_core.services.ledger_tools import catalog
 from agent_core.services.orchestrator import AgentOrchestrator
 from agent_core.services.queries import LedgerQueryService
+from agent_core.tests.runtime_fixtures import prepare_call, revision
 
 RUN_ID = "e" * 32
 PRIOR = [{"role": "user", "content": "repeat"}, {"role": "assistant", "content": "previous"}]
-# Required fields and defaulted fields. All string except limits and operations.
-SCHEMAS = {
-    "ledger_find_accounts": ("query", {"account_type": "", "status": "open", "limit": 20}),
-    "ledger_account_balance": ("account", {"as_of_date": ""}),
-    "ledger_calculate_balance_adjustment": (
-        "observed_date account amount currency",
-        {"cutoff": "end_of_day"},
-    ),
-    "ledger_find_transactions": (
-        "",
-        {
-            "account": "",
-            "date_from": "",
-            "date_to": "",
-            "narration_contains": "",
-            "limit": 20,
-            "count_by_hint": "",
-        },
-    ),
-    "ledger_get_transaction": ("transaction_ref", {}),
-    "ledger_query": ("bql", {}),
-    "market_fetch_price": ("instrument", {}),
-    "attachment_read": ("attachment_id", {"offset_line": 1, "limit_lines": 100}),
-    "attachment_search": ("attachment_id query", {"max_matches": 20}),
-    "ledger_prepare_transaction_update": (
-        "transaction_ref revision_fingerprint new_transaction_text commit_message",
-        {},
-    ),
-    "ledger_prepare_transaction_delete": (
-        "transaction_ref revision_fingerprint commit_message",
-        {},
-    ),
-    "ledger_prepare_price": (
-        "price_date base_commodity price quote_commodity source effective_at commit_message",
-        {},
-    ),
-    "ledger_import_transactions": (
-        "", {"transactions_text": "", "commit_message": "", "adjustment_request": ""}
-    ),
-    "ledger_open_account": (
-        "account_name",
-        {"currency": "", "open_date": "", "display_name": ""},
-    ),
-    "ledger_prepare_account_close": ("account_name close_date", {"commit_message": ""}),
-    "ledger_prepare_change_set": ("operations commit_message", {"adjustment_request": ""}),
-    "ledger_prepare_balance_reconciliation": (
-        "observed_date account amount currency adjustment_account",
-        {"cutoff": "end_of_day", "commit_message": ""},
-    ),
-    "ledger_prepare_balance_update": (
-        "assertion_date account currency adjustment_account",
-        {"commit_message": ""},
-    ),
-}
 
 
 class FixtureDate(date):
@@ -189,6 +137,7 @@ class Provider:
 
 
 def stream(agent, workspace):
+    revision(workspace)
     return AgentOrchestrator(agent, Mock(), Mock()).run(
         workspace_path=str(workspace),
         repo_url="test",
@@ -227,29 +176,17 @@ async def test_wire_contract(ledger_workspace, monkeypatch, repair):
     (body,) = provider.sent
     assert events[-1]["usage"]["tokens"] == 10
     assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "user"]
-    expected = {"ledger_find_accounts", "ledger_prepare_balance_update"} if repair else set(SCHEMAS)
-    assert {t["function"]["name"] for t in body["tools"]} == expected
-    for tool in body["tools"]:
-        fn = tool["function"]
-        schema = fn["parameters"]
-        required, defaults = SCHEMAS[fn["name"]]
-        if hasattr(PersonalFinanceAgent, "_build_graph"):
-            # The frozen baseline predates these optional inputs.
-            defaults = {
-                k: v for k, v in defaults.items()
-                if k not in {"count_by_hint", "adjustment_request"}
-            }
-        assert set(schema.get("required", [])) == set(required.split())
-        fields = schema["properties"]
-        assert set(fields) == set(required.split()) | set(defaults)
-        assert {k: v["default"] for k, v in fields.items() if "default" in v} == defaults
-        for field, prop in fields.items():
-            if field == "operations":
-                assert prop["type"] == "array" and prop["items"]["type"] == "object"
-            else:
-                assert prop["type"] == (
-                    "integer" if isinstance(defaults.get(field), int) else "string"
-                )
+    exposed = {t["function"]["name"]: t["function"] for t in body["tools"]}
+    assert set(exposed) == {
+        *catalog.LEDGER_TOOLS,
+        "attachment_read",
+        "attachment_search",
+        "market_fetch_price",
+    }
+    for name in catalog.LEDGER_TOOLS:
+        assert exposed[name]["parameters"] == catalog.manifest()[name]["inputSchema"]
+        assert exposed[name]["description"] == catalog.manifest()[name]["description"]
+    assert ("unreconciled" in body["messages"][0]["content"]) == repair
 
 
 def enable_compact(agent, workspace):
@@ -302,42 +239,43 @@ async def test_two_dependent_reads(ledger_workspace, monkeypatch, caplog, compac
         enable_compact(agent, ledger_workspace)
     before = {p: p.read_bytes() for p in ledger_workspace.rglob("*.beancount")}
     reads = []
-    for name in ("find_accounts", "find_transactions"):
-        method = getattr(LedgerQueryService, name)
+    from agent_core.services.ledger_tools.service import LedgerSession
 
-        def record(*args, name=name, method=method, **kwargs):
-            reads.append(name)
-            return method(*args, **kwargs)
+    original = LedgerSession.invoke
 
-        monkeypatch.setattr(LedgerQueryService, name, staticmethod(record))
+    def record(self, name, args):
+        reads.append(name)
+        return original(self, name, args)
+
+    monkeypatch.setattr(LedgerSession, "invoke", record)
 
     def reply(n, body):
         if n == 1:
             return calls(
                 ("resolve", {"hint": "Dining"})
                 if compact
-                else ("ledger_find_accounts", {"query": "Dining"})
+                else ("ledger_accounts", {"query": "Dining"})
             )
         content = body["messages"][-1]["content"]
         if n == 2:
             if compact:
                 return calls(("count_rows", {"ref": content}))
-            exact = json.loads(content)["candidates"][0]["account_name"]
-            return calls(("ledger_find_transactions", {"account": "^" + re.escape(exact) + "$"}))
+            exact = json.loads(content)["rows"][0]["account_name"]
+            return calls(("ledger_directives", {"kind": "transaction", "account": exact}))
         if compact:
             assert int(content) == 2
         else:
             result = json.loads(content)
             assert result["total"] == 2
-            assert all(row["transaction_ref"] for row in result["rows"])
+            assert all(row["ref"] for row in result["rows"])
         return {"content": "2"}
 
     provider = Provider(monkeypatch, reply)
     events = [e async for e in stream(agent, ledger_workspace)]
     check_snapshot(events, "2")
     assert len(provider.sent) == 3
-    assert len(provider.sent[0]["tools"]) == (20 if compact else 18)
-    assert reads == ["find_accounts", "find_transactions"]
+    assert len(provider.sent[0]["tools"]) == (13 if compact else 11)
+    assert reads == ["ledger_accounts", "ledger_directives"]
     work = work_record(caplog)
     assert (work["model_rounds"], work["tool_results"], work["parse_count"]) == (3, 2, 1)
     assert before == {p: p.read_bytes() for p in ledger_workspace.rglob("*.beancount")}
@@ -369,6 +307,7 @@ async def test_failure_paths_without_success(ledger_workspace, monkeypatch, fail
 async def test_title(monkeypatch):
     if hasattr(PersonalFinanceAgent, "_build_graph"):
         from agent_core import agent as legacy
+
         generate_conversation_title = getattr(legacy, "generate_conversation_title")
     else:
         from agent_core.provider import generate_conversation_title
@@ -383,17 +322,14 @@ async def test_title(monkeypatch):
 async def test_repair_and_approval(ledger_workspace, monkeypatch, answer):
     def reply(n, body):
         if n == 1:
-            return calls(("ledger_open_account", {"account_name": "invalid"}))
+            return calls(prepare_call(ledger_workspace, "invalid"))
         if n == 2:
             return {
                 "content": answer,
                 **calls(
-                    (
-                        "ledger_open_account",
-                        {
-                            "account_name": "Assets:Added",
-                            "open_date": "2026-01-01",
-                        },
+                    prepare_call(
+                        ledger_workspace,
+                        "2026-01-01 open Assets:Added",
                     )
                 ),
             }

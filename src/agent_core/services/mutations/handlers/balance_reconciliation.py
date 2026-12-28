@@ -91,10 +91,7 @@ class BalanceReconciliationPreparationHandler:
                 invariant="RECONCILIATION_CHECKPOINT_EXISTS",
                 severity="HARD",
                 provided={"account": account, "assertion_date": assertion_date},
-                remediation=(
-                    "Use ledger_prepare_balance_update to repair this existing checkpoint; "
-                    "it will not be replaced automatically."
-                ),
+                remediation="Review the existing assertion before proposing an explicit edit.",
             )
 
         target_amount = Decimal(amount)

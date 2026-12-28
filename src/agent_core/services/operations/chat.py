@@ -7,7 +7,7 @@ from contextlib import aclosing
 from typing import Any, AsyncGenerator
 
 from ..activity import ActivityEmitter
-from ..ledger_guide import bind_hosted_preview, hosted_chat_binding
+from ..ledger_tools.binding import bind_hosted_preview, hosted_chat_binding
 from ..types import LedgerConfig
 from .blocking import run_blocking
 from .lifecycle import (
@@ -150,7 +150,7 @@ class ChatOperationHandler:
                 preflight = prepared.preflight
                 if preflight is None or (
                     preflight.status != "CLEAN"
-                    and (self._branch is not None or not preflight.balance_errors_only)
+                    and not preflight.balance_errors_only
                 ):
                     yield _validation(emitter, "failed", "Ledger validation failed")
                     yield _processing(run_id, "failed", "Ledger validation failed")
@@ -159,22 +159,28 @@ class ChatOperationHandler:
                         "message": "Ledger validation failed.",
                     }
                     return
-                if preflight.balance_errors_only:
+                if preflight.validation_unchecked:
+                    yield _validation(
+                        emitter, "failed", "Raw mode skips balance checks. Reading only.",
+                    )
+                elif preflight.balance_errors_only:
                     yield _validation(
                         emitter, "failed",
-                        "Balance checkpoint failed. Only checkpoint repair is available.",
+                        "Balance assertions failed. Derived balances are unreconciled.",
                     )
                 else:
                     yield _validation(emitter, "completed", "Ledger setup passed validation")
 
                 conversation_meta = conversation_meta or {}
-                guide_binding = None
+                runtime_binding = None
                 if guide := conversation_meta.get("guide_context"):
                     from ...workflow.guide import resolve_guide
 
                     try:
-                        if preflight.status != "CLEAN" or conversation_meta.get(
-                            "account_whitelist"
+                        if (
+                            preflight.status != "CLEAN"
+                            or preflight.validation_unchecked
+                            or conversation_meta.get("account_whitelist")
                         ):
                             raise ValueError("Scoped or repair mode")
                         text, editable = await run_blocking(
@@ -184,13 +190,13 @@ class ChatOperationHandler:
                         if self._seal_preview and guide["branch"] != self._branch:
                             raise ValueError("Guide branch changed")
                         if not self._seal_preview:
-                            guide_binding = await run_blocking(
+                            runtime_binding = await run_blocking(
                                 hosted_chat_binding,
                                 prepared.path, user_id, repo_url, ledger_config,
                             )
-                            if not guide_binding or (
-                                guide_binding["base_head_sha"] != guide["head_sha"]
-                                or guide_binding["branch"] != guide["branch"]
+                            if not runtime_binding or (
+                                runtime_binding["base_head_sha"] != guide["head_sha"]
+                                or runtime_binding["branch"] != guide["branch"]
                             ):
                                 raise ValueError("Guide revision changed")
                     except Exception:
@@ -232,9 +238,21 @@ class ChatOperationHandler:
                                 self._seal_preview, prepared.path, user_id, chunk["pending_action"]
                             )
                             chunk = {**chunk, "pending_action": action}
-                        elif guide_binding and chunk.get("type") == "approval_required":
-                            action = bind_hosted_preview(chunk["pending_action"], guide_binding)
-                            chunk = {**chunk, "pending_action": action}
+                        elif chunk.get("type") == "approval_required":
+                            pending = chunk["pending_action"]
+                            head = pending.get("execution_spec", {}).get("base_head_sha")
+                            if head and not runtime_binding:
+                                runtime_binding = await run_blocking(
+                                    hosted_chat_binding,
+                                    prepared.path, user_id, repo_url, ledger_config,
+                                )
+                            if head and (
+                                not runtime_binding or head != runtime_binding["base_head_sha"]
+                            ):
+                                raise ValueError("Preview revision changed")
+                            if runtime_binding:
+                                action = bind_hosted_preview(pending, runtime_binding)
+                                chunk = {**chunk, "pending_action": action}
                         if chunk.get("require_user_input"):
                             last_requires_user_input = True
                         yield chunk

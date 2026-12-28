@@ -36,22 +36,11 @@ BRANCH = "books/live"
 BASE = {"execution_id": "test-command", "user_id": "owner"}
 PRIVATE = "/ledger/v1/execute"
 OPERATIONS = [
+    {"op": "insert", "directive": "2026-05-01 open Expenses:Review CNY"},
     {
-        "kind": "open_account",
-        "account_name": "Expenses:Review",
-        "open_date": "2026-05-01",
-        "currency": "CNY",
-    },
-    {
-        "kind": "create_transaction",
-        "transaction": {
-            "date": "2026-05-12",
-            "narration": "Synthetic expense",
-            "postings": [
-                {"account": "Expenses:Review", "units": {"number": "10", "currency": "CNY"}},
-                {"account": "Assets:Cash", "units": {"number": "-10", "currency": "CNY"}},
-            ],
-        },
+        "op": "insert",
+        "directive": '2026-05-12 * "Synthetic expense"\n'
+                     '  Expenses:Review  10 CNY\n  Assets:Cash  -10 CNY',
     },
 ]
 
@@ -104,8 +93,16 @@ async def _prepare(runtime: PrivateLedgerRuntime) -> tuple[dict[str, Any], dict[
     assert "apply_sealed_plan" in info["capabilities"]
     assert "inspect_publication_marker" not in info["capabilities"]
     binding = info["binding"]
+    status = await runtime.execute(_command("ledger_status", binding=binding))
     preview = await runtime.execute(
-        _command("prepare_change_set", binding=binding, arguments={"operations": OPERATIONS})
+        _command(
+            "prepare_change_set",
+            binding=binding,
+            arguments={
+                "operations": OPERATIONS,
+                "expected_head_sha": status["head_sha"],
+            },
+        )
     )
     assert preview["status"] == "approval_required"
     assert preview["action"]["execution_spec"]["runtime_binding"]["deployment"] == binding
@@ -158,7 +155,11 @@ async def test_standalone_rejects_unreviewed_commit_text(origin: Path, runtime_f
             _command(
                 "prepare_change_set",
                 binding=binding,
-                arguments={"operations": OPERATIONS, "commit_message": "unreviewed"},
+                arguments={
+                    "operations": OPERATIONS,
+                    "expected_head_sha": _git(origin, "rev-parse", BRANCH),
+                    "commit_message": "unreviewed",
+                },
             )
         )
     assert caught.value.code == "INVALID_ARGUMENTS"
@@ -185,7 +186,11 @@ async def test_custom_layout_preview_approved_publication_and_replay(
     assert before == preview["base_head_sha"] == _git(origin, "rev-parse", BRANCH)
     assert str(origin) not in json.dumps(preview)
     report = await runtime.execute(
-        _command("run_report", binding=binding, arguments={"report_kind": "trial_balance"})
+        _command(
+            "ledger_query",
+            binding=binding,
+            arguments={"bql": "SELECT account, sum(position) GROUP BY account"},
+        )
     )
     assert report["status"] == "ok" and report["count"] > 0
     assert report["head_sha"] == before
@@ -217,41 +222,37 @@ async def test_custom_layout_preview_approved_publication_and_replay(
 async def test_update_warning_and_validation_index(
     origin: Path, runtime_factory, tmp_path: Path
 ) -> None:
-    from agent_core.services.transaction_index import TransactionIndex
-    from agent_core.services.types import LedgerConfig
-
     runtime = runtime_factory()
     binding, preview = await _prepare(runtime)
     assert (await runtime.execute(_approved(binding, preview)))["status"] == "ok"
+
+    async def call(name, **args):
+        return await runtime.execute(_command(name, binding=binding, arguments=args))
+
+    rows = await call("ledger_directives", kind="transaction", text="Synthetic expense")
+    head = rows["head_sha"]
+    target = (await call("ledger_get_directive", ref=rows["rows"][0]["ref"]))["entry"]
     with pytest.raises(RuntimeProtocolError) as caught:
-        await runtime.execute(
-            _command("prepare_change_set", binding=binding, arguments={"operations": OPERATIONS})
-        )
+        await call("prepare_change_set", expected_head_sha=head, operations=OPERATIONS)
     assert caught.value.code == "VALIDATION_FAILED"
-    assert caught.value.details["operation_index"] == 0
-    checkout = tmp_path / "inspect"
-    _git(tmp_path, "clone", "--branch", BRANCH, str(origin), str(checkout))
-    index = TransactionIndex.build(str(checkout), LedgerConfig())
-    target = next(item for item in index.transactions if "Synthetic expense" in item.directive)
-    operation: dict[str, Any] = copy.deepcopy(OPERATIONS[1])
-    operation.update(
-        kind="update_transaction",
-        transaction_ref=target.transaction_ref,
-        revision_fingerprint=target.revision_fingerprint,
-    )
-    operation["transaction"]["postings"][0]["units"]["number"] = "20"
-    operation["transaction"]["postings"][1]["units"]["number"] = "-20"
-    change = await runtime.execute(
-        _command("prepare_change_set", binding=binding, arguments={"operations": [operation]})
-    )
-    assert change["review"]["operations"][0]["warning"].startswith("VALUE_CHANGED")
+    assert caught.value.details["validation"]["status"] == "failed"
+    operation = {
+        "op": "replace",
+        "ref": target["ref"],
+        "revision": target["revision"],
+        "directive": target["directive"].replace("10 CNY", "20 CNY"),
+        "reason": "Changed on statement",
+    }
+    change = await call("prepare_change_set", expected_head_sha=head, operations=[operation])
+    item = change["review"]["operations"][0]
+    assert item["risk"] == "high" and item["old_directive"] == target["directive"]
+    assert item["review_reason"] == operation["reason"]
+    assert change["review"]["impact"]["positions"]["total"] == 2
     assert change["action"]["display"]["review"] == change["review"]
-    operation["revision_fingerprint"] = "sha256:" + "0" * 64
+    operation["revision"] = "sha256:" + "0" * 64
     with pytest.raises(RuntimeProtocolError) as stale:
-        await runtime.execute(
-            _command("prepare_change_set", binding=binding, arguments={"operations": [operation]})
-        )
-    assert stale.value.code == "VALIDATION_FAILED"
+        await call("prepare_change_set", expected_head_sha=head, operations=[operation])
+    assert stale.value.code == "STALE_REVISION"
     assert stale.value.details["operation_index"] == 0
 
 
@@ -265,7 +266,8 @@ async def test_no_push_on_local_failure(
     resets = []
 
     def fail_local(args, *rest, **kwargs):
-        if args[:2] == ["git", stage]:
+        if args[:2] == ["git", stage] or (stage == "commit" and args[:2] == ["git", "-c"]
+                and args[3:4] == ["commit"]):
             return subprocess.CompletedProcess(args, 1, "", "fixture")
         if args[:3] == ["git", "--literal-pathspecs", "reset"]:
             resets.append(kwargs["env"])
@@ -280,7 +282,9 @@ async def test_no_push_on_local_failure(
 
 
 async def test_formatter_drift_cannot_publish_unreviewed_bytes(
-    origin: Path, runtime_factory, monkeypatch: pytest.MonkeyPatch,
+    origin: Path,
+    runtime_factory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = runtime_factory()
     binding, preview = await _prepare(runtime)
@@ -440,7 +444,7 @@ async def test_missing_branch_is_identifiable_but_never_created(
     binding = result["binding"]
     assert binding["branch"] == "absent"
     assert result["capabilities"] == []
-    for operation in ("preflight", "search_accounts", "prepare_change_set"):
+    for operation in ("preflight", "ledger_accounts", "prepare_change_set"):
         failed = await runtime.execute(_command(operation, binding=binding))
         assert failed["error"]["code"] == "BRANCH_UNAVAILABLE"
         assert "head_sha" not in failed
@@ -525,7 +529,7 @@ async def test_mode_separation_and_binding_only_inputs(origin: Path, runtime_fac
     with pytest.raises(ValidationError):
         _command("identify_binding", binding=binding)
     with pytest.raises(ValidationError):
-        _command("run_report")
+        _command("ledger_query")
     for credentials in ((str(origin), None), (runtime._standalone.cache_identity, "token")):
         with pytest.raises(RepoAuthFailedError):
             runtime._standalone.validate_request_credentials(*credentials)
@@ -627,7 +631,7 @@ async def test_private_http_auth_routes_and_redaction(
             {**command, "arguments": {"path": str(origin)}},
             {
                 **BASE,
-                "operation": "run_report",
+                "operation": "ledger_query",
                 "binding": result.json()["binding"],
                 "arguments": {secret: str(origin)},
             },

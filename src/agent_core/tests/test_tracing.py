@@ -110,7 +110,7 @@ async def test_concurrent_roots_do_not_mix_ids_or_payloads(client, monkeypatch, 
                 await barrier.wait()
                 with trace.generation(model="gpt-4o"):
                     await asyncio.sleep(0)
-                with trace.tool("attachment_read" if label == "a" else "ledger_find_accounts"):
+                with trace.tool("attachment_read" if label == "a" else "ledger_accounts"):
                     await asyncio.sleep(0)
                 with trace.tool("privatecanary"):
                     pass
@@ -127,7 +127,7 @@ async def test_concurrent_roots_do_not_mix_ids_or_payloads(client, monkeypatch, 
 
     with patch("langfuse.propagate_attributes") as attributes:
         await asyncio.gather(run("a", roots[0]), run("b", roots[1]))
-    for root, tool in zip(roots, ("attachment_read", "ledger_find_accounts"), strict=True):
+    for root, tool in zip(roots, ("attachment_read", "ledger_accounts"), strict=True):
         root.end.assert_called_once()
         if level == "full":
             assert [c.kwargs["name"] for c in root.start_observation.call_args_list] == [
@@ -292,7 +292,7 @@ async def test_expected_approval_pause_does_not_mark_tool_as_failed(client):
     manager = TracingManager()
     with manager.trace() as trace:
         policy = TurnPolicy(trace, "gpt-4o")
-        call = MagicMock(tool_name="ledger_open_account")
+        call = MagicMock(tool_name="prepare_change_set")
         with pytest.raises(ApprovalRequired):
             await policy.wrap_tool_execute(
                 MagicMock(), call=call, tool_def=MagicMock(), args={}, handler=prepare

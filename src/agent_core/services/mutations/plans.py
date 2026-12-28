@@ -1,7 +1,9 @@
 """Serializable, immutable descriptions of deterministic sidecar mutations."""
 
 import hashlib
-from dataclasses import dataclass, field
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from .facts import SemanticFact
@@ -22,7 +24,7 @@ class MutationOperation:
     old_text: str | None = None
     target_start_line: int | None = None
 
-    def to_spec(self) -> dict[str, str | None]:
+    def to_spec(self) -> dict[str, str | int | None]:
         return {
             "kind": self.kind,
             "text": self.text,
@@ -73,6 +75,12 @@ class FilePrecondition:
         return {"path": self.path, "digest": self.digest}
 
 
+def output_digest(files: Mapping[str, str | None]) -> str:
+    """Bind the final formatted sidecar bytes, including newly created paths."""
+    payload = json.dumps(dict(files), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class MutationPlan:
     """A replayable plan shared by preview validation and approved execution."""
@@ -83,6 +91,7 @@ class MutationPlan:
     preconditions: tuple[FilePrecondition, ...] = field(default_factory=tuple)
     semantic_facts: tuple[SemanticFact, ...] = field(default_factory=tuple)
     schema_version: int = _PLAN_SCHEMA_VERSION
+    output_digest: str | None = None
 
     @classmethod
     def from_operations(
@@ -95,26 +104,15 @@ class MutationPlan:
         return cls(tuple(operations), commit_message, remediation)
 
     def with_preconditions(self, conditions: list[FilePrecondition]) -> "MutationPlan":
-        return MutationPlan(
-            self.operations,
-            self.commit_message,
-            self.remediation,
-            tuple(conditions),
-            self.semantic_facts,
-        )
+        return replace(self, preconditions=tuple(conditions))
 
     def with_semantic_facts(self, facts: tuple[SemanticFact, ...]) -> "MutationPlan":
-        return MutationPlan(
-            self.operations,
-            self.commit_message,
-            self.remediation,
-            self.preconditions,
-            facts,
-        )
+        return replace(self, semantic_facts=facts)
 
     def to_spec(self) -> dict[str, object]:
         return {
             "version": self.schema_version,
+            **({"output_digest": self.output_digest} if self.output_digest else {}),
             "operations": [operation.to_spec() for operation in self.operations],
             "commit_message": self.commit_message,
             "remediation": self.remediation,
@@ -160,4 +158,5 @@ class MutationPlan:
             tuple(conditions),
             tuple(SemanticFact.from_spec(fact) for fact in raw_facts),
             schema_version=int(version),
+            output_digest=str(value["output_digest"]) if "output_digest" in value else None,
         )

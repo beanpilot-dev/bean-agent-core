@@ -5,12 +5,13 @@ import subprocess
 from typing import Any, Protocol
 
 from ..beancount import Beancount, LedgerFormatError, _cfg, _repo_path
+from ..ledger_paths import loaded_sources_cover
 from ..timing import stage_timer
 from ..types import LedgerConfig
 from .applier import MutationApplier
 from .facts import semantic_facts_hold
 from .persistence import SidecarMutationStore
-from .plans import FilePrecondition, MutationPlan
+from .plans import FilePrecondition, MutationPlan, output_digest
 from .publisher import RepositoryPublisher
 from .sidecar import FilesystemSidecarMutationStore
 from .targets import potential_write_targets, sealed_write_set_matches
@@ -111,6 +112,21 @@ class MutationExecutor:
                 if not clean:
                     self._store.restore(workspace, originals, resolved)
                     return touched, {}, output or "LEDGER_INVALID"
+            if plan.output_digest and (
+                output_digest(formatted.files) != plan.output_digest
+                or not loaded_sources_cover(
+                    workspace, Beancount.parsed_ledger(workspace, resolved), write_targets
+                )
+            ):
+                self._store.restore(workspace, originals, resolved)
+                return touched, {}, "MUTATION_PRECONDITION_FAILED"
+            # Include an aggregator added with a new month. A formatter can
+            # also restore a file to its exact original bytes.
+            changed_paths = tuple(
+                path for path, old in originals.files.items() if formatted.files[path] != old
+            )
+            if not changed_paths:
+                return (), {}, "MUTATION_PRECONDITION_FAILED"
             with stage_timer("commit_and_publish"):
                 git = git_service.commit_and_push(
                     workspace, plan.commit_message, repo_url, github_token, changed_paths
@@ -118,7 +134,7 @@ class MutationExecutor:
             if not git.get("ok"):
                 self._store.restore(workspace, originals, resolved)
                 self._reset_index(workspace, tuple(originals.files))
-            return touched, git, ""
+            return changed_paths, git, ""
         except Exception:
             self._store.restore(workspace, originals, resolved)
             self._reset_index(workspace, tuple(originals.files))

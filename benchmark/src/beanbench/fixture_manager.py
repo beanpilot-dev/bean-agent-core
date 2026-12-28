@@ -34,6 +34,7 @@ class Fixture:
     original: bytes
     channel: socket.socket
     timings: dict
+    sidecars: dict[str, str]
 
     def unchanged(self) -> bool:
         return _git(self.path, "rev-parse", "HEAD") == self.original and not _git(
@@ -41,7 +42,12 @@ class Fixture:
         )
 
     def observe(self) -> dict:
-        return json.loads(self.channel.recv(65536))
+        evidence = json.loads(self.channel.recv(65536))
+        if evidence.get("approvals"):
+            # Never persist these files or trust a path from model output.
+            evidence["originals"] = self.sidecars
+            evidence["head"] = self.original.decode().strip()
+        return evidence
 
 
 def stop_agent_core(proc: subprocess.Popen) -> None:
@@ -94,7 +100,12 @@ def fixture_context(
         stack.enter_context(child)
         listener.bind(("127.0.0.1", 0))
         fixture = Fixture(
-            listener.getsockname()[1], path, _git(path, "rev-parse", "HEAD"), channel, {}
+            listener.getsockname()[1], path, _git(path, "rev-parse", "HEAD"), channel, {},
+            {
+                str(file.relative_to(path)): file.read_text()
+                for file in (path / "data/agent_inc").glob("*.beancount")
+                if file.is_file() and not file.is_symlink()
+            },
         )
         worker_env = {
             "PATH": f"{python.parent}:{os.defpath}",

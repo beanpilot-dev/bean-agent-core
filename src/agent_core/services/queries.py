@@ -55,9 +55,7 @@ def _account_match_basis(account: ParsedLedgerAccount, query: str) -> tuple[int,
     if any(normalized_query in field for field in fields if field):
         return 3, "substring"
     if any(
-        normalized_query in component
-        for component in name_components + display_tokens
-        if component
+        normalized_query in component for component in name_components + display_tokens if component
     ):
         return 3, "substring"
     return None
@@ -78,7 +76,10 @@ def _account_candidate(
         "has_postings": account.has_postings,
         "display_name": account.display_name,
         "within_conversation_scope": not whitelist
-        or any(account.account_name.startswith(prefix) for prefix in whitelist),
+        or any(
+            account.account_name == prefix or account.account_name.startswith(prefix + ":")
+            for prefix in whitelist
+        ),
     }
 
 
@@ -96,16 +97,18 @@ class LedgerQueryService:
     @staticmethod
     def find_accounts(
         workspace: str,
-        query: str,
+        query: str | None,
         account_type: str = "",
         status: str = "open",
         limit: int = 20,
         whitelist: list[str] | None = None,
         ledger_config: LedgerConfig | None = None,
+        *,
+        offset: int = 0,
     ) -> AccountSearchResult:
-        """Find exact ledger accounts using parsed lifecycle and display facts."""
+        """Find exact ledger accounts or page all names when query is omitted."""
         normalized_query = _search_text(query) if isinstance(query, str) else ""
-        if not normalized_query:
+        if query is not None and not normalized_query:
             return AccountSearchResult(
                 status="ERROR",
                 query=query if isinstance(query, str) else "",
@@ -113,32 +116,39 @@ class LedgerQueryService:
                 lifecycle_status=status,
                 error="query must be non-empty",
             )
-        if account_type and account_type not in _ACCOUNT_TYPES:
+        parsed = Beancount.parsed_ledger(workspace, ledger_config)
+        if (
+            account_type
+            and account_type not in _ACCOUNT_TYPES
+            and not any(
+                acc.account_name.partition(":")[0] == account_type for acc in parsed.account_index
+            )
+        ):
             return AccountSearchResult(
                 status="ERROR",
-                query=query,
+                query=query or "",
                 account_type=account_type,
                 lifecycle_status=status,
-                error="account_type must be one of Assets, Liabilities, Equity, Income, Expenses",
+                error="account_type must be a ledger account root",
             )
         if status not in {"open", "closed", "all"}:
             return AccountSearchResult(
                 status="ERROR",
-                query=query,
+                query=query or "",
                 account_type=account_type,
                 lifecycle_status=status,
                 error="status must be one of open, closed, all",
             )
 
         result_limit = min(max(limit, 1), _ACCOUNT_SEARCH_MAX_RESULTS)
-        parsed = Beancount.parsed_ledger(workspace, ledger_config)
+        offset = max(0, offset)
         matches: list[tuple[int, str, ParsedLedgerAccount, str]] = []
         for account in parsed.account_index:
             if account_type and account.account_name.split(":", 1)[0] != account_type:
                 continue
             if status != "all" and account.status != status:
                 continue
-            match = _account_match_basis(account, normalized_query)
+            match = _account_match_basis(account, normalized_query) if query else (0, "all")
             if match is not None:
                 rank, basis = match
                 matches.append((rank, account.account_name.casefold(), account, basis))
@@ -146,20 +156,20 @@ class LedgerQueryService:
         matches.sort(key=lambda item: (item[0], item[1], item[2].account_name))
         candidates = [
             _account_candidate(account, basis, whitelist)
-            for _rank, _sort_name, account, basis in matches[:result_limit]
+            for _rank, _sort_name, account, basis in matches[offset : offset + result_limit]
         ]
         total = len(matches)
         return AccountSearchResult(
             status="SUCCESS",
-            query=query,
+            query=query or "",
             account_type=account_type,
             lifecycle_status=status,
             limit=result_limit,
             candidates=candidates,
             count=len(candidates),
             total=total,
-            truncated=total > result_limit,
-            omitted=max(0, total - result_limit),
+            truncated=total > offset + len(candidates),
+            omitted=max(0, total - (offset + len(candidates))),
         )
 
     @staticmethod

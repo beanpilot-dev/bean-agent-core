@@ -68,9 +68,8 @@ async def test_t1_18_recover_before_first_byte_only(monkeypatch, tmp_path, fault
         "  Assets:Investments:IBKR:VTI       2 VTI {250.00 USD}\n"
         "  Assets:Investments:IBKR:Cash   -500.00 USD\n"
     )
-    pending = calls(
-        ("ledger_import_transactions", {"transactions_text": purchase, "commit_message": "test"})
-    )
+    from agent_core.tests.runtime_fixtures import prepare_call
+    pending = calls(prepare_call(workspace, purchase))
     failed = Reply([], fault)
     success = Reply(
         [
@@ -110,7 +109,7 @@ async def test_t1_18_recover_before_first_byte_only(monkeypatch, tmp_path, fault
     assert events[-1]["usage"]["tokens"] is None
     (action,) = [e["pending_action"] for e in events if e.get("type") == "approval_required"]
     assert PendingActionService.verify_pending_action(action) is None
-    assert action["execution_spec"]["transactions_text"] == purchase
+    assert action["display"]["items"][0]["diff"] == purchase.strip()
     assert events[-1]["type"] == "history_snapshot"
     assert before == {p: p.read_bytes() for p in workspace.rglob("*.beancount")}
 
@@ -345,10 +344,12 @@ async def test_truncated_provider_never_dispatches_even_complete_arguments(
 ):
     from unittest.mock import Mock
 
-    from agent_core.services.approvals.gateway import ToolExecutionGateway
+    from agent_core.services.ledger_tools.service import LedgerSession
+    from agent_core.tests.runtime_fixtures import prepare_call
 
+    name, args = prepare_call(ledger_workspace, "2026-06-01 open Assets:New CNY")
     prepare = Mock()
-    monkeypatch.setattr(ToolExecutionGateway, "prepare_open", prepare)
+    monkeypatch.setattr(LedgerSession, "invoke", prepare)
     sent = []
 
     async def send(client, request, **kwargs):
@@ -362,8 +363,8 @@ async def test_truncated_provider_never_dispatches_even_complete_arguments(
                         "index": 0,
                         "type": "function",
                         "function": {
-                            "name": "ledger_open_account",
-                            "arguments": '{"account_name":"Assets:New"}',
+                            "name": name,
+                            "arguments": json.dumps(args),
                         },
                     }
                 ]
@@ -467,16 +468,18 @@ async def test_asgi_disconnect_closes_generator_in_owner_task(version, monkeypat
 
 @pytest.mark.parametrize("id_value", ["", None, "call-1"])
 async def test_split_tool_call_needs_provider_id(monkeypatch, ledger_workspace, id_value):
+    from agent_core.tests.runtime_fixtures import prepare_call
+    arguments = json.dumps(prepare_call(ledger_workspace, "2026-01-01 open Assets:New")[1])
     async def send(client, request, **kwargs):
         header = {
             "index": 0,
             "id": id_value,
             "type": "function",
-            "function": {"name": "ledger_open_account", "arguments": ""},
+            "function": {"name": "prepare_change_set", "arguments": ""},
         }
         args = {
             "index": 0,
-            "function": {"arguments": '{"account_name":"Assets:New","open_date":"2026-01-01"}'},
+            "function": {"arguments": arguments},
         }
         return httpx.Response(
             200,
@@ -507,6 +510,8 @@ async def test_split_tool_call_needs_provider_id(monkeypatch, ledger_workspace, 
 async def test_original_wire_group_verified_before_dispatch(
     monkeypatch, ledger_workspace, fallback, fault
 ):
+    from agent_core.tests.runtime_fixtures import prepare_call
+    arguments = json.dumps(prepare_call(ledger_workspace, "2026-01-01 open Assets:New")[1])
     attempts = []
 
     async def send(client, request, **kwargs):
@@ -522,8 +527,8 @@ async def test_original_wire_group_verified_before_dispatch(
             "type": "function",
             "id": "" if fault == "missing_id" else "one",
             "function": {
-                "name": "ledger_open_account",
-                "arguments": '{"account_name":"Assets:New","open_date":"2026-01-01"}',
+                "name": "prepare_change_set",
+                "arguments": arguments,
             },
         }
         message: dict[str, Any] = {"role": "assistant", "tool_calls": [call]}

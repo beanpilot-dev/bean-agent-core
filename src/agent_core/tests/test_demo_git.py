@@ -70,7 +70,7 @@ def test_demo_tools_do_not_include_external_services(monkeypatch):
     monkeypatch.setenv("AGENT_MODE", "demo")
     names = {tool.name for tool in PersonalFinanceAgent().model_tools}
     assert not {"market_fetch_price", "attachment_read", "attachment_search"} & names
-    assert {"ledger_query", "ledger_import_transactions"} <= names
+    assert {"ledger_query", "prepare_change_set"} <= names
 
 
 def test_cache_sweep_does_not_interrupt_in_progress_clone(tmp_path: Path):
@@ -91,4 +91,40 @@ def test_cache_sweep_does_not_interrupt_in_progress_clone(tmp_path: Path):
         assert not directory.exists()
     finally:
         manager.close()
+        git.close()
+
+
+def test_seeded_demo_approval_is_the_same_bound_native_candidate(tmp_path: Path):
+    from agent_core.services.demo_git import prepare_example
+    from agent_core.services.mutations.application import PendingActionApplicationService
+    from agent_core.services.types import InvariantViolation
+
+    git = DemoGitService()
+    try:
+        workspace_id = "c" * 32
+        owner = "demo-owner"
+        repo = "demo:" + workspace_id
+        example = prepare_example(git, workspace_id, owner)
+        action = example["pending_action"]
+        assert isinstance(action, dict)
+        assert action["action_type"] == "change_set"
+        spec = action["execution_spec"]
+        assert spec["runtime_binding"]["owner"] == owner
+        assert spec["mutation_plan"]["output_digest"]
+        assert action["display"]["items"][0]["kind"] == "transaction"
+        path = str(tmp_path / "review")
+        git.clone(path, repo)
+        service = PendingActionApplicationService()
+        from .runtime_fixtures import owner_proof
+
+        proof = owner_proof(action, owner)
+        rejected = service.apply_pending_action(
+            path, action, repo, git, owner="other", approval_proof=proof
+        )
+        assert isinstance(rejected, InvariantViolation)
+        receipt = service.apply_pending_action(
+            path, action, repo, git, owner=owner, approval_proof=proof
+        )
+        assert isinstance(receipt, ApplyReceipt)
+    finally:
         git.close()

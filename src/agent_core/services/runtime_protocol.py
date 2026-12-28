@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import date
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-
-MAX_QUERY_LIMIT = 100
 
 
 class RuntimeProtocolError(ValueError):
@@ -62,12 +59,19 @@ class _RuntimeCommand(BaseModel):
         return self
 
 
+LedgerRead = Literal[
+    "ledger_status",
+    "ledger_accounts",
+    "ledger_directives",
+    "ledger_get_directive",
+    "ledger_query",
+    "ledger_inventory",
+    "ledger_simulate",
+]
+
 LedgerOperation = Literal[
     "preflight",
-    "search_accounts",
-    "search_transactions",
-    "get_transaction",
-    "run_report",
+    LedgerRead,
     "prepare_change_set",
     "prepare_guide_change",
     "apply_sealed_plan",
@@ -77,7 +81,7 @@ LedgerOperation = Literal[
 class RuntimeExecuteRequest(_RuntimeCommand):
     """Existing private protocol for hosted and developer-local execution."""
 
-    operation: LedgerOperation | Literal["inspect_publication_marker"]
+    operation: LedgerOperation
     repo: RuntimeRepo
     branch: str = Field(min_length=1, max_length=255)
     ledger: RuntimeLedger = RuntimeLedger()
@@ -123,80 +127,6 @@ class StandaloneExecuteRequest(_RuntimeCommand):
             ):
                 raise ValueError("An exact sealed action and expected head are required")
         return self
-
-
-def argument_keys(arguments: dict[str, Any], allowed: set[str], *, path: str | None = None) -> None:
-    unknown = sorted(set(arguments) - allowed)
-    if unknown:
-        raise RuntimeProtocolError(
-            "INVALID_ARGUMENTS",
-            "arguments contain unsupported fields",
-            details={
-                "fields": unknown,
-                **({"path": path} if path else {}),
-                "remediation": (
-                    "Remove unsupported fields and use the canonical schema. "
-                    "Do not retry the unchanged payload or invent another shape."
-                ),
-            },
-        )
-
-
-def require_text(arguments: dict[str, Any], key: str, max_length: int = 500) -> str:
-    value = arguments.get(key)
-    if not isinstance(value, str) or not value.strip() or len(value) > max_length:
-        raise RuntimeProtocolError("INVALID_ARGUMENTS", f"{key} must be a bounded non-empty string")
-    return value.strip()
-
-
-def optional_text(arguments: dict[str, Any], key: str, max_length: int = 500) -> str | None:
-    value = arguments.get(key)
-    if value is None:
-        return None
-    if not isinstance(value, str) or len(value) > max_length:
-        raise RuntimeProtocolError("INVALID_ARGUMENTS", f"{key} must be a bounded string")
-    return value.strip()
-
-
-def single_line(value: object, key: str, max_length: int) -> str:
-    if not isinstance(value, str) or not value.strip() or len(value) > max_length:
-        raise RuntimeProtocolError("INVALID_ARGUMENTS", f"{key} must be a bounded string")
-    if any(ord(char) < 32 for char in value):
-        raise RuntimeProtocolError("INVALID_ARGUMENTS", f"{key} must be a single-line string")
-    return value.strip()
-
-
-def iso_date(value: object, key: str) -> str:
-    if not isinstance(value, str):
-        raise RuntimeProtocolError("INVALID_ARGUMENTS", f"{key} must be an ISO date")
-    try:
-        parsed = date.fromisoformat(value)
-    except ValueError as exc:
-        raise RuntimeProtocolError("INVALID_ARGUMENTS", f"{key} must be an ISO date") from exc
-    if parsed.isoformat() != value:
-        raise RuntimeProtocolError("INVALID_ARGUMENTS", f"{key} must be an ISO date")
-    return value
-
-
-def bounded_limit(arguments: dict[str, Any], maximum: int = MAX_QUERY_LIMIT) -> int:
-    value = arguments.get("limit", 20)
-    if not isinstance(value, int) or isinstance(value, bool) or value < 1 or value > maximum:
-        raise RuntimeProtocolError("INVALID_ARGUMENTS", "limit is outside the supported bound")
-    return value
-
-
-def invalid_argument(message: str, path: str) -> RuntimeProtocolError:
-    return RuntimeProtocolError(
-        "INVALID_ARGUMENTS",
-        message,
-        details={
-            "path": path,
-            "remediation": (
-                "Correct this field using the canonical operation schema. "
-                "Do not retry the unchanged payload or invent another shape."
-            ),
-        },
-    )
 
 
 def runtime_error(

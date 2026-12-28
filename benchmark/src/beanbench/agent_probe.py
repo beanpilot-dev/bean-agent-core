@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import socket
@@ -39,11 +40,9 @@ def install_observer(channel: socket.socket) -> None:
     from trial_metrics import install_http_meter
 
     from agent_core.services.approvals.contracts import PendingActionService, digest_payload
-    from agent_core.services.approvals.gateway import ToolExecutionGateway
     from agent_core.services.chat_metrics import ChatWork, current_work
     from agent_core.services.mutations import batches
     from agent_core.services.prices import PriceService
-    from agent_core.services.types import ToolApprovalRequired
 
     # No external quote can be evidence for a frozen historical fixture.
     def unavailable_quote(instrument: str):
@@ -51,26 +50,35 @@ def install_observer(channel: socket.socket) -> None:
 
     PriceService.fetch_market_price = staticmethod(unavailable_quote)
     install_http_meter(current_work)
-    normalize = ToolExecutionGateway.normalize
     coordinate = batches.coordinate_prepared_actions
     record = ChatWork.record
 
-    def observe_normalize(self, tool_name: str, result: Any):
-        outcome = normalize(self, tool_name, result)
-        work = current_work.get()
-        if work is not None and (
-            tool_name in {"ledger_open_account", "ledger_import_transactions"}
-            or tool_name.startswith("ledger_prepare_")
-        ):
-            with work.lock:
-                work.preparation_results = getattr(work, "preparation_results", 0) + 1
-        if work is not None and isinstance(outcome, ToolApprovalRequired):
-            action = outcome.pending_action
-            with work.lock:
-                if PendingActionService.verify_pending_action(action):
-                    work.invalid = True
-                work.prepared = [*getattr(work, "prepared", []), digest_payload(action)]
-        return outcome
+    # Only a paired run against a pre-runtime checkout has this class.
+    if importlib.util.find_spec("agent_core.services.approvals.gateway") is not None:
+        from agent_core.services.approvals.gateway import ToolExecutionGateway
+
+        from agent_core.services.types import ToolApprovalRequired
+
+        normalize = ToolExecutionGateway.normalize
+
+        def observe_normalize(self, tool_name: str, result: Any):
+            outcome = normalize(self, tool_name, result)
+            work = current_work.get()
+            if work is not None and (
+                tool_name in {"ledger_open_account", "ledger_import_transactions"}
+                or tool_name.startswith("ledger_prepare_")
+            ):
+                with work.lock:
+                    work.preparation_results = getattr(work, "preparation_results", 0) + 1
+            if work is not None and isinstance(outcome, ToolApprovalRequired):
+                action = outcome.pending_action
+                with work.lock:
+                    if PendingActionService.verify_pending_action(action):
+                        work.invalid = True
+                    work.prepared = [*getattr(work, "prepared", []), digest_payload(action)]
+            return outcome
+
+        ToolExecutionGateway.normalize = observe_normalize
 
     def observe_coordinate(workspace: str, actions: list[dict], config=None):
         work = current_work.get()
@@ -118,9 +126,72 @@ def install_observer(channel: socket.socket) -> None:
             ).encode()
         )
 
-    ToolExecutionGateway.normalize = observe_normalize
     batches.coordinate_prepared_actions = observe_coordinate
     ChatWork.record = observe_work
+
+    # Legacy targets in paired trials use the gateway and batch hooks above.
+    # Current targets bind one immutable candidate to the hosted chat snapshot.
+    if importlib.util.find_spec("agent_core.services.ledger_tools") is not None:
+        from pydantic_ai import ApprovalRequired
+
+        from agent_core.services.ledger_tools.service import LedgerSession
+        from agent_core.services.operations import chat
+        from agent_core.workflow import tools
+
+        prepare = tools.prepared
+        bind = chat.bind_hosted_preview
+        invoke = LedgerSession.invoke
+
+        def observe_invoke(self, name, arguments):
+            work = current_work.get()
+            if work is not None and name == "prepare_change_set":
+                with work.lock:
+                    work.preparation_results = getattr(work, "preparation_results", 0) + 1
+            return invoke(self, name, arguments)
+
+        def observe_prepare(ctx, proposal, head):
+            try:
+                return prepare(ctx, proposal, head)
+            except ApprovalRequired:
+                work = current_work.get()
+                action = ctx.deps.actions[ctx.tool_call_id]
+                if work is not None:
+                    with work.lock:
+                        if (
+                            PendingActionService.verify_pending_action(action)
+                            or action["execution_spec"]["mutation_plan"] != proposal.plan.to_spec()
+                            or action["display"]["diff"] != proposal.diff
+                            or action["display"]["items"] != proposal.items
+                            or action["display"]["impact"] != proposal.changes
+                            or action["validation"] != proposal.validation
+                        ):
+                            work.invalid = True
+                        work.prepared = [*getattr(work, "prepared", []), digest_payload(action)]
+                raise
+
+        def observe_bind(action, binding):
+            submitted = digest_payload(action)
+            result = bind(action, binding)
+            work = current_work.get()
+            if work is not None:
+                with work.lock:
+                    if (
+                        PendingActionService.verify_pending_action(result)
+                        or submitted != digest_payload(action)
+                        or result["execution_spec"]
+                        != {**action["execution_spec"], "runtime_binding": binding}
+                        or result["display"] != action["display"]
+                        or result["validation"] != action["validation"]
+                        or getattr(work, "coordinated", None) is not None
+                    ):
+                        work.invalid = True
+                    work.inputs = [submitted]
+                    work.coordinated = [digest_payload(result)]
+            return result
+
+        LedgerSession.invoke = observe_invoke
+        tools.prepared = observe_prepare
+        chat.bind_hosted_preview = observe_bind
 
 
 def main() -> None:

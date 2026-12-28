@@ -97,8 +97,8 @@ def test_tool_and_node_events_are_ordered_and_only_reveal_public_names() -> None
     emitter = ActivityEmitter(run_id="run_123")
     events = [
         emitter.node("agent", "started"),
-        emitter.tool("ledger_open_account", "started"),
-        emitter.tool("ledger_open_account", "completed"),
+        emitter.tool("prepare_change_set", "started"),
+        emitter.tool("prepare_change_set", "completed"),
         emitter.tool("attachment_read", "started"),
         emitter.tool("attachment_search", "completed"),
         emitter.node("agent", "failed"),
@@ -106,7 +106,7 @@ def test_tool_and_node_events_are_ordered_and_only_reveal_public_names() -> None
     assert [chunk["sequence"] for chunk in events] == list(range(1, 7))
     assert len({chunk["event_id"] for chunk in events}) == len(events)
     assert events[1]["actor"] == "bookkeeper"
-    assert events[2]["task_id"] == events[1]["task_id"] == "tool_ledger_open_account"
+    assert events[2]["task_id"] == events[1]["task_id"] == "tool_prepare_change_set"
     assert events[3]["actor"] == "importer"
     assert events[3]["fallback_text"] == "Reading attachment"
     assert events[4]["fallback_text"] == "Finished searching attachment"

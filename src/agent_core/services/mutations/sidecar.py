@@ -8,7 +8,12 @@ from pathlib import Path, PurePosixPath
 from typing import Sequence
 
 from ..beancount import Beancount, _cfg, _repo_path
-from ..ledger_paths import has_direct_include, is_sidecar_path, sidecar_target_file
+from ..ledger_paths import (
+    has_direct_include,
+    is_managed_ledger_path,
+    is_sidecar_path,
+    sidecar_target_file,
+)
 from ..types import LedgerConfig
 from .persistence import SidecarSnapshot
 
@@ -21,6 +26,10 @@ def _require_sidecar_path(
     normalized = PurePosixPath(rel_path).as_posix().strip("/")
     if not is_sidecar_path(normalized, config):
         raise ValueError("Sidecar mutation path must stay inside sidecar_write_dir")
+    if normalized == config.entry_path or (
+        not guide and not is_managed_ledger_path(normalized, config)
+    ):
+        raise ValueError("Only managed sidecar ledger files may be changed")
     if guide != (normalized == f"{config.sidecar_write_dir}/LEDGER.md"):
         raise ValueError("Ledger memory and ledger transaction targets must be disjoint")
     workspace_root = Path(workspace).resolve()
@@ -46,6 +55,8 @@ def ensure_sidecar(workspace: str, ledger_config: LedgerConfig | None = None) ->
     config = _cfg(ledger_config)
     assert config.sidecar_main_path is not None  # Derived by LedgerConfig.__post_init__.
     target = sidecar_target_file(config)
+    _require_sidecar_path(workspace, config.sidecar_main_path, config)
+    _require_sidecar_path(workspace, target, config)
     target_path = _repo_path(workspace, target)
     os.makedirs(os.path.dirname(target_path), exist_ok=True)
     target_existed = os.path.exists(target_path)
@@ -124,15 +135,26 @@ def replace(
     old_text: str,
     new_text: str,
     ledger_config: LedgerConfig | None = None,
+    target_start_line: int | None = None,
 ) -> str:
+    """Splice original bytes, preserving the boundary with the next directive."""
     rel_path = _require_sidecar_path(workspace, rel_path, ledger_config)
-    path = _repo_path(workspace, rel_path)
-    with open(path) as handle:
-        original = handle.read()
-    if old_text not in original:
+    path = Path(_repo_path(workspace, rel_path))
+    original = path.read_bytes()
+    old = old_text.encode("utf-8")
+    if target_start_line is None:
+        start = original.find(old)
+    else:
+        lines = original.split(b"\n")
+        if not 1 <= target_start_line <= len(lines):
+            raise ValueError("Mutation precondition failed: target transaction moved")
+        start = sum(len(line) + 1 for line in lines[:target_start_line - 1])
+    if not old or start < 0 or original[start:start + len(old)] != old:
         raise ValueError("Mutation precondition failed: target transaction changed")
-    with open(path, "w") as handle:
-        handle.write(original.replace(old_text, new_text.strip(), 1))
+    new = new_text.rstrip("\r\n").encode("utf-8")
+    if new and old.endswith(b"\n"):
+        new += b"\r\n" if old.endswith(b"\r\n") else b"\n"
+    path.write_bytes(original[:start] + new + original[start + len(old):])
     Beancount.invalidate_cache(workspace, ledger_config)
     return rel_path
 
@@ -144,28 +166,7 @@ def delete(
     target_start_line: int | None = None,
     ledger_config: LedgerConfig | None = None,
 ) -> str:
-    """Remove one exact sidecar directive without modeling it as replacement."""
-    rel_path = _require_sidecar_path(workspace, rel_path, ledger_config)
-    path = _repo_path(workspace, rel_path)
-    with open(path, "r", encoding="utf-8") as handle:
-        original = handle.read()
-    if target_start_line is None:
-        if old_text not in original:
-            raise ValueError("Mutation precondition failed: target transaction changed")
-        updated = original.replace(old_text, "", 1)
-    else:
-        lines = original.splitlines(keepends=True)
-        index = target_start_line - 1
-        if index < 0 or index >= len(lines):
-            raise ValueError("Mutation precondition failed: target transaction moved")
-        candidate = "".join(lines[index : index + len(old_text.splitlines(keepends=True))])
-        if candidate != old_text:
-            raise ValueError("Mutation precondition failed: target transaction changed")
-        updated = "".join(lines[:index] + lines[index + len(old_text.splitlines(keepends=True)) :])
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(updated)
-    Beancount.invalidate_cache(workspace, ledger_config)
-    return rel_path
+    return replace(workspace, rel_path, old_text, "", ledger_config, target_start_line)
 
 
 def copy_workspace(workspace: str, target: str) -> None:
@@ -255,8 +256,9 @@ class FilesystemSidecarMutationStore:
         old_text: str,
         new_text: str,
         config: LedgerConfig | None = None,
+        target_start_line: int | None = None,
     ) -> str:
-        return replace(workspace, rel_path, old_text, new_text, config)
+        return replace(workspace, rel_path, old_text, new_text, config, target_start_line)
 
     def delete(
         self,

@@ -9,7 +9,7 @@ from pydantic_ai.tools import ToolDefinition
 
 # A negative or ambiguous lookup is still evidence. Infrastructure failures
 # and rejected arguments are retriable and must not poison subsequent reads.
-_READ_OUTCOMES = ("SUCCESS", "completed", "missing", "ambiguous", "truncated")
+_READ_OUTCOMES = ("ok", "SUCCESS", "completed", "missing", "ambiguous", "truncated")
 
 
 class ReadProgress:

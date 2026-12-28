@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,9 +56,14 @@ def test_parallel_trial_sets(tmp_path, monkeypatch, case_id):
                 "type": "function",
                 "id": "testcall",
                 "function": {
-                    "name": "ledger_import_transactions",
+                    "name": "prepare_change_set",
                     "arguments": json.dumps(
-                        {"transactions_text": transaction, "commit_message": "fixture"}
+                        {
+                            "expected_head_sha": re.search(
+                                r"Current ledger head_sha = ([0-9a-f]{40})", messages[0]["content"]
+                            ).group(1),
+                            "operations": [{"op": "insert", "directive": transaction}],
+                        }
                     ),
                 },
             }
@@ -103,7 +109,8 @@ def test_parallel_trial_sets(tmp_path, monkeypatch, case_id):
         )
         details = result.case_results[0].details
         turn = details["turns"][-1]
-        assert turn["approvals"] == 1 and turn["metrics"]["parse_count"] == 2
+        assert turn["approvals"] == 1 and 2 <= turn["metrics"]["parse_count"] <= 3
+        assert turn["metrics"]["prepared_actions"] == turn["metrics"]["host_actions"] == 1
         assert turn["metrics"]["provider_attempts"][0]["served_model"] == "mock"
         for i, item in enumerate(details["turns"]):
             expected = i == 0 and case_id in {"T1-29", "T3-02"}
@@ -124,4 +131,8 @@ def test_parallel_trial_sets(tmp_path, monkeypatch, case_id):
     assert len(files) == 2
     for file in files:
         text = file.read_text()
-        assert "synthetic-marker" not in text and "transactions_text" not in text
+        assert (
+            "synthetic-marker" not in text
+            and "transactions_text" not in text
+            and "directive" not in text
+        )

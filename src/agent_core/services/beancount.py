@@ -160,9 +160,9 @@ def is_valid_account_name(value: str) -> bool:
 
 
 def _native_account(value: object) -> str | None:
-    if not isinstance(value, str) or value.split(":", 1)[0] not in _NATIVE_ACCOUNT_ROOTS:
-        return None
-    return value if ":" in value else None
+    # Parsed entries can use ledger-configured root names. Validate the grammar
+    # without narrowing an already accepted ledger to the default five names.
+    return value if isinstance(value, str) and bean_account.is_valid(value) else None
 
 
 def _safe_display_name(meta: object) -> str | None:

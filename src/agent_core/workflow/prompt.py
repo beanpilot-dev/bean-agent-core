@@ -20,9 +20,11 @@ def _format_ledger_context(report: PreflightResult | None) -> str:
         "flow_summary": report.flow_summary,
         "recent_activity": report.recent_activity,
     }
-    if not any(facts.values()) and not report.prompt_accounts:
+    if not any(facts.values()) and not report.prompt_accounts and not report.validation_unchecked:
         return ""
-    context: dict[str, Any] = {"status": report.status}
+    context: dict[str, Any] = {
+        "status": "UNCHECKED" if report.validation_unchecked else report.status
+    }
     context.update({key: value for key, value in facts.items() if value is not None})
     if report.ledger_meta is not None:
         context["ledger_meta"] = {
@@ -74,8 +76,8 @@ def conversation_context(meta: dict[str, Any], repair: bool) -> str:
         )
     if repair:
         parts.append(
-            "Balance checkpoint failed. Only prepare an explicit checkpoint repair on request. "
-            "Otherwise explain the failure and ask for the checkpoint and adjustment details. "
-            "Do not report ledger totals."
+            "The original ledger has failing balance assertions. Flag all derived facts as "
+            "unreconciled. Inspect the assertions and affected postings. Only propose a "
+            "correction supported by the owner. The entire result must validate."
         )
     return "\n".join(parts)

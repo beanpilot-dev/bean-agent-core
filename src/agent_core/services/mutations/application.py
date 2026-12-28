@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 from ..approvals.contracts import PendingActionService, verify_approval_proof
 from ..beancount import LedgerServiceError
-from ..ledger_guide import hosted_chat_binding
+from ..ledger_tools.binding import hosted_chat_binding
 from ..timing import stage_timer
 from ..types import (
     ApplyReceipt,
@@ -19,22 +19,20 @@ from ..types import (
 from ..workspace import GitService
 from .executor import MutationExecutor
 from .plans import MutationPlan
+from .publisher import publication_failure
 from .sidecar import FilesystemSidecarMutationStore
 from .targets import sealed_write_set_matches
 from .validator import validation_failure
 
 
-def git_dependency_error(git: dict[str, object]) -> DependencyUnavailable | None:
-    """Map repository publication output to the stable dependency error contract."""
-    if not git["ok"]:
+def git_dependency_error(
+    git: dict[str, object], base_head: str | None = None
+) -> DependencyUnavailable | None:
+    """Never expose adapter output or recommend retry after an ambiguous push."""
+    if publication_failure(git, base_head):
         return DependencyUnavailable(
-            error=f"Written but git commit failed: {git['error']}",
-        )
-    push = git.get("push")
-    if isinstance(push, str) and push.startswith("PUSH_FAILED"):
-        return DependencyUnavailable(
-            error=f"Git commit succeeded locally but push failed: {push}",
-            retryable=True,
+            error="Publication could not be confirmed. Verify the repository before retrying.",
+            retryable=False,
         )
     return None
 
@@ -74,9 +72,20 @@ class PendingActionApplicationService:
                 pending_action_id=pending_action_id,
                 error="Pending action execution spec is invalid.",
             )
+        # A session-bound action is publishable only after the host has
+        # attached the owner, branch and source to the tool's review.
         if "guide_binding" in spec:
+            return IntegrityFailed(
+                pending_action_id=pending_action_id,
+                error="The preview is outdated. Prepare and review a new action.",
+            )
+        if "base_head_sha" in spec or "runtime_binding" in spec:
             current = hosted_chat_binding(workspace, owner, repo_url, ledger_config)
-            if not current or spec["guide_binding"] != current:
+            if (
+                not current
+                or ("base_head_sha" in spec and spec["base_head_sha"] != current["base_head_sha"])
+                or spec.get("runtime_binding") != current
+            ):
                 return InvariantViolation(
                     invariant="MUTATION_PRECONDITION_FAILED",
                     severity="HARD",
@@ -152,7 +161,8 @@ class PendingActionApplicationService:
             )
         if output:
             return validation_failure(output, plan.remediation)
-        if dependency_error := git_dependency_error(git):
+        base = spec.get("base_head_sha")
+        if dependency_error := git_dependency_error(git, base if isinstance(base, str) else None):
             return dependency_error
         commit_sha = git.get("commit_sha") if isinstance(git.get("commit_sha"), str) else None
         audit = _sanitized_application_audit(

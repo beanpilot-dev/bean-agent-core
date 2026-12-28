@@ -7,13 +7,14 @@ import pytest
 from agent_core.agent import PersonalFinanceAgent
 from agent_core.provider import ModelFactory
 from agent_core.services.approvals.contracts import PendingActionService
+from agent_core.tests.runtime_fixtures import prepare_call
 from agent_core.tests.test_chat_metrics import reports
 from agent_core.tests.test_runtime_contract import Provider, calls, stream
 
 
 def reads(round_number, count):
     return calls(
-        *[("ledger_find_accounts", {"query": f"fixture-{round_number}-{i}"}) for i in range(count)]
+        *[("ledger_accounts", {"query": f"fixture-{round_number}-{i}"}) for i in range(count)]
     )
 
 
@@ -33,7 +34,7 @@ async def test_reads_can_finish_with_complete_preview(
             return reads(n, widths[n - 1])
         assert n == len(widths) + 1
         return calls(
-            ("ledger_import_transactions", {"transactions_text": entries, "commit_message": "test"})
+            prepare_call(ledger_workspace, *entries.strip().split("\n\n"))
         )
 
     provider = Provider(monkeypatch, respond)
@@ -42,7 +43,7 @@ async def test_reads_can_finish_with_complete_preview(
     assert events[-1]["type"] == "history_snapshot"
     (action,) = [e["pending_action"] for e in events if e.get("type") == "approval_required"]
     assert PendingActionService.verify_pending_action(action) is None
-    assert action["execution_spec"]["transactions_text"] == entries
+    assert [i["diff"] for i in action["display"]["items"]] == entries.strip().split("\n\n")
     assert {p: p.read_bytes() for p in ledger_workspace.rglob("*.beancount")} == before
     (work,) = reports(caplog)
     assert work["tool_results"] == sum(widths) + 1
@@ -76,7 +77,7 @@ async def test_demo_rejects_entire_over_budget_proposal(
 ):
     caplog.set_level(logging.INFO, logger="agent_core.services.chat_metrics")
     proposals = [
-        ("ledger_open_account", {"account_name": f"Assets:{name}", "open_date": "2026-01-01"})
+        prepare_call(ledger_workspace, f"2026-01-01 open Assets:{name}")
         for name in ("First", "Second")
     ]
     provider = Provider(

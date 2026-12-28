@@ -74,7 +74,11 @@ async def test_parity_and_pinned_target(
     before = _git(origin, "rev-parse", BRANCH)
     assert before == local_preview["base_head_sha"] == preview["base_head_sha"]
     report = await runtime.execute(
-        _command("run_report", binding=binding, arguments={"report_kind": "trial_balance"})
+        _command(
+            "ledger_query",
+            binding=binding,
+            arguments={"bql": "SELECT account, sum(position) GROUP BY account"},
+        )
     )
     assert report["status"] == "ok" and report["count"] > 0
     with pytest.raises(RuntimeProtocolError, match="binding changed"):

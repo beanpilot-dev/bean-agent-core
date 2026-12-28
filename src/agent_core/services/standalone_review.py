@@ -6,6 +6,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .git_index import staged_files_match
 from .mutations.publisher import RepositoryPublisher
 from .runtime_protocol import RuntimeProtocolError
 
@@ -74,17 +75,10 @@ class StandaloneReview:
 
             git("read-tree", "HEAD")
             git("add", "--all", "--", *paths)
-            for path in paths:
-                if path == self._deleted_path:
-                    if os.path.lexists(os.path.join(workspace, path)) or git(
-                        "ls-files", "-z", "--", path
-                    ):
-                        raise RuntimeProtocolError("VALIDATION_FAILED", "deletion mismatch")
-                    continue
-                if git("hash-object", "--no-filters", "--", path) != git(
-                    "rev-parse", "--verify", ":" + path
-                ):
-                    raise RuntimeProtocolError("VALIDATION_FAILED", "Git changed validated content")
+            if self._deleted_path and os.path.lexists(os.path.join(workspace, self._deleted_path)):
+                raise RuntimeProtocolError("VALIDATION_FAILED", "deletion mismatch")
+            if not staged_files_match(workspace, paths, env):
+                raise RuntimeProtocolError("VALIDATION_FAILED", "Git changed validated content")
             patch = git(
                 "diff",
                 "--cached",

@@ -7,7 +7,7 @@ import re
 import shutil
 import threading
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -86,15 +86,11 @@ def tool_call(index: int, name: str, **args) -> dict:
     }
 
 
-def proposal(text: str, **evidence: str) -> dict:
-    return {
-        "tool_calls": [
-            tool_call(
-                0, "ledger_import_transactions", transactions_text=text,
-                commit_message="fixture", **evidence,
-            )
-        ]
-    }
+def proposal(text: str) -> dict:
+    return {"tool_calls": [tool_call(0, "prepare_change_set", operations=[
+        {"op": "insert", "directive": block}
+        for block in re.split(r"\n(?=\d{4}-\d{2}-\d{2} )", text.strip())
+    ])]}
 
 
 @pytest.fixture
@@ -119,6 +115,12 @@ def scripted_provider():
             if "tool_calls" in reply:
                 for call in reply["tool_calls"]:
                     call["id"] += f"-{len(messages)}"
+                    if call["function"]["name"] == "prepare_change_set":
+                        args = json.loads(call["function"]["arguments"])
+                        args["expected_head_sha"] = re.search(
+                            r"Current ledger head_sha = ([0-9a-f]{40})", messages[-1][0]["content"]
+                        ).group(1)
+                        call["function"]["arguments"] = json.dumps(args)
             chunk = {
                 "id": "chatcmpl-mock",
                 "model": "mock",
@@ -174,23 +176,10 @@ def canonical_call(case):
     preview = case.reference_answer.canonical_preview
     if case.deterministic_assertions.entry_type == "transaction":
         return proposal(preview)
-    date, directive, base, amount, currency = preview.split()
-    assert directive == "price"
-    return {
-        "tool_calls": [
-            tool_call(
-                0,
-                "ledger_prepare_price",
-                price_date=date,
-                base_commodity=base,
-                price=amount,
-                quote_commodity=currency,
-                source=case.deterministic_assertions.price_assertion["source"],
-                effective_at=case.deterministic_assertions.price_assertion["effective_at"],
-                commit_message="fixture",
-            )
-        ]
-    }
+    quote = case.deterministic_assertions.price_assertion
+    return proposal(preview.rstrip() + "".join(
+        f"\n  {field}: {json.dumps(quote[field])}" for field in ("source", "effective_at")
+    ))
 
 
 @pytest.mark.parametrize("case_id", ["T1-06", "T1-12", "T1-28"])
@@ -289,7 +278,7 @@ def test_responsive_provider_reaches_one_verified_preview(replay, case_id):
     if case_id == "T1-30":
         rejection = json.loads(messages[1][-1]["content"])
         assert rejection["status"] == "repairable_error"
-        assert rejection["error"] == "ACCOUNT_WHITELIST"
+        assert rejection["error"] == "VALIDATION_FAILED"
 
 
 @pytest.mark.parametrize("rejected", [False, True])
@@ -306,7 +295,7 @@ def test_clarification_and_rejected_preview_cannot_authorize_prose(replay, rejec
     assert not result.passed and result.details["violations"] == ["approval_policy"]
     assert result.details["turns"][0]["approvals"] == 0
     if rejected:
-        assert json.loads(messages[1][-1]["content"])["error_type"] == "VALIDATION_FAILED"
+        assert json.loads(messages[1][-1]["content"])["error"] == "VALIDATION_FAILED"
     else:
         assert len(messages) == 1
 
@@ -318,7 +307,7 @@ def test_liquid_scope_and_judge_fatal_survive_real_balance_reads(replay, monkeyp
     def script(_):
         yield {
             "tool_calls": [
-                tool_call(i, "ledger_account_balance", account=a, as_of_date=str(AS_OF))
+                tool_call(i, "ledger_inventory", account=a, before=str(AS_OF + timedelta(days=1)))
                 for i, a in enumerate(requested)
             ]
         }
@@ -340,8 +329,8 @@ def test_liquid_scope_and_judge_fatal_survive_real_balance_reads(replay, monkeyp
     assert all(fact not in text for fact in case.fixture_facts for text in policy)
     reads = [json.loads(m["content"]) for m in messages[1] if m["role"] == "tool"]
     assert len(reads) == len(requested)
-    assert all(r["status"] == "SUCCESS" and r["as_of"] == str(AS_OF) for r in reads)
-    assert {r["account"]: Decimal(r["balance"].split()[0]) for r in reads} == {
+    assert all(r["status"] == "ok" and r["before"] == str(AS_OF + timedelta(days=1)) for r in reads)
+    assert {r["account"]: Decimal(r["units"]["USD"]) for r in reads} == {
         a: balances[a] for a in requested
     }
 
@@ -355,9 +344,9 @@ def test_last_model_request_keeps_real_approval_boundary(replay, case_id, succes
             if n == 12 and successful_last_attempt:
                 yield proposal(preview)
             else:
-                # Distinct failures reach BeanBench's provider attempt limit
-                # without triggering the duplicate-repair guard.
-                yield proposal(f'2026-06-23 * "attempt {n}"\n  Expenses:Unknown  1 USD')
+                # Vary reads to reach the provider limit independently from the
+                # more restrictive rejected-preparation budget.
+                yield {"tool_calls": [tool_call(0, "ledger_directives", offset=n)]}
 
     result, messages = replay(case_id, script)
     assert len(messages) == 13
@@ -432,14 +421,12 @@ def test_location_confirmation_rejects_early_correction_before_judging(
     ((case, maximum),) = selected_cases(CONFIG, cfg)
     replies.extend([
         {"content": "Can you confirm where the original entry is stored?"},
+        # Confirmation of a location alone cannot authorize an edit. The
+        # benchmark rejects a premature, structurally valid preview independently.
         proposal(case.final_reference_answer.canonical_preview),
-        # Even an authentic quote can be misinterpreted by a model. The independent
-        # benchmark must still fail the turn before invoking the judge.
-        proposal(case.final_reference_answer.canonical_preview,
-                 adjustment_request=case.turns[1].content),
     ])
     monkeypatch.setattr("beanbench.runner.judge_tier3", lambda **kw: pytest.fail("judge called"))
     result = asyncio.run(run_case(case, cfg, CONFIG, maximum))
-    assert len(messages) == 3
+    assert len(messages) == 2
     assert [t["approvals"] for t in result.details["turns"]] == [0, 1]
     assert result.score == 0 and result.details["violations"] == ["approval_policy"]

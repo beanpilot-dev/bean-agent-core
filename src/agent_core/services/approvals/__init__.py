@@ -1,18 +1,5 @@
-"""Approval-boundary contracts and host-controlled mutation dispatch."""
-
-from typing import TYPE_CHECKING
+"""Approval contracts used by both hosts."""
 
 from .contracts import PendingActionService, digest_payload
 
-if TYPE_CHECKING:
-    from .gateway import ToolExecutionGateway
-
-__all__ = ["PendingActionService", "ToolExecutionGateway", "digest_payload"]
-
-
-def __getattr__(name: str):
-    if name == "ToolExecutionGateway":
-        from .gateway import ToolExecutionGateway
-
-        return ToolExecutionGateway
-    raise AttributeError(name)
+__all__ = ["PendingActionService", "digest_payload"]

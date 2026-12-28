@@ -8,6 +8,7 @@ one atomic operation, so callers must reconcile an uncertain publication before
 attempting another publish.
 """
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
@@ -139,6 +140,37 @@ def classify_reconciled_receipt(
     if receipt.plan_digest != request.marker.plan_digest:
         return PublicationReconciliation("integrity_failure")
     return PublicationReconciliation("published", receipt)
+
+
+def publication_failure(result: dict[str, Any], base_head: str | None = None) -> str | None:
+    """A lost push response or a missing commit is never a safe retry signal."""
+    code = result.get("failure_code")
+    pushed = result.get("push") == "PUSHED: ok" or (
+        base_head is None and result.get("push") == "PUSHED"
+    )
+    if not pushed:
+        if isinstance(code, str) and code in {
+            "LOCAL_COMMIT_FAILED",
+            "PUSH_REJECTED",
+            "PUBLICATION_CONFLICT",
+        }:
+            return code
+        return "PUBLICATION_UNCONFIRMED"
+    if (
+        result.get("ok") is not True
+        or code is not None
+        or result.get("error") is not None
+        or "publication_outcome" in result
+    ):
+        return "PUBLICATION_UNCONFIRMED"
+    commit = result.get("commit_sha")
+    if base_head is not None and (
+        not isinstance(commit, str)
+        or commit == base_head
+        or not re.fullmatch(r"[a-f0-9]{40}", commit)
+    ):
+        return "PUBLICATION_UNCONFIRMED"
+    return None
 
 
 class RepositoryPublisher(Protocol):

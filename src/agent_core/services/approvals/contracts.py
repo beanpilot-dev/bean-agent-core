@@ -54,6 +54,13 @@ def _classify_action_risk(action_type: str, validation: dict[str, object]) -> di
         if risk == "normal":
             risk = "elevated"
         reasons.append("balance_reconciliation")
+    if action_type == "change_set" and validation.get("historical_edit_count"):
+        risk = "high"
+        reasons.append("historical_edit")
+    if action_type == "change_set" and validation.get("assertion_count"):
+        if risk == "normal":
+            risk = "elevated"
+        reasons.append("balance_assertion")
     if action_type == "delete_transaction":
         risk = "high"
         reasons.append("transaction_deletion")
@@ -81,14 +88,20 @@ def verify_approval_proof(
     """Verify host-controlled approval proof against the immutable action."""
     action_type = str(action.get("action_type") or "")
     policy = action.get("policy")
-    requires_review = action_type == "delete_transaction" or (
+    spec = action.get("execution_spec")
+    binding = spec.get("runtime_binding") if isinstance(spec, dict) else None
+    requires_review = action_type == "delete_transaction" or isinstance(binding, dict) or (
         isinstance(policy, dict) and policy.get("requires_elevated_review") is True
     )
     if approval_proof is None:
         if required or requires_review:
             return IntegrityFailed(
                 pending_action_id=str(action.get("pending_action_id") or ""),
-                error="Explicit elevated approval proof is required before applying this action.",
+                error=(
+                    "Explicit owner approval proof is required before applying this action."
+                    if isinstance(binding, dict)
+                    else "Explicit elevated approval proof is required before applying this action."
+                ),
             )
         return None
 
@@ -106,6 +119,13 @@ def verify_approval_proof(
         )
     )
     pending_action_id = str(action.get("pending_action_id") or "")
+    if isinstance(binding, dict) and (
+        proof.approved_by != binding.get("owner") or proof.host != "beanpilot-srv"
+    ):
+        return IntegrityFailed(
+            pending_action_id=pending_action_id,
+            error="Approval proof does not match the bound owner and host.",
+        )
     if not proof.approved_by or not proof.approved_at or not proof.approval_id:
         return IntegrityFailed(
             pending_action_id=pending_action_id,

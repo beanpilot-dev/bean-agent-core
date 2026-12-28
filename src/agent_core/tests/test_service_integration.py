@@ -189,10 +189,10 @@ async def test_full_api_service_workflow_tool_response_flow(
     monkeypatch.setattr(cache, "CACHE_ROOT", str(tmp_path / "cache"))
     def balance(n, body):
         if n == 1:
-            return calls(("ledger_account_balance", {"account": "Assets:Cash"}))
+            return calls(("ledger_inventory", {"account": "Assets:Cash"}))
         result = json.loads(body["messages"][-1]["content"])
-        assert result["status"] == "SUCCESS" and result["account"] == "Assets:Cash"
-        return {"content": f"Assets:Cash balance is {result['balance']}"}
+        assert result["status"] == "ok" and result["account"] == "Assets:Cash"
+        return {"content": f"Assets:Cash balance is {result['units']}"}
 
     Provider(monkeypatch, balance)
     monkeypatch.setattr(

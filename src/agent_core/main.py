@@ -30,7 +30,7 @@ import click
 import uvicorn
 from anyio import CancelScope
 from dotenv import load_dotenv
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, Body, FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -164,9 +164,15 @@ if isinstance(_git_service, DemoGitService):
     demo_git = _git_service
 
     @app.post("/demo/start", response_model=None)
-    async def start_demo(workspace_id: str, request: Request) -> dict[str, object] | JSONResponse:
+    async def start_demo(
+        workspace_id: str,
+        request: Request,
+        user_id: str = Body(
+            embed=True, min_length=1, max_length=200, pattern=r"^[a-zA-Z0-9._:-]+$"
+        ),
+    ) -> dict[str, object] | JSONResponse:
         try:
-            return await run_blocking(prepare_example, demo_git, workspace_id)
+            return await run_blocking(prepare_example, demo_git, workspace_id, user_id)
         except Exception as error:
             request_id = request.headers.get("x-request-id", "")
             logger.warning(

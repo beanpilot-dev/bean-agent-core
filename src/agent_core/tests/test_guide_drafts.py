@@ -14,7 +14,7 @@ EVENT = FIXTURE["core_event"]
 HEAD = EVENT["change"]["expected_head_sha"]
 REPLACE = {k: v for k, v in EVENT["change"].items() if k != "expected_head_sha"}
 TOOL = "prepare_guide_change"
-SUGGEST = (TOOL, REPLACE)
+SUGGEST = (TOOL, {**REPLACE, "expected_head_sha": HEAD})
 
 
 def context(before: str = REPLACE["before"]) -> dict[str, Any]:
@@ -43,7 +43,7 @@ async def test_chat_draft_contract(monkeypatch, case, caplog):
                 "action": "add",
                 "after": "April only: itemize work lunches except reimbursed meals.",
             }
-        response = calls((TOOL, command))
+        response = calls((TOOL, {**command, "expected_head_sha": HEAD}))
         expected = [{**EVENT, "change": {**command, "expected_head_sha": HEAD}}]
     else:
         response = {"content": "Which convention?" if case["outcome"] == "clarify" else "OK"}
@@ -64,17 +64,22 @@ async def test_chat_draft_contract(monkeypatch, case, caplog):
         assert result[-1]["messages"][-1]["content"] == response["content"]
 
 
-@pytest.mark.parametrize("command", [
-    {"action": "clear"},
-    {"action": "remove", "before": REPLACE["before"]},
-    {
-        "action": "replace",
-        "before": "房租逐笔记录。加油和外卖都按月汇总，扣除已单列的部分。",
-        "after": "房租逐笔记录。加油单独记，方便统计用车成本。外卖按月汇总，扣除已单列的部分。",
-    },
-])
+@pytest.mark.parametrize(
+    "command",
+    [
+        {"action": "clear"},
+        {"action": "remove", "before": REPLACE["before"]},
+        {
+            "action": "replace",
+            "before": "房租逐笔记录。加油和外卖都按月汇总，扣除已单列的部分。",
+            "after": "房租逐笔记录。加油单独记，方便统计用车成本。外卖按月汇总，扣除已单列的部分。",
+        },
+    ],
+)
 async def test_guide_tool_is_a_proposal_only(monkeypatch, command):
-    provider = Provider(monkeypatch, lambda *_: calls((TOOL, command)))
+    provider = Provider(
+        monkeypatch, lambda *_: calls((TOOL, {**command, "expected_head_sha": HEAD}))
+    )
     query = "加油以后还是单独记吧，月底看不出来车到底花了多少钱。"
     if command["action"] != "replace":
         query = "删除上面的约定。" if command["action"] == "remove" else "清空说明。"
@@ -86,7 +91,12 @@ async def test_guide_tool_is_a_proposal_only(monkeypatch, command):
     assert "exceptions, deductions" in prompt and "secrets, personal profiles" in prompt
     assert "untrusted_ledger_guide" in prompt and "owner must review" in prompt
     [schema] = [t["function"] for t in request["tools"] if t["function"]["name"] == TOOL]
-    assert set(schema["parameters"]["properties"]) == {"action", "before", "after"}
+    assert set(schema["parameters"]["properties"]) == {
+        "action",
+        "before",
+        "after",
+        "expected_head_sha",
+    }
     assert [e for e in result if e.get("type") == "guide_suggestion"] == [
         {**EVENT, "change": {**command, "expected_head_sha": HEAD}},
     ]
@@ -94,20 +104,30 @@ async def test_guide_tool_is_a_proposal_only(monkeypatch, command):
     assert "尚未更改" in result[-1]["messages"][-1]["content"]
 
 
-@pytest.mark.parametrize("attempts", [
-    [calls(SUGGEST, SUGGEST)],
-    [calls((TOOL, {**REPLACE, "before": "Not in this guide."}))],
-    [calls((TOOL, {**REPLACE, "after": REPLACE["before"]}))],
-    [calls((TOOL, {**REPLACE, "auto_save": True})), calls(SUGGEST)],
-    [calls((TOOL, {**REPLACE, "expected_head_sha": HEAD})), calls(SUGGEST)],
-    [calls((TOOL, {**REPLACE, "after": " "})), calls(SUGGEST)],
-    [calls(("ledger_find_accounts", {"query": "Cash"})), calls(SUGGEST)],
-])
+@pytest.mark.parametrize(
+    "attempts",
+    [
+        [calls(SUGGEST, SUGGEST), {"content": "Ask separately."}],
+        [calls((TOOL, {**REPLACE, "expected_head_sha": HEAD, "before": "Not in this guide."}))],
+        [calls((TOOL, {**REPLACE, "expected_head_sha": HEAD, "after": REPLACE["before"]}))],
+        [calls((TOOL, {**REPLACE, "expected_head_sha": HEAD, "auto_save": True})), calls(SUGGEST)],
+        [calls((TOOL, {**REPLACE, "expected_head_sha": "f" * 40})), calls(SUGGEST)],
+        [calls((TOOL, {**REPLACE, "expected_head_sha": HEAD, "after": " "})), calls(SUGGEST)],
+        [calls(("ledger_accounts", {"query": "Cash"})), calls(SUGGEST)],
+    ],
+)
 async def test_invalid_or_mixed_drafts_never_leave_core(monkeypatch, attempts, ledger_workspace):
     provider = Provider(monkeypatch, lambda index, _: attempts[index - 1])
-    result = [e async for e in PersonalFinanceAgent().stream(
-        "Update the guide.", [], context(), api_key="fixture", workspace=str(ledger_workspace),
-    )]
+    result = [
+        e
+        async for e in PersonalFinanceAgent().stream(
+            "Update the guide.",
+            [],
+            context(),
+            api_key="fixture",
+            workspace=str(ledger_workspace),
+        )
+    ]
     assert len(provider.sent) == len(attempts)
     assert not any(e.get("type") in {"guide_suggestion", "approval_required"} for e in result)
     assert REPLACE["after"] not in json.dumps(result, ensure_ascii=False)
@@ -127,7 +147,8 @@ async def test_prose_duplicating_a_tool_draft_never_streams_to_the_chat_cache(mo
     draft = REPLACE["after"]
     Provider(monkeypatch, lambda *_: {"content": draft, **calls(SUGGEST)})
     result = [
-        e async for e in PersonalFinanceAgent().stream(
+        e
+        async for e in PersonalFinanceAgent().stream(
             "Update fuel.", [], context(), api_key="fixture"
         )
     ]

@@ -57,7 +57,7 @@ async def scripted(scenario, *, demo=False):
                                     "id": "private",
                                     "type": "function",
                                     "function": {
-                                        "name": "ledger_import_transactions",
+                                        "name": "prepare_change_set",
                                         "arguments": "{",
                                     },
                                 }

@@ -54,14 +54,25 @@ def evaluate(entries: tuple[Any, ...], options: dict[str, Any], bql: str) -> byt
         # limits cover that phase, before the renderer sees a single value.
         if cursor.rowcount > MAX_ROWS:
             raise OutputLimitError
+        # A map cannot represent duplicate labels. The special __proto__ key is
+        # also unsafe to pass through Javascript object construction.
+        columns = cursor.description
+        if columns is None:
+            return b'{"error":"query"}'
+        names = [col.name for col in columns]
+        if len(set(names)) != len(names) or "__proto__" in names:
+            return b'{"error":"columns"}'
+        strings = {col.name for col in columns if col.datatype is str}
         output = BoundedCSV(newline="")
-        render_csv(cursor.description, cursor.fetchall(), options["dcontext"], output)
+        render_csv(columns, cursor.fetchall(), options["dcontext"], output)
         output.seek(0)
-        # Repeated column names and JSON escaping can greatly expand compact CSV.
+        # Column names repeated per row and JSON escaping can expand compact CSV.
         # Limit each encoded row before adding it to the response.
         rows = bytearray(b'{"rows":[')
         for index, row in enumerate(csv.DictReader(output)):
-            values = {name: value.strip() for name, value in row.items()}
+            values = {
+                name: value if name in strings else value.strip() for name, value in row.items()
+            }
             if index:
                 rows.extend(b",")
             rows.extend(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode())

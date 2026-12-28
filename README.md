@@ -87,22 +87,22 @@ A Pydantic AI agent handles each turn. It can use read tools and propose changes
 ```mermaid
 flowchart TD
     Chat["POST /agent/chat"] --> Check["Prepare workspace and run preflight"]
-    Check -->|clean or balance repair| Model["Pydantic AI agent"]
+    Check -->|clean or balance-only errors| Model["Pydantic AI agent"]
     Check -->|other failure| Fatal["Fatal event"]
     Model -->|read| Tools["Request-scoped services"]
     Tools --> Model
     Model -->|proposal| Prepare["Validate and seal preview"]
     Prepare -->|repairable input| Model
-    Prepare -->|deferred| Verify["Verify and coordinate the full group"]
+    Prepare -->|deferred| Verify["Verify one complete change set"]
     Verify -->|valid| Preview["approval_required"]
     Preview --> Snapshot["history_snapshot"]
     Model -->|answer| Snapshot
     Preview -->|explicit user approval| Apply["POST /agent/actions/apply"]
 ```
 
-1. The chat handler checks the isolated workspace before calling the model. A balance-only failure restricts the turn to account lookup and checkpoint repair.
-2. `PersonalFinanceAgent.stream` builds a fresh agent with `Turn` dependencies. Its 18 default tools cover analysis, attachment inspection and proposal preparation. Independent reads can run concurrently. Demo disables market prices and both attachment tools.
-3. Each successful proposal stays on the host, keyed by tool call ID. The SDK pauses for approval. The host matches requested proposals, prepared actions and deferred calls before coordinating a batch in model order. An incomplete group yields no partial approval.
+1. The handler validates an isolated snapshot. A ledger with only failed balance assertions can still be inspected and simulated. The final candidate must pass validation.
+2. Chat and MCP share eight ledger tools. Read the current revision, browse accounts, inspect authored sources and booked positions, run custom BQL, simulate a complete candidate or request an owner review. Eligible sessions can separately propose one guide edit. Attachments and external prices are chat resources.
+3. Use a single `prepare_change_set` call with the original revision and all native insertions, replacements or deletions. The host checks the deferred call against its own pending action. A partial batch never receives approval.
 4. The caller owns conversation history and pending actions. Only a separate apply request after explicit approval can publish a chat proposal. Apply runs deterministic validation, formatting and Git operations without resuming the model.
 
 See [BeanBench](benchmark/README.md) for synthetic ledger checks and paired runtime comparisons.
@@ -238,9 +238,16 @@ Tool Layer (workflow/)
 
 The service prepares the workspace and runs preflight before the first model call. It checks proposals again during preparation and approved apply.
 
-### Python API migration
+### Ledger tool contract
 
-The direct confirmation modules under `agent_core.ledger` have been retired. Use `services.queries.LedgerQueryService` for reads, `services.mutations.preparation.MutationPreparationService` for drafts and `services.mutations.application.PendingActionApplicationService` for approved actions. The `workflow` package exports `MODEL_TOOLS` and `Turn`. Import individual adapters from `workflow.analysis`, `workflow.attachments` or `workflow.proposals`. Title generation lives in `provider.py` and uses a separate tool-free request.
+Use `agent_core.services.ledger_tools.service.LedgerSession` with a preflighted
+workspace. `workflow.tools` and `services.runtime` share its validated inputs
+and execution. `ledger_simulate` returns computed impacts without publishing.
+`prepare_change_set` returns a host-only proposal. Keep the authenticated
+approval workflow separate from model output. Export tool definitions with
+`python -m agent_core.services.ledger_tools`.
+
+Title generation lives in `provider.py` and uses a separate tool-free request.
 
 ### Key invariants
 

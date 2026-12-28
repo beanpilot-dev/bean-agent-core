@@ -181,6 +181,23 @@ def _judge(
 
 def _matches_quote(action: dict, quote: dict[str, str]) -> bool:
     """Price comments vanish in the parser. Check the verified host fields too."""
+    if action.get("action_type") == "change_set":
+        from beancount.core.data import Price
+
+        try:
+            (op,) = action["execution_spec"]["mutation_plan"]["operations"]
+            (item,) = action["display"]["items"]
+            (entry,) = parse_preview(op["text"])
+            return (
+                isinstance(entry, Price)
+                and item["diff"] == op["text"]
+                and all(
+                    quote.get(k) and entry.meta.get(k) == quote[k]
+                    for k in ("source", "effective_at")
+                )
+            )
+        except (ValueError, KeyError, TypeError):
+            return False
     if action.get("action_type") != "record_price":
         return False
     for field in ("source", "effective_at"):

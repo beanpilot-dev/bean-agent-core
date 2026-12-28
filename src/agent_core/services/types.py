@@ -96,51 +96,6 @@ class IntegrityFailed(ServiceResult):
     error: str = ""
 
 
-# ── Runtime-neutral tool outcomes ────────────────────────────────────────────
-
-ToolExecutionStatus = Literal["completed", "repairable_error", "approval_required"]
-
-
-@dataclass
-class ToolCompleted(ServiceResult):
-    """Runtime-neutral outcome for a tool call that completed."""
-
-    status: Literal["completed"] = "completed"
-    tool_name: str = ""
-    result: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class ToolRepairableError(ServiceResult):
-    """Runtime-neutral outcome for a tool error the caller may revise and retry."""
-
-    status: Literal["repairable_error"] = "repairable_error"
-    tool_name: str = ""
-    error_type: str = ""
-    message: str = ""
-    remediation: str = ""
-    result: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class ToolApprovalRequired(ServiceResult):
-    """Runtime-neutral outcome for a validated mutation awaiting host approval.
-
-    pending_action is the immutable executable contract. Hosts may store it
-    opaquely and later submit the same payload with approval proof to a trusted
-    apply surface.
-    """
-
-    status: Literal["approval_required"] = "approval_required"
-    tool_name: str = ""
-    action_type: str = ""
-    pending_action: dict[str, Any] = field(default_factory=dict)
-    display: dict[str, Any] = field(default_factory=dict)
-    validation: dict[str, Any] = field(default_factory=dict)
-    policy: dict[str, Any] = field(default_factory=dict)
-    message: str = ""
-
-
 @dataclass(frozen=True)
 class ApprovalProof:
     """Host-controlled proof that a human approved the immutable action payload."""
@@ -283,6 +238,7 @@ class PreflightResult(ServiceResult):
     recent_ledger_text: dict[str, Any] | None = None
     timings_ms: dict[str, float] = field(default_factory=dict)
     balance_errors_only: bool = False
+    validation_unchecked: bool = False
 
 
 # ── Ledger config ─────────────────────────────────────────────────────────────

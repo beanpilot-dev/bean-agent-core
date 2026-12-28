@@ -36,6 +36,7 @@ _ERRORS = {
     "statement": "Expected a single SELECT, JOURNAL or BALANCES statement",
     "limit": QueryFailure.LIMIT,
     "query": "BQL query failed",
+    "columns": "Invalid BQL column names",
 }
 
 

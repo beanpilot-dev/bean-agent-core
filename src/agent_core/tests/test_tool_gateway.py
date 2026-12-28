@@ -1,29 +1,23 @@
-"""Compatibility tests for the runtime-neutral tool gateway."""
+"""The registered model adapter delegates to the same snapshot used by MCP."""
 
-from datetime import date
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from pydantic_ai import ApprovalRequired
 
-from agent_core.services.approvals.gateway import (
-    ToolExecutionGateway as PackagedToolExecutionGateway,
-)
-from agent_core.services.ledger import Beancount
-from agent_core.services.pending_actions import digest_payload
-from agent_core.services.tool_gateway import ToolExecutionGateway
-from agent_core.services.types import (
-    ApprovalProof,
-    IntegrityFailed,
-    QueryResult,
-    ToolApprovalRequired,
-    ToolCompleted,
-    ToolRepairableError,
-)
-from agent_core.workflow.tools import MODEL_TOOLS
+from agent_core.services import LedgerSession
+from agent_core.services.ledger_paths import sidecar_target_file
+from agent_core.services.ledger_tools.binding import bind_hosted_preview, runtime_binding
+from agent_core.services.ledger_tools.catalog import LEDGER_TOOLS
+from agent_core.services.mutations.application import PendingActionApplicationService
+from agent_core.services.types import ApplyReceipt, IntegrityFailed, LedgerConfig
+from agent_core.workflow.tools import MODEL_TOOLS, invoke
 
-TXN = '2026-06-15 * "Dinner"\n  Expenses:Food:Dining  100 CNY\n  Assets:Cash          -100 CNY'
-DEPENDENT_TXN = (
+from .runtime_fixtures import owner_proof, revision
+
+TXN = '2026-06-15 * "Dinner"\n  Expenses:Food:Dining  100 CNY\n  Assets:Cash  -100 CNY'
+TRANSFER = (
     '2026-06-16 * "Savings transfer"\n'
     "  Assets:Bank:Savings   100 CNY\n"
     "  Assets:Cash          -100 CNY"
@@ -31,216 +25,130 @@ DEPENDENT_TXN = (
 
 
 @pytest.fixture
-def git_service() -> Mock:
-    service = Mock()
-    service.commit_and_push.return_value = {
-        "ok": True,
-        "error": None,
-        "push": "PUSHED: ok",
+def host(ledger_workspace: Path):
+    head = revision(ledger_workspace)
+    session = LedgerSession.from_checkout(str(ledger_workspace), LedgerConfig(), None, False)
+    assert session.head_sha == head
+    ctx = Mock(tool_call_id="call", tool_call_approved=False)
+    ctx.deps.ledger = session
+    ctx.deps.ledger_config = session.config
+    ctx.deps.actions = {}
+    ctx.deps.guide_call = None
+    return ctx
+
+
+def inputs(ctx, *directives):
+    return {
+        "expected_head_sha": ctx.deps.ledger.head_sha,
+        "operations": [{"op": "insert", "directive": text} for text in directives],
     }
-    return service
 
 
-def test_fake_host_receives_approval_required_and_applies_after_proof(
-    ledger_workspace: Path,
-    git_service: Mock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(Beancount, "bean_format", lambda *_args: None)
-    gateway = ToolExecutionGateway()
-
-    outcome = gateway.prepare_change_set(
-        str(ledger_workspace),
-        [{"type": "commit_transaction", "transaction_text": TXN}],
-        "record dinner",
+async def prepare(ctx, *directives):
+    with pytest.raises(ApprovalRequired):
+        await invoke(ctx, "prepare_change_set", inputs(ctx, *directives))
+    action = ctx.deps.actions["call"]
+    assert action["action_type"] == "change_set"
+    assert "messages" not in action and "sse" not in action
+    session = ctx.deps.ledger
+    return bind_hosted_preview(
+        action, runtime_binding("owner", session.branch, session.head_sha, session.config, "repo")
     )
 
-    assert isinstance(outcome, ToolApprovalRequired)
-    assert outcome.status == "approval_required"
-    assert outcome.pending_action["status"] == "PENDING_ACTION"
-    assert outcome.pending_action["execution_spec"]["transaction_text"] == TXN
-    assert "messages" not in outcome.pending_action
-    assert "sse" not in outcome.pending_action
 
-    host_persisted_payload = outcome.pending_action.copy()
-    proof = ApprovalProof(
-        approved_by="user_123",
-        approved_at="2026-07-02T00:00:00Z",
-        approval_id="approval_123",
-        pending_action_id=str(outcome.pending_action["pending_action_id"]),
-        payload_digest=digest_payload(outcome.pending_action),
-        integrity_digest=str(outcome.pending_action["digest"]),
-        host="fake-mcp-host",
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        None,
+        "missing",
+        "approved_by",
+        "host",
+        "pending_action_id",
+        "payload_digest",
+        "integrity_digest",
+    ],
+)
+async def test_chat_applies_only_the_reviewed_payload_with_owner_proof(host, mismatch):
+    session = host.deps.ledger
+    target = Path(session.workspace, sidecar_target_file())
+    before = target.read_bytes()
+    action = await prepare(host, TXN)
+    assert target.read_bytes() == before
+    assert action["display"]["items"][0]["diff"] == TXN
+    proof = owner_proof(action, "owner")
+    if mismatch:
+        proof[mismatch] = "wrong"
+    publisher = Mock()
+    publisher.commit_and_push.return_value = {
+        "ok": True,
+        "push": "PUSHED: ok",
+        "commit_sha": "d" * 40,
+    }
+    result = PendingActionApplicationService().apply_pending_action(
+        session.workspace,
+        action,
+        "repo",
+        publisher,
+        approval_proof=None if mismatch == "missing" else proof,
+        owner="owner",
     )
+    if mismatch:
+        assert isinstance(result, IntegrityFailed)
+        publisher.commit_and_push.assert_not_called()
+        assert target.read_bytes() == before
+    else:
+        assert isinstance(result, ApplyReceipt)
+        publisher.commit_and_push.assert_called_once()
+        assert "Dinner" in target.read_text()
 
-    applied = gateway.apply_approved_action(
-        workspace=str(ledger_workspace),
-        pending_action=host_persisted_payload,
-        approval_proof=proof,
-        repo_url="repo",
-        git_service=git_service,
+
+async def test_invalid_candidate_has_diagnostics_and_creates_no_approval(host):
+    data = inputs(host, '2026-06-15 * "Bad"\n  Expenses:Food:Dining  100 CNY')
+    result = await invoke(host, "prepare_change_set", data)
+    assert result["status"] == "repairable_error"
+    assert result["error"] == "VALIDATION_FAILED"
+    assert result["details"]["validation"]["status"] == "failed"
+    assert not host.deps.actions
+
+
+async def test_account_creation_transfer_and_assertion_are_one_complete_review(host):
+    action = await prepare(
+        host,
+        "2026-06-15 open Assets:Bank:Savings CNY",
+        TRANSFER,
+        "2026-06-17 balance Assets:Bank:Savings 100 CNY",
     )
-
-    assert isinstance(applied, ToolCompleted)
-    assert applied.status == "completed"
-    assert applied.result["status"] == "APPLIED"
-    target = ledger_workspace / "data" / "agent_inc" / f"{date.today():%Y-%m}.beancount"
-    assert "Dinner" in target.read_text()
+    assert [i["kind"] for i in action["display"]["items"]] == ["open", "transaction", "balance"]
+    assert action["validation"]["operation_count"] == 3
+    assert len(host.deps.actions) == 1
+    assert action["policy"]["risk"] == "elevated"
 
 
-def test_gateway_rejects_apply_without_approval_proof(
-    ledger_workspace: Path,
-    git_service: Mock,
-) -> None:
-    gateway = ToolExecutionGateway()
-    outcome = gateway.prepare_change_set(
-        str(ledger_workspace),
-        [{"type": "commit_transaction", "transaction_text": TXN}],
-        "record dinner",
-    )
-    assert isinstance(outcome, ToolApprovalRequired)
-
-    applied = gateway.apply_approved_action(
-        workspace=str(ledger_workspace),
-        pending_action=outcome.pending_action,
-        approval_proof={"approved_by": "", "approved_at": "", "approval_id": ""},
-        repo_url="repo",
-        git_service=git_service,
-    )
-
-    assert isinstance(applied, IntegrityFailed)
-    assert applied.status == "INTEGRITY_FAILED"
-    git_service.commit_and_push.assert_not_called()
+async def test_hypothetical_changes_and_reads_return_same_facts_without_approval(host):
+    session = host.deps.ledger
+    for name, arguments in [
+        ("ledger_inventory", {"account": "Assets:Cash"}),
+        ("ledger_simulate", inputs(host, TXN)),
+        ("ledger_query", {"bql": "SELECT account, sum(position) GROUP BY account"}),
+    ]:
+        assert await invoke(host, name, arguments) == session.invoke(name, arguments)
+    assert not host.deps.actions
 
 
-def test_gateway_rejects_apply_with_unbound_approval_proof(
-    ledger_workspace: Path,
-    git_service: Mock,
-) -> None:
-    gateway = ToolExecutionGateway()
-    outcome = gateway.prepare_change_set(
-        str(ledger_workspace),
-        [{"type": "commit_transaction", "transaction_text": TXN}],
-        "record dinner",
-    )
-    assert isinstance(outcome, ToolApprovalRequired)
-
-    applied = gateway.apply_approved_action(
-        workspace=str(ledger_workspace),
-        pending_action=outcome.pending_action,
-        approval_proof={
-            "approved_by": "user_123",
-            "approved_at": "2026-07-02T00:00:00Z",
-            "approval_id": "approval_123",
-            "pending_action_id": "pa_other",
-            "payload_digest": digest_payload(outcome.pending_action),
-            "integrity_digest": outcome.pending_action["digest"],
-        },
-        repo_url="repo",
-        git_service=git_service,
-    )
-
-    assert isinstance(applied, IntegrityFailed)
-    assert applied.status == "INTEGRITY_FAILED"
-    git_service.commit_and_push.assert_not_called()
-
-
-def test_gateway_maps_validation_failure_to_repairable_error(
-    ledger_workspace: Path,
-) -> None:
-    outcome = ToolExecutionGateway().prepare_change_set(
-        str(ledger_workspace),
-        [{
-            "type": "commit_transaction",
-            "transaction_text": '2026-06-15 * "Bad"\n  Expenses:Food:Dining  100 CNY',
-        }],
-        "bad",
-    )
-
-    assert isinstance(outcome, ToolRepairableError)
-    assert outcome.status == "repairable_error"
-    assert outcome.error_type == "VALIDATION_FAILED"
-    assert outcome.result["status"] == "VALIDATION_FAILED"
-
-
-def test_gateway_prepare_open_uses_model_visible_tool_name(
-    ledger_workspace: Path,
-) -> None:
-    outcome = ToolExecutionGateway().prepare_open(
-        str(ledger_workspace),
-        "Assets:Bank:Savings",
-        "CNY",
-        "2026-06-15",
-        "Savings",
-    )
-
-    assert isinstance(outcome, ToolApprovalRequired)
-    assert outcome.tool_name == "ledger_open_account"
-    assert outcome.action_type == "open_account"
-    assert outcome.pending_action["execution_spec"]["account_name"] == "Assets:Bank:Savings"
-
-
-def test_gateway_prepare_change_set_uses_model_visible_tool_name(
-    ledger_workspace: Path,
-) -> None:
-    outcome = ToolExecutionGateway().prepare_change_set(
-        str(ledger_workspace),
-        [
-            {
-                "type": "open_account",
-                "account_name": "Assets:Bank:Savings",
-                "currency": "CNY",
-                "open_date": "2026-06-16",
-            },
-            {
-                "type": "commit_transaction",
-                "transaction_text": DEPENDENT_TXN,
-            },
-        ],
-        "record savings transfer",
-    )
-
-    assert isinstance(outcome, ToolApprovalRequired)
-    assert outcome.tool_name == "ledger_prepare_change_set"
-    assert outcome.action_type == "change_set"
-    assert outcome.pending_action["execution_spec"]["commit_message"] == "record savings transfer"
-
-
-def test_gateway_prepare_balance_reconciliation_uses_model_visible_tool_name(
-    ledger_workspace: Path,
-) -> None:
-    outcome = ToolExecutionGateway().prepare_balance_reconciliation(
-        str(ledger_workspace),
-        "2026-05-31",
-        "Assets:Bank:Checking",
-        "5120",
-        "CNY",
-        "Equity:Opening-Balances",
-    )
-
-    assert isinstance(outcome, ToolApprovalRequired)
-    assert outcome.tool_name == "ledger_prepare_balance_reconciliation"
-    assert outcome.action_type == "balance_reconciliation"
-
-
-def test_gateway_maps_successful_read_result_to_completed() -> None:
-    result = ToolExecutionGateway().normalize(
-        "ledger_account_balance",
-        QueryResult(account="Assets:Cash", balance="10 CNY"),
-    )
-
-    assert isinstance(result, ToolCompleted)
-    assert result.status == "completed"
-    assert result.result["status"] == "SUCCESS"
-
-
-def test_model_visible_tools_do_not_expose_apply_or_confirm() -> None:
+async def test_models_cannot_dispatch_approvals_or_legacy_tools(host):
     names = {tool.name for tool in MODEL_TOOLS}
-
-    assert "apply_approved_action" not in names
-    assert not any(name.startswith("confirm_") for name in names)
-    assert not any(name.startswith("prepare_") for name in names)
-
-
-def test_legacy_tool_gateway_import_is_the_packaged_gateway() -> None:
-    assert ToolExecutionGateway is PackagedToolExecutionGateway
+    assert {name for name in names if name.startswith(("ledger_", "prepare_"))} == set(LEDGER_TOOLS)
+    for name in [
+        "apply_approved_action",
+        "confirm_commit",
+        "apply_sealed_plan",
+        "proposal_apply",
+        "publish",
+        "commit",
+        "ledger_prepare_balance_update",
+        "ledger_open_account",
+    ]:
+        assert name not in names
+        with pytest.raises(ValueError, match="Unknown ledger tool"):
+            await invoke(host, name, {})
+    assert not host.deps.actions

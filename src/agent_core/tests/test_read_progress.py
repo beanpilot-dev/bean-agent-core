@@ -11,15 +11,17 @@ from pydantic_ai.tools import ToolDefinition
 
 from agent_core.agent import PersonalFinanceAgent
 from agent_core.services.chat_metrics import current_work
-from agent_core.services.queries import LedgerQueryService
-from agent_core.services.types import PreflightResult, QueryResult
+from agent_core.services.ledger_tools import service
+from agent_core.services.runtime_protocol import RuntimeProtocolError
+from agent_core.services.types import PreflightResult
+from agent_core.tests.runtime_fixtures import prepare_call, revision
 from agent_core.tests.test_chat_metrics import reports
 from agent_core.tests.test_runtime_contract import Provider, calls, stream
 from agent_core.workflow.read_progress import ReadProgress
 
 _MARKER = "private-progress-marker"
 _HINT = "repeated unchanged evidence"
-_LOOKUP = ("ledger_find_accounts", {"query": _MARKER})
+_LOOKUP = ("ledger_accounts", {"query": _MARKER})
 
 
 def warnings(provider):
@@ -35,8 +37,8 @@ async def test_reordered_parallel_repeat_gets_one_decision(
     caplog.set_level(logging.INFO, logger="agent_core.services.chat_metrics")
     first = ("ledger_query", {"bql": _MARKER})
     second = ("ledger_query", {"bql": "other"})
-    query = Mock(return_value=QueryResult())
-    monkeypatch.setattr(LedgerQueryService, "query_bql", query)
+    query = Mock(return_value={"rows": [], "count": 0})
+    monkeypatch.setattr(service, "query", query)
 
     def reply(n, _):
         if n == 3 and not stop:
@@ -60,12 +62,12 @@ async def test_reordered_parallel_repeat_gets_one_decision(
 
 
 async def test_mixed_batch_changed_scope_and_recovery(ledger_workspace, monkeypatch):
-    second = ("ledger_find_accounts", {"query": _MARKER, "status": "all"})
+    second = ("ledger_accounts", {"query": _MARKER, "status": "all"})
     replies = [
         calls(_LOOKUP, _LOOKUP),
         calls(_LOOKUP, second),
         calls(second, _LOOKUP),
-        calls(("ledger_find_accounts", {"query": _MARKER, "limit": 2})),
+        calls(("ledger_accounts", {"query": _MARKER, "limit": 2})),
         {"content": "done"},
     ]
     provider = Provider(monkeypatch, lambda n, _: replies[n - 1])
@@ -76,12 +78,12 @@ async def test_mixed_batch_changed_scope_and_recovery(ledger_workspace, monkeypa
 
 async def test_changed_result_and_error_start_fresh(ledger_workspace, monkeypatch):
     results = [
-        QueryResult(count=1),
-        QueryResult(count=2),
-        QueryResult(status="ERROR"),
-        QueryResult(count=2),
+        {"count": 1},
+        {"count": 2},
+        RuntimeProtocolError("BQL_FAILED", "query failed"),
+        {"count": 2},
     ]
-    monkeypatch.setattr(LedgerQueryService, "query_bql", Mock(side_effect=results))
+    monkeypatch.setattr(service, "query", Mock(side_effect=results))
     provider = Provider(
         monkeypatch,
         lambda n, _: calls(("ledger_query", {"bql": _MARKER})) if n <= 4 else {"content": "done"},
@@ -95,8 +97,9 @@ async def test_restricted_turn_still_cannot_prepare_after_warning(ledger_workspa
     def reply(n, _):
         if n < 3:
             return calls(_LOOKUP)
-        return calls(("ledger_open_account", {"account_name": "Assets:Example"}))
+        return calls(("apply_sealed_plan", {}))
 
+    revision(ledger_workspace)
     provider = Provider(monkeypatch, reply)
     events = [
         e
@@ -109,7 +112,7 @@ async def test_restricted_turn_still_cannot_prepare_after_warning(ledger_workspa
         )
     ]
     assert warnings(provider) == [3]
-    assert all(len(p["tools"]) == 2 for p in provider.sent)
+    assert all("apply_sealed_plan" not in json.dumps(p["tools"]) for p in provider.sent)
     assert events[-1]["type"] == "fatal"
     assert not any(e.get("type") == "approval_required" for e in events)
 
@@ -135,24 +138,16 @@ def test_read_inputs_and_results_remain_scoped():
     assert not classify(first, 1, 3)
 
 
-@pytest.mark.parametrize("kind", ["adjustment", "count"])
+@pytest.mark.parametrize("kind", ["inventory", "count"])
 async def test_successful_read_variants_and_normal_approval(ledger_workspace, monkeypatch, kind):
     from agent_core.services.approvals.contracts import PendingActionService
 
     read = (
-        ("ledger_find_transactions", {"count_by_hint": "Dining"})
+        ("ledger_directives", {"kind": "transaction", "account": "Expenses:Food:Dining"})
         if kind == "count"
-        else (
-            "ledger_calculate_balance_adjustment",
-            {
-                "observed_date": "2026-06-01",
-                "account": "Assets:Cash",
-                "amount": "9915.001",
-                "currency": "CNY",
-            },
-        )
+        else ("ledger_inventory", {"before": "2026-06-01", "account": "Assets:Cash"})
     )
-    opening = ("ledger_open_account", {"account_name": "Assets:Example", "open_date": "2026-01-01"})
+    opening = prepare_call(ledger_workspace, "2026-01-01 open Assets:Example")
     provider = Provider(monkeypatch, lambda n, _: calls(read if n < 3 else opening))
     events = [e async for e in stream(PersonalFinanceAgent(), ledger_workspace)]
     assert warnings(provider) == [3]

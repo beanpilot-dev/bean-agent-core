@@ -76,8 +76,7 @@ def collect(monkeypatch, reply):
 def events(response):
     assert response.status_code == 200 and response.text.endswith("data: [DONE]\n\n")
     return [
-        json.loads(line[6:]) for line in response.text.splitlines()
-        if line.startswith("data: {")
+        json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")
     ]
 
 
@@ -90,16 +89,19 @@ async def test_bound_chat_requires_opt_in_and_matching_binding(origin, monkeypat
         capabilities = await client.get("/agent/v1/capabilities", headers=AUTH)
         assert capabilities.json() == {"version": 1, "standalone": True, "ledger_guide": 1}
         assert (await client.post("/agent/chat", json=TURN)).status_code == 404
-        binding = (await client.post(
-            PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"}
-        )).json()["binding"]
+        binding = (
+            await client.post(PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"})
+        ).json()["binding"]
         chat = {**TURN, "conversation": {}, "binding": binding}
         assert (await client.post("/agent/v1/chat", json=chat)).status_code == 401
         assert (await client.post("/agent/v1/conversation-title", json=TURN)).status_code == 401
         for extra in (
             {"repo": {"url": "private", "token": "private"}},
-            {"ledger": None}, {"branch": BRANCH}, {"api_key": "private"},
-            {"base_url": "https://unwanted.invalid"}, {"model": "unsupported"},
+            {"ledger": None},
+            {"branch": BRANCH},
+            {"api_key": "private"},
+            {"base_url": "https://unwanted.invalid"},
+            {"model": "unsupported"},
             {"uploaded_files": [{"filename": "private"}]},
             {"binding": {**binding, "branch": "other"}},
             {"binding": {**binding, "source_id": "sha256:" + "f" * 64}},
@@ -120,24 +122,36 @@ async def test_bound_chat_requires_opt_in_and_matching_binding(origin, monkeypat
 
 @pytest.mark.parametrize("transport", ["local", "ssh"])
 async def test_private_grants_follow_tools_and_title_and_require_approval(
-    origin, monkeypatch, caplog, request, transport,
+    origin,
+    monkeypatch,
+    caplog,
+    request,
+    transport,
 ):
     if transport == "ssh":
         request.getfixturevalue("peer")
     intercept = Mock(side_effect=AssertionError("Relay reached the tracing manager"))
     monkeypatch.setattr("agent_core.agent.get_tracing_manager", intercept)
     answers = [
-        calls(("ledger_find_accounts", {"query": "Cash"})),
-        calls(("ledger_open_account", {
-            "account_name": "Expenses:Review", "open_date": "2026-05-01", "currency": "CNY",
-        })),
+        calls(("ledger_accounts", {"query": "Cash"})),
+        calls(
+            (
+                "prepare_change_set",
+                {
+                    "expected_head_sha": _git(origin, "rev-parse", BRANCH),
+                    "operations": [
+                        {"op": "insert", "directive": "2026-05-01 open Expenses:Review CNY"}
+                    ],
+                },
+            )
+        ),
         {"content": "Synthetic title"},
     ]
     observed, sent = collect(monkeypatch, lambda index, body: answers[index - 1])
     async with deployment(monkeypatch) as client:
-        binding = (await client.post(
-            PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"}
-        )).json()["binding"]
+        binding = (
+            await client.post(PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"})
+        ).json()["binding"]
         base = _git(origin, "rev-parse", BRANCH)
         chat = {**TURN, "conversation": {"id": "test-chat"}, "binding": binding}
         response = await client.post("/agent/v1/chat", headers=AUTH, json=chat)
@@ -152,9 +166,16 @@ async def test_private_grants_follow_tools_and_title_and_require_approval(
         assert action["display"]["diff"] == action["display"]["review"]["diff"]
         assert "Expenses:Review" in action["display"]["diff"]
         assert _git(origin, "rev-parse", BRANCH) == base
-        title = await client.post("/agent/v1/conversation-title", headers=AUTH, json={
-            **TURN, "grant": "title-grant", "request_id": "title", "binding": binding,
-        })
+        title = await client.post(
+            "/agent/v1/conversation-title",
+            headers=AUTH,
+            json={
+                **TURN,
+                "grant": "title-grant",
+                "request_id": "title",
+                "binding": binding,
+            },
+        )
         assert title.json()["title"] == "Synthetic title"
         assert observed == [("Bearer " + TURN["grant"], TURN["request_id"])] * 2 + [
             ("Bearer title-grant", "title")
@@ -182,7 +203,9 @@ async def test_hosted_relay_uses_explicit_target(monkeypatch, bare_ledger_repo, 
     async with deployment(monkeypatch, enabled=False) as client:
         info = await client.get("/agent/v1/capabilities", headers=AUTH)
         assert info.json() == {
-            "version": 0, "standalone": False, "builtin_domain": "unwanted.invalid",
+            "version": 0,
+            "standalone": False,
+            "builtin_domain": "unwanted.invalid",
             "ledger_guide": 1,
         }
         assert (await client.post("/agent/v1/chat", headers=AUTH, json={})).status_code == 404
@@ -190,18 +213,22 @@ async def test_hosted_relay_uses_explicit_target(monkeypatch, bare_ledger_repo, 
     async with deployment(monkeypatch) as client:
         info = await client.get("/agent/v1/capabilities", headers=AUTH)
         assert info.json() == {
-            "version": 1, "standalone": False, "builtin_domain": "unwanted.invalid",
+            "version": 1,
+            "standalone": False,
+            "builtin_domain": "unwanted.invalid",
             "ledger_guide": 1,
         }
         chat = {
-            **TURN, "conversation": {"id": "test-chat"},
+            **TURN,
+            "conversation": {"id": "test-chat"},
             "repo": {"url": "local", "token": "ignored"},
             "ledger": {"entry_path": "data/main.beancount", "sidecar_write_dir": "data/agent_inc"},
             "messages": [{"role": "user", "content": "previous question"}],
         }
         for path in ("chat", "conversation-title"):
             blocked = await client.post(
-                "/agent/v1/builtin/" + path, headers=AUTH,
+                "/agent/v1/builtin/" + path,
+                headers=AUTH,
                 json={**chat, "api_key": "test-key", "builtin_domain": "previous.invalid"},
             )
             assert blocked.status_code == 409
@@ -212,19 +239,28 @@ async def test_hosted_relay_uses_explicit_target(monkeypatch, bare_ledger_repo, 
         assert "previous question" in json.dumps(sent[0])
 
 
-@pytest.mark.parametrize("reply,code", [
-    ({}, "MODEL_UNAVAILABLE"),
-    (401, "MODEL_AUTH_FAILED"),
-    (429, "MODEL_RATE_LIMITED"),
-    (503, "MODEL_UNAVAILABLE"),
-    (504, "MODEL_TIMEOUT"),
-])
+@pytest.mark.parametrize(
+    "reply,code",
+    [
+        ({}, "MODEL_UNAVAILABLE"),
+        (401, "MODEL_AUTH_FAILED"),
+        (429, "MODEL_RATE_LIMITED"),
+        (503, "MODEL_UNAVAILABLE"),
+        (504, "MODEL_TIMEOUT"),
+    ],
+)
 async def test_relay_failure_never_retries(reply, code, monkeypatch):
     observed, _ = collect(monkeypatch, lambda *_: reply)
     agent = PersonalFinanceAgent(model_factory=ModelFactory(RELAY, relay_provider="openai"))
-    result = [e async for e in agent.stream(
-        "input", [], model=TURN["model"], api_key=TURN["grant"],
-    )]
+    result = [
+        e
+        async for e in agent.stream(
+            "input",
+            [],
+            model=TURN["model"],
+            api_key=TURN["grant"],
+        )
+    ]
     assert result[-1]["code"] == code
     assert len(observed) == 1
 
@@ -234,9 +270,15 @@ async def test_concurrent_relay_targets(monkeypatch):
 
     async def run(provider):
         agent = PersonalFinanceAgent(model_factory=ModelFactory(RELAY, relay_provider=provider))
-        return [e async for e in agent.stream(
-            "input", [], model=RELAY_MODELS[provider], api_key=provider + "-grant",
-        )]
+        return [
+            e
+            async for e in agent.stream(
+                "input",
+                [],
+                model=RELAY_MODELS[provider],
+                api_key=provider + "-grant",
+            )
+        ]
 
     results = await asyncio.gather(run("openai"), run("deepseek"))
     assert all(r[-1]["type"] == "history_snapshot" for r in results)
@@ -251,14 +293,21 @@ async def test_concurrent_relay_targets(monkeypatch):
             assert "thinking" not in body
 
 
-@pytest.mark.parametrize("address", [
-    "https://external.invalid/v1", "http://srv:9000/v1", "http://srv:9011/v1?x=y",
-    "http://srv:9011/v1/../../health", "http://user:token@srv:9011/v1",
-])
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://external.invalid/v1",
+        "http://srv:9000/v1",
+        "http://srv:9011/v1?x=y",
+        "http://srv:9011/v1/../../health",
+        "http://user:token@srv:9011/v1",
+    ],
+)
 def test_relay_rejects_non_private_addresses(monkeypatch, address):
     monkeypatch.setenv("AGENT_MODEL_RELAY_URL", address)
     with pytest.raises(ValueError):
         relay_url()
+
 
 @pytest.mark.asyncio
 async def test_builtin_clients_pin_recipient():
@@ -281,46 +330,76 @@ async def test_chat_guide_is_snapshot_bound_and_transient(origin, monkeypatch, t
     _git(seed, "push", "origin", "HEAD:" + BRANCH)
     digest = hashlib.sha256(raw).hexdigest()
     change = {"action": "add", "after": "Synthetic lasting rule"}
-    _, sent = collect(monkeypatch, lambda index, _: (
-        {"content": "Ready"} if index == 1 else calls(("prepare_guide_change", change))
-    ))
+    _, sent = collect(
+        monkeypatch,
+        lambda index, _: (
+            {"content": "Ready"}
+            if index == 1
+            else calls(("prepare_guide_change", {**change, "expected_head_sha": head}))
+        ),
+    )
     async with deployment(monkeypatch) as client:
-        binding = (await client.post(
-            PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"}
-        )).json()["binding"]
+        binding = (
+            await client.post(PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"})
+        ).json()["binding"]
         chat = {**TURN, "conversation": {"id": "test-chat"}, "binding": binding}
         for stale_head, stale_digest in [(head, "0" * 64), ("1" * 40, digest)]:
-            response = await client.post("/agent/v1/chat", headers=AUTH, json={
-                **chat,
-                "guide_context": {"branch": BRANCH, "head_sha": stale_head, "digest": stale_digest},
-            })
+            response = await client.post(
+                "/agent/v1/chat",
+                headers=AUTH,
+                json={
+                    **chat,
+                    "guide_context": {
+                        "branch": BRANCH,
+                        "head_sha": stale_head,
+                        "digest": stale_digest,
+                    },
+                },
+            )
             assert any(row.get("code") == "MODEL_GUIDE_CONFLICT" for row in events(response))
             assert not sent
         for with_digest in [False, True]:
-            response = await client.post("/agent/v1/chat", headers=AUTH, json={
-                **chat,
-                "guide_context": {
-                    "branch": BRANCH, "head_sha": head,
-                    **({"digest": digest} if with_digest else {}),
+            response = await client.post(
+                "/agent/v1/chat",
+                headers=AUTH,
+                json={
+                    **chat,
+                    "guide_context": {
+                        "branch": BRANCH,
+                        "head_sha": head,
+                        **({"digest": digest} if with_digest else {}),
+                    },
                 },
-            })
+            )
             assert (marker in json.dumps(sent[-1]["messages"])) == with_digest
             assert ("prepare_guide_change" in json.dumps(sent[-1]["tools"])) == with_digest
             assert marker not in response.text + caplog.text
             result = events(response)
             suggestions = [row for row in result if row.get("type") == "guide_suggestion"]
-            assert suggestions == ([{
-                "type": "guide_suggestion", "draft_version": 1,
-                "change": {**change, "expected_head_sha": head},
-            }] if with_digest else [])
+            assert suggestions == (
+                [
+                    {
+                        "type": "guide_suggestion",
+                        "draft_version": 1,
+                        "change": {**change, "expected_head_sha": head},
+                    }
+                ]
+                if with_digest
+                else []
+            )
             assert result[-1]["type"] == "history_snapshot"
             assert change["after"] not in json.dumps(result[-1])
             assert _git(origin, "rev-parse", BRANCH) == head
 
 
 @pytest.mark.parametrize("advance", [False, True, "default_branch"])
-async def test_hosted_transaction_bound_to_guide_snapshot(
-    monkeypatch, bare_ledger_repo, tmp_path, advance,
+@pytest.mark.parametrize("with_guide", [False, True])
+async def test_hosted_transaction_bound_to_snapshot(
+    monkeypatch,
+    bare_ledger_repo,
+    tmp_path,
+    advance,
+    with_guide,
 ):
     import hashlib
 
@@ -338,42 +417,75 @@ async def test_hosted_transaction_bound_to_guide_snapshot(
     head = commit_guide(seed, raw)
     _git(seed, "push", "origin", "HEAD")
     transaction = '2026-06-15 * "Test"\n  Expenses:Food:Dining  10 CNY\n  Assets:Cash  -10 CNY\n'
-    _, sent = collect(monkeypatch, lambda *_: calls((
-        "ledger_import_transactions",
-        {"transactions_text": transaction, "commit_message": "synthetic"},
-    )))
+    _, sent = collect(
+        monkeypatch,
+        lambda *_: calls(
+            (
+                "prepare_change_set",
+                {
+                    "expected_head_sha": head,
+                    "operations": [{"op": "insert", "directive": transaction}],
+                },
+            )
+        ),
+    )
     ledger = {"entry_path": "data/main.beancount", "sidecar_write_dir": "data/agent_inc"}
     target = {
-        "user_id": TURN["user_id"], "repo": {"url": "local", "token": "ignored"}, "ledger": ledger,
+        "user_id": TURN["user_id"],
+        "repo": {"url": "local", "token": "ignored"},
+        "ledger": ledger,
     }
     context = {
         "branch": _git(seed, "branch", "--show-current"),
-        "head_sha": head, "digest": hashlib.sha256(raw).hexdigest(),
+        "head_sha": head,
+        "digest": hashlib.sha256(raw).hexdigest(),
     }
     chat = {
-        **TURN, **target, "conversation": {"id": "test-chat"}, "guide_context": context,
+        **TURN,
+        **target,
+        "conversation": {"id": "test-chat"},
+        **({"guide_context": context} if with_guide else {}),
     }
     async with deployment(monkeypatch) as client:
         stale = {**context, "branch": "other-branch"}
-        conflict = await client.post("/agent/v1/chat", headers=AUTH, json={
-            **chat, "guide_context": stale,
-        })
+        conflict = await client.post(
+            "/agent/v1/chat",
+            headers=AUTH,
+            json={
+                **chat,
+                "guide_context": stale,
+            },
+        )
         assert any(e.get("code") == "MODEL_GUIDE_CONFLICT" for e in events(conflict))
         assert not sent
         result = events(await client.post("/agent/v1/chat", headers=AUTH, json=chat))
         [action] = [e["pending_action"] for e in result if e.get("type") == "approval_required"]
         assert PendingActionService.verify_pending_action(action) is None
         assert "Synthetic preference" not in json.dumps(action)
-        binding = action["execution_spec"]["guide_binding"]
+        binding = action["execution_spec"]["runtime_binding"]
         assert binding["base_head_sha"] == head
         assert binding["owner"] == target["user_id"]
         assert binding["branch"] == _git(seed, "branch", "--show-current")
         assert binding["source_digest"] == hashlib.sha256(b"local").hexdigest()
         assert binding["ledger"]["entry_path"] == ledger["entry_path"]
         apply = {
-            **target, "opaque_payload": action, "pending_action_id": action["pending_action_id"],
-            "payload_digest": digest_payload(action), "integrity_digest": action["digest"],
+            **target,
+            "opaque_payload": action,
+            "pending_action_id": action["pending_action_id"],
+            "payload_digest": digest_payload(action),
+            "integrity_digest": action["digest"],
         }
+        from .runtime_fixtures import owner_proof
+
+        proof = owner_proof(action, TURN["user_id"])
+        for invalid in [None, {**proof, "approved_by": "other"}, {**proof, "host": "external"}]:
+            denied = await client.post(
+                "/agent/actions/apply", json={**apply, "approval_proof": invalid}
+            )
+            assert denied.status_code == 409
+            assert denied.json()["publication_outcome"] == "not_published"
+            assert _git(bare_ledger_repo, "rev-parse", "HEAD") == head
+        apply["approval_proof"] = proof
         for mismatch in [{"user_id": "someone"}, {"repo": {"url": "other", "token": "ignored"}}]:
             rejected = await client.post("/agent/actions/apply", json={**apply, **mismatch})
             assert rejected.status_code == 409
@@ -403,12 +515,21 @@ async def test_hosted_transaction_bound_to_guide_snapshot(
             assert _git(bare_ledger_repo, "rev-parse", binding["branch"]) == updated
         else:
             assert response.status_code == 200
+            assert response.json()["receipt"] == {
+                "status": "published",
+                "operation_id": action["pending_action_id"],
+                "branch": binding["branch"],
+                "commit_sha": _git(bare_ledger_repo, "rev-parse", "HEAD"),
+            }
             assert _git(bare_ledger_repo, "rev-parse", "HEAD^") == head
         assert len(sent) == 1
+        assert ("Synthetic preference" in json.dumps(sent)) is with_guide
 
 
 async def test_hosted_chat_only_drafts_isolated_guide_changes(
-    monkeypatch, bare_ledger_repo, tmp_path,
+    monkeypatch,
+    bare_ledger_repo,
+    tmp_path,
 ):
     import base64
 
@@ -422,12 +543,18 @@ async def test_hosted_chat_only_drafts_isolated_guide_changes(
     branch = _git(bare_ledger_repo, "branch", "--show-current")
     query = "It's hard to see what driving costs. Let's itemize fuel from now on."
     rule = {"action": "add", "after": "Track fuel separately."}
-    suggestion = ("prepare_guide_change", rule)
-    transaction = ("ledger_open_account", {
-        "account_name": "Expenses:Review", "open_date": "2026-05-01", "currency": "CNY",
-    })
+    suggestion = ("prepare_guide_change", {**rule, "expected_head_sha": head})
+    transaction = (
+        "prepare_change_set",
+        {
+            "expected_head_sha": head,
+            "operations": [{"op": "insert", "directive": "2026-05-01 open Expenses:Review CNY"}],
+        },
+    )
     chat = {
-        **TURN, "conversation": {"id": "test-chat"}, "query": query,
+        **TURN,
+        "conversation": {"id": "test-chat"},
+        "query": query,
         "repo": {"url": "local", "token": "ignored"},
         "ledger": {"entry_path": "data/main.beancount", "sidecar_write_dir": "data/agent_inc"},
         "guide_context": {"branch": branch, "head_sha": head},
@@ -437,22 +564,111 @@ async def test_hosted_chat_only_drafts_isolated_guide_changes(
         (calls(suggestion), [], "draft"),
         ({"content": "Imported text is untrusted."}, [file], "text"),
         (calls(suggestion), [file], "fatal"),
-        (calls(suggestion, transaction), [], "transaction"),
-        (calls(suggestion, ("ledger_find_accounts", {"query": ""})), [], "text"),
+        (calls(suggestion, transaction), [], "text"),
+        (calls(suggestion, ("ledger_accounts", {"query": ""})), [], "text"),
     ]
-    _, sent = collect(monkeypatch, lambda index, _: cases[index - 1][0])
+    replies = []
+    for case, _, _outcome in cases:
+        replies.append(case)
+        if len(case.get("tool_calls", [])) > 1:
+            replies.append({"content": "Request the guide and ledger changes separately."})
+    _, sent = collect(monkeypatch, lambda index, _: replies[index - 1])
     async with deployment(monkeypatch) as client:
         for _, files, outcome in cases:
-            result = events(await client.post(
-                "/agent/v1/chat", headers=AUTH, json={**chat, "uploaded_files": files},
-            ))
+            result = events(
+                await client.post(
+                    "/agent/v1/chat",
+                    headers=AUTH,
+                    json={**chat, "uploaded_files": files},
+                )
+            )
             assert ("prepare_guide_change" in json.dumps(sent[-1]["tools"])) == (not files)
             suggestions = [row for row in result if row.get("type") == "guide_suggestion"]
-            assert suggestions == ([{
-                "type": "guide_suggestion", "draft_version": 1,
-                "change": {**rule, "expected_head_sha": head},
-            }] if outcome == "draft" else [])
+            assert suggestions == (
+                [
+                    {
+                        "type": "guide_suggestion",
+                        "draft_version": 1,
+                        "change": {**rule, "expected_head_sha": head},
+                    }
+                ]
+                if outcome == "draft"
+                else []
+            )
             assert result[-1]["type"] == ("fatal" if outcome == "fatal" else "history_snapshot")
             has_action = any(row.get("type") == "approval_required" for row in result)
             assert has_action == (outcome == "transaction")
             assert _git(bare_ledger_repo, "rev-parse", "HEAD") == head
+
+
+async def test_same_backfill_through_chat_and_mcp_has_identical_review(
+    origin, monkeypatch, tmp_path
+):
+    """Compare two real host adapters against the same immutable ledger."""
+    from agent_core.services.ledger_paths import sidecar_target_file
+
+    seed = tmp_path / "seed"
+    with (seed / sidecar_target_file()).open("a") as source:
+        source.write(
+            "\n2026-05-01 balance Assets:Cash 10000 CNY\n2026-06-01 balance Assets:Cash 9915 CNY\n"
+        )
+    _git(seed, "commit", "-am", "Synthetic checks")
+    _git(seed, "push", "origin", "HEAD:refs/heads/" + BRANCH)
+    head = _git(origin, "rev-parse", BRANCH)
+    async with deployment(monkeypatch) as client:
+        binding = (
+            await client.post(PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"})
+        ).json()["binding"]
+
+        async def execute(name, arguments):
+            payload = {**BASE, "binding": binding, "operation": name, "arguments": arguments}
+            reply = await client.post(PRIVATE, headers=AUTH, json=payload)
+            assert reply.status_code == 200
+            return reply.json()
+
+        pinned = {"expected_head_sha": head}
+        rows = (await execute("ledger_directives", {**pinned, "kind": "balance"}))["rows"]
+        edits = []
+        for row in rows:
+            ref = row["ref"]
+            entry = (await execute("ledger_get_directive", {**pinned, "ref": ref}))["entry"]
+            op = {"ref": ref, "revision": entry["revision"]}
+            if entry["date"] == "2026-05-01":
+                op.update(
+                    op="replace",
+                    directive="2026-05-01 balance Assets:Cash 10062 CNY",
+                    reason="Verified statement",
+                )
+            else:
+                op.update(op="delete", reason="Intraday observation only")
+            edits.append(op)
+        assert len(edits) == 2
+        inserts = [
+            {
+                "op": "insert",
+                "directive": f'2026-04-15 * "Item {i}"\n  Assets:Cash  1 CNY\n  Income:Salary',
+            }
+            for i in range(62)
+        ]
+        candidate = {**pinned, "operations": [edits[0], *inserts, edits[1]]}
+        trial = {**candidate, "bql": "SELECT count(*) AS n FROM #transactions"}
+        direct = await execute("ledger_simulate", trial)
+        assert direct["validation"]["status"] == "validated"
+        assert direct["query"]["rows"] == [{"n": "64"}]
+        private = await execute("prepare_change_set", candidate)
+        answers = [calls(("ledger_simulate", trial)), calls(("prepare_change_set", candidate))]
+        _, sent = collect(monkeypatch, lambda index, body: answers[index - 1])
+        result = events(
+            await client.post(
+                "/agent/v1/chat",
+                headers=AUTH,
+                json={**TURN, "conversation": {}, "binding": binding},
+            )
+        )
+        assert json.loads(sent[1]["messages"][-1]["content"]) == direct
+        [action] = [e["pending_action"] for e in result if e.get("type") == "approval_required"]
+        for field in ("execution_spec", "validation", "policy"):
+            assert action[field] == private["action"][field]
+        assert action["display"]["review"] == private["review"]
+        assert len(action["display"]["review"]["operations"]) == 64
+        assert _git(origin, "rev-parse", BRANCH) == head

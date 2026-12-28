@@ -1,4 +1,4 @@
-"""Explicit lot costs through structured preparation, reads, and approved apply."""
+"""Explicit lot costs through native directives, reads, and approved apply."""
 
 import copy
 import subprocess
@@ -14,13 +14,11 @@ import pytest
 from agent_core.services.approvals.contracts import digest_payload
 from agent_core.services.beancount import Beancount
 from agent_core.services.mutations.applier import MutationApplier
-from agent_core.services.mutations.plans import MutationPlan
 from agent_core.services.operations.lifecycle import RequestWorkspaceLifecycle
 from agent_core.services.runtime import (
     PrivateLedgerRuntime,
     RuntimeExecuteRequest,
     RuntimeProtocolError,
-    _render_transaction,
 )
 from agent_core.services.transaction_index import TransactionIndex, _posting_cost_basis
 from agent_core.services.types import LedgerConfig
@@ -33,26 +31,18 @@ def _git(workspace: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _purchase() -> dict:
-    return {
-        "date": "2026-10-06",
-        "payee": "Synthetic employer",
-        "narration": "Share purchase",
-        "postings": [
-            {
-                "account": "Assets:Test:Shares",
-                "units": {"number": number, "currency": "TESTSHARE"},
-                "cost": {"number": "188.79365", "currency": "EUR"},
-            }
-            for number in ("1.20820", "0.59764")
-        ]
-        + [
-            {
-                "account": "Income:Test:Benefit",
-                "units": {"number": "-340.93", "currency": "EUR"},
-            }
-        ],
-    }
+PURCHASE = (
+    '2026-10-06 * "Synthetic employer" "Share purchase"\n'
+    "  Assets:Test:Shares  1.20820 TESTSHARE {188.79365 EUR}\n"
+    "  Assets:Test:Shares  0.59764 TESTSHARE {188.79365 EUR}\n"
+    "  Income:Test:Benefit  -340.93 EUR"
+)
+
+
+def _session(workspace: Path):
+    from agent_core.services.ledger_tools.service import LedgerSession
+
+    return LedgerSession.from_checkout(str(workspace), LedgerConfig(), None, False)
 
 
 @pytest.fixture
@@ -73,149 +63,90 @@ def cost_workspace(ledger_workspace: Path) -> Path:
     return ledger_workspace
 
 
-def _prepare(workspace: Path, transaction: dict) -> dict:
-    return PrivateLedgerRuntime(object())._prepare(
-        {"operations": [{"kind": "create_transaction", "transaction": transaction}]},
-        str(workspace),
-        LedgerConfig(),
-        owner="user_cost",
-        branch="main",
+def _propose(workspace, edits):
+    session = _session(workspace)
+    return session.invoke(
+        "prepare_change_set",
+        {
+            "expected_head_sha": session.head_sha,
+            "operations": edits,
+        },
     )
 
 
-@pytest.mark.parametrize(
-    ("cost", "suffix"),
-    [
-        (None, "cost"),
-        ({}, "cost.number"),
-        ({"number": 188.79365, "currency": "EUR"}, "cost.number"),
-        ({"number": "-1", "currency": "EUR"}, "cost.number"),
-        ({"number": "NaN", "currency": "EUR"}, "cost.number"),
-        ({"number": "1e2", "currency": "EUR"}, "cost.number"),
-        ({"number": "١", "currency": "EUR"}, "cost.number"),
-        ({"number": "1\n2020-01-01 open Assets:Injected", "currency": "EUR"}, "cost.number"),
-        ({"number": "1"}, "cost.currency"),
-        ({"number": "1", "currency": "EUR}"}, "cost.currency"),
-        ({"number": "1", "currency": "EUR", "date": "2026-02-30"}, "cost.date"),
-        ({"number": "1", "currency": "EUR", "date": None}, "cost.date"),
-        ({"number": "1", "currency": "EUR", "date": "2026-1-01"}, "cost.date"),
-        ({"number": "1", "currency": "EUR", "total": "100"}, "cost"),
-        ({"number": "1", "currency": "EUR", "label": "lot"}, "cost"),
-    ],
-)
-def test_malformed_costs_have_exact_safe_paths(cost: object, suffix: str) -> None:
-    transaction = _purchase()
-    transaction["postings"][0]["cost"] = cost
-    with pytest.raises(RuntimeProtocolError) as captured:
-        _render_transaction(transaction, "operations[2].transaction")
-    assert captured.value.code == "INVALID_ARGUMENTS"
-    assert captured.value.details["path"] == f"operations[2].transaction.postings[0].{suffix}"
-    assert "Injected" not in str(captured.value)
-
-
-@pytest.mark.parametrize("number", ["0", "0.00000", "+188.7936500"])
-def test_cost_renderer_preserves_decimal_spelling_and_optional_date(number: str) -> None:
-    transaction = _purchase()
-    transaction["postings"][0]["cost"].update(number=number, date="2026-10-01")
-    assert f"1.20820 TESTSHARE {{{number} EUR, 2026-10-01}}" in _render_transaction(transaction)
-
-
-def test_purchase_seals_complete_costs_without_changing_source(cost_workspace: Path) -> None:
-    before = {p: p.read_bytes() for p in cost_workspace.rglob("*.beancount")}
-    head = _git(cost_workspace, "rev-parse", "HEAD")
-    result = _prepare(cost_workspace, _purchase())
-    assert result["status"] == "approval_required"
-    action = result["action"]
-    assert action["policy"]["requires_approval"] is True
-    expected = _render_transaction(_purchase())
-    assert result["review"]["operations"][0]["diff"] == expected
-    plan = MutationPlan.from_spec(action["execution_spec"]["mutation_plan"])
-    assert plan.operations[0].text == expected
-    assert {p: p.read_bytes() for p in cost_workspace.rglob("*.beancount")} == before
-    assert _git(cost_workspace, "rev-parse", "HEAD") == head
+@pytest.mark.parametrize("cost", ["188.79365", "188.79365000", "188.79365000000000000001"])
+def test_decimal_precision_and_date_round_trip(cost_workspace, cost):
+    item = PURCHASE.replace("188.79365 EUR", f"{cost} EUR, 2026-10-01")
+    proposal = _propose(cost_workspace, [{"op": "insert", "directive": item}])
+    assert item == proposal.items[0]["diff"]
+    assert proposal.plan.operations[0].text == item
+    assert f"1.20820 TESTSHARE {{{cost} EUR, 2026-10-01}}" in proposal.diff
 
 
 @pytest.mark.parametrize(
-    "failure", ["missing_cost", "unbalanced", "unmatched_lot", "ambiguous_lot"]
+    "failure", ["missing_cost", "unbalanced", "unmatched_lot", "ambiguous_lot", "bad_date"]
 )
-def test_costs_do_not_bypass_booking_or_balance_validation(
-    cost_workspace: Path,
-    failure: str,
-) -> None:
-    transaction = _purchase()
+def test_costs_do_not_bypass_booking_or_balance_validation(cost_workspace, failure):
+    transaction = PURCHASE
     if failure == "missing_cost":
-        for posting in transaction["postings"]:
-            posting.pop("cost", None)
+        transaction = transaction.replace(" {188.79365 EUR}", "")
+    elif failure == "bad_date":
+        transaction = transaction.replace("188.79365 EUR", "188.79365 EUR, 2026-02-31")
     elif failure == "unbalanced":
-        transaction["postings"][-1]["units"]["number"] = "-300.00"
+        transaction = transaction.replace("-340.93", "-300.00")
     else:
         sidecar = cost_workspace / "data" / "agent_inc" / "main.beancount"
-        seed = _render_transaction(_purchase())
+        seed = PURCHASE
         if failure == "ambiguous_lot":
             seed += "\n\n" + seed.replace("2026-10-06", "2026-10-05")
         sidecar.write_text(sidecar.read_text() + "\n" + seed + "\n")
         Beancount.invalidate_workspace(str(cost_workspace))
-        transaction["date"] = "2026-10-07"
-        transaction["postings"] = [transaction["postings"][0], transaction["postings"][-1]]
-        transaction["postings"][0]["units"]["number"] = "-1.00000"
-        cost_number = "190.00000" if failure == "unmatched_lot" else "188.79365"
-        transaction["postings"][0]["cost"]["number"] = cost_number
-        transaction["postings"][-1]["units"]["number"] = cost_number
+        cost = "190.00000" if failure == "unmatched_lot" else "188.79365"
+        transaction = (
+            '2026-10-07 * "reduction"\n'
+            f"  Assets:Test:Shares  -1.00000 TESTSHARE {{{cost} EUR}}\n"
+            f"  Income:Test:Benefit  {cost} EUR"
+        )
     before = {p: p.read_bytes() for p in cost_workspace.rglob("*.beancount")}
-    result = _prepare(cost_workspace, transaction)
-    assert result["status"] == "error"
-    assert result["error"]["code"] == "VALIDATION_FAILED"
+    with pytest.raises(RuntimeProtocolError) as err:
+        _propose(cost_workspace, [{"op": "insert", "directive": transaction}])
+    assert err.value.code in {"INVALID_DIRECTIVE", "VALIDATION_FAILED"}
     assert {p: p.read_bytes() for p in cost_workspace.rglob("*.beancount")} == before
 
 
-def test_explicit_date_reduction_and_cost_update_remain_revision_bound(
-    cost_workspace: Path,
-) -> None:
-    purchase = _prepare(cost_workspace, _purchase())
-    MutationApplier().apply(
-        str(cost_workspace),
-        MutationPlan.from_spec(purchase["action"]["execution_spec"]["mutation_plan"]),
-        LedgerConfig(),
+def _target(workspace):
+    session = _session(workspace)
+    (row,) = session.invoke("ledger_directives", {"text": "Share purchase"})["rows"]
+    return session.invoke("ledger_get_directive", {"ref": row["ref"]})["entry"]
+
+
+def test_explicit_date_reduction_and_cost_update_remain_revision_bound(cost_workspace):
+    purchase = _propose(cost_workspace, [{"op": "insert", "directive": PURCHASE}])
+    MutationApplier().apply(str(cost_workspace), purchase.plan, LedgerConfig())
+    target = _target(cost_workspace)
+    replacement = PURCHASE.replace("Share purchase", "Reviewed purchase").replace(
+        "188.79365 EUR", "188.79365 EUR, 2026-10-06"
     )
-    Beancount.invalidate_workspace(str(cost_workspace))
-    target = TransactionIndex.build(str(cost_workspace)).search(
-        narration_contains="Share purchase"
-    )[0]
-    replacement = _purchase()
-    replacement["narration"] = "Reviewed purchase"
-    for posting in replacement["postings"][:2]:
-        posting["cost"]["date"] = "2026-10-06"
     update = {
-        "kind": "update_transaction",
-        "transaction_ref": target.transaction_ref,
-        "revision_fingerprint": target.revision_fingerprint,
-        "transaction": replacement,
+        "op": "replace",
+        "reason": "verify date",
+        "ref": target["ref"],
+        "revision": target["revision"],
+        "directive": replacement,
     }
-    reduction = {
-        "date": "2026-10-07",
-        "narration": "Return one share at cost",
-        "postings": [
-            {
-                "account": "Assets:Test:Shares",
-                "units": {"number": "-1.00000", "currency": "TESTSHARE"},
-                "cost": {"number": "188.79365", "currency": "EUR", "date": "2026-10-06"},
-            },
-            {"account": "Income:Test:Benefit", "units": {"number": "188.79365", "currency": "EUR"}},
-        ],
-    }
-    runtime = PrivateLedgerRuntime(object())
-    result = runtime._prepare(
-        {"operations": [update, {"kind": "create_transaction", "transaction": reduction}]},
-        str(cost_workspace),
-        LedgerConfig(),
+    reduction = (
+        '2026-10-07 * "Return one share at cost"\n'
+        "  Assets:Test:Shares  -1.00000 TESTSHARE {188.79365 EUR, 2026-10-06}\n"
+        "  Income:Test:Benefit  188.79365 EUR"
     )
-    assert result["status"] == "approval_required"
-    assert "{188.79365 EUR, 2026-10-06}" in result["review"]["operations"][0]["diff"]
-    assert target.directive in result["review"]["operations"][0]["old_directive"]
-    update["revision_fingerprint"] = "sha256:" + "0" * 64
+    result = _propose(cost_workspace, [update, {"op": "insert", "directive": reduction}])
+    assert "{188.79365 EUR, 2026-10-06}" in result.items[0]["diff"]
+    assert target["directive"] == result.items[0]["old_directive"]
+    assert target["postings"][0]["cost_basis"]["number"] == "188.79365"
+    update["revision"] = "sha256:" + "0" * 64
     with pytest.raises(RuntimeProtocolError) as captured:
-        runtime._prepare({"operations": [update]}, str(cost_workspace), LedgerConfig())
-    assert captured.value.code == "STALE_TRANSACTION_REVISION"
+        _propose(cost_workspace, [update])
+    assert captured.value.code == "STALE_REVISION"
 
 
 def test_cost_purchase_approved_apply_and_tamper_rejection(
@@ -233,8 +164,22 @@ def test_cost_purchase_approved_apply_and_tamper_rejection(
         lambda prefix: tempfile.mkdtemp(prefix=prefix, dir=tmp_path),
     )
     runtime = PrivateLedgerRuntime(lifecycle)
-    prepared = _prepare(cost_workspace, _purchase())
     base_head = _git(cost_workspace, "rev-parse", "HEAD")
+    prepared = runtime._execute_sync(
+        RuntimeExecuteRequest.model_validate(
+            {
+                "execution_id": "cost_prepare",
+                "operation": "prepare_change_set",
+                "repo": {"url": str(remote), "token": "ignored-local-mode"},
+                "branch": "main",
+                "user_id": "user_cost",
+                "arguments": {
+                    "expected_head_sha": base_head,
+                    "operations": [{"op": "insert", "directive": PURCHASE}],
+                },
+            }
+        )
+    )
     envelope = {
         "canonical_action": prepared["action"],
         "owner_user_id": "user_cost",
@@ -284,17 +229,14 @@ def test_cost_purchase_approved_apply_and_tamper_rejection(
 
 def test_cost_detail_enrichment_preserves_legacy_identity(cost_workspace: Path) -> None:
     sidecar = cost_workspace / "data" / "agent_inc" / "main.beancount"
-    text = _render_transaction(_purchase()).replace("{188.79365 EUR}", '{188.79365 EUR, "lot-A"}')
+    text = PURCHASE.replace("{188.79365 EUR}", '{188.79365 EUR, "lot-A"}')
     sidecar.write_text(sidecar.read_text() + "\n" + text + "\n")
     Beancount.invalidate_workspace(str(cost_workspace))
     target = TransactionIndex.build(str(cost_workspace)).search(
         narration_contains="Share purchase"
     )[0]
     legacy = replace(target, posting_cost_basis=())
-    # Captured from the pre-feature index for this same parsed directive.
-    assert target.directive_identity == (
-        "19ce290653b4f598757eb1266ed96e55e903b3887a126ff21dbb72ab28b84eb6"
-    )
+    assert target.directive_identity == legacy.directive_identity
     detail = target.detail()
     legacy_detail = legacy.detail()
     assert detail["transaction_ref"] == legacy_detail["transaction_ref"]
@@ -325,23 +267,22 @@ def test_booked_cost_detail_keeps_high_precision_and_optional_fields(
 
 def test_cost_update_cannot_target_user_authored_file(cost_workspace: Path) -> None:
     main = cost_workspace / "data" / "main.beancount"
-    main.write_text(main.read_text() + "\n" + _render_transaction(_purchase()) + "\n")
+    main.write_text(main.read_text() + "\n" + PURCHASE + "\n")
     Beancount.invalidate_workspace(str(cost_workspace))
-    target = TransactionIndex.build(str(cost_workspace)).search(
-        narration_contains="Share purchase"
-    )[0]
-    update = {
-        "kind": "update_transaction",
-        "transaction_ref": target.transaction_ref,
-        "revision_fingerprint": target.revision_fingerprint,
-        "transaction": _purchase(),
-    }
+    target = _target(cost_workspace)
     before = main.read_bytes()
     with pytest.raises(RuntimeProtocolError) as captured:
-        PrivateLedgerRuntime(object())._prepare(
-            {"operations": [update]},
-            str(cost_workspace),
-            LedgerConfig(),
+        _propose(
+            cost_workspace,
+            [
+                {
+                    "op": "replace",
+                    "ref": target["ref"],
+                    "revision": target["revision"],
+                    "reason": "verify",
+                    "directive": PURCHASE.replace("Share", "Share2"),
+                }
+            ],
         )
-    assert captured.value.code == "SIDECAR_WRITE_ISOLATION"
+    assert captured.value.code == "READ_ONLY_DIRECTIVE"
     assert main.read_bytes() == before

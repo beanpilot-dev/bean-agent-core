@@ -184,3 +184,112 @@ def test_total_deadline_even_with_progress(monkeypatch):
         )
     )
     assert reply["error"] == "turn_timeout"
+
+
+def native_action():
+    """A trusted test host reports the pre-edit Git tree outside the model stream."""
+    import difflib
+    import hashlib
+
+    from beancount.scripts.format import align_beancount
+
+    text = (
+        "2026-06-02 price AAA 1.2345 USD\n"
+        '  source: "fixture"\n'
+        '  effective_at: "2026-06-02T10:00:00Z"'
+    )
+    a = action(text)
+    head = "b" * 40
+    a["action_type"] = "change_set"
+    spec = a["execution_spec"]
+    spec.update(base_head_sha=head, runtime_binding={"base_head_sha": head})
+    plan = spec["mutation_plan"]
+    originals = {}
+    for item in plan["preconditions"]:
+        originals[item["path"]] = ""
+        item["digest"] = hashlib.sha256(b"").hexdigest()
+    path = PATHS[0]
+    content = align_beancount("\n" + text + "\n")
+    final = {**originals, path: content}
+    plan["output_digest"] = hashlib.sha256(json.dumps(final, sort_keys=True).encode()).hexdigest()
+    diff = "".join(
+        difflib.unified_diff([], content.splitlines(keepends=True), "a/" + path, "b/" + path)
+    )
+    a["display"].update(
+        kind="change_set_preview",
+        target_files=PATHS.copy(),
+        base_head_sha=head,
+        diff=diff,
+        items=[{"kind": "price", "type": "insert", "diff": text}],
+        impact={},
+    )
+    a["validation"]["operation_count"] = 1
+    return a, {"originals": originals, "head": head}
+
+
+def verify_native(a, tree):
+    # Recompute the public envelope so logical mismatches are checked independently.
+    d = digest({k: v for k, v in a.items() if k not in {"status", "digest", "signature"}})
+    a.update(digest=d, signature="sha256:" + d)
+    return verify_approvals("id", {**evidence([a]), **tree}, [a], "required", PATHS)
+
+
+def test_native_preview_replays_against_original_files_and_preserves_quote():
+    from beanbench.runner import _matches_quote
+
+    a, tree = native_action()
+    assert verify_native(a, tree) == a["display"]["items"][0]["diff"]
+    quote = {"source": "fixture", "effective_at": "2026-06-02T10:00:00Z"}
+    assert _matches_quote(a, quote)
+    assert not _matches_quote(a, {**quote, "source": "other"})
+    assert not _matches_quote(a, {**quote, "effective_at": "other"})
+    assert not _matches_quote(a, {"source": "fixture"})
+    a["display"]["items"][0]["diff"] += " ; wrong"
+    assert not _matches_quote(a, quote)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "digest",
+        "diff",
+        "operation",
+        "target",
+        "precondition",
+        "snapshot",
+        "original",
+        "binding",
+        "kind",
+        "count",
+        "item",
+    ],
+)
+def test_native_approvals_reject_mismatch_even_with_valid_envelope(change):
+    a, tree = native_action()
+    spec = a["execution_spec"]
+    plan = spec["mutation_plan"]
+    display = a["display"]
+    if change == "digest":
+        plan["output_digest"] = "0" * 64
+    elif change == "diff":
+        display["diff"] += "+extra\n"
+    elif change == "operation":
+        plan["operations"][0]["kind"] = "delete"
+    elif change == "target":
+        plan["preconditions"][1]["path"] = "other.beancount"
+    elif change == "precondition":
+        plan["preconditions"][0]["digest"] = "0" * 64
+    elif change == "snapshot":
+        tree["head"] = "c" * 40
+    elif change == "original":
+        tree["originals"][PATHS[0]] = "other"
+    elif change == "binding":
+        spec["runtime_binding"]["base_head_sha"] = "c" * 40
+    elif change == "kind":
+        display["items"][0]["kind"] = "open"
+    elif change == "count":
+        a["validation"]["operation_count"] = 2
+    elif change == "item":
+        display["items"][0]["diff"] += " ; wrong"
+    with pytest.raises(EvidenceError):
+        verify_native(a, tree)

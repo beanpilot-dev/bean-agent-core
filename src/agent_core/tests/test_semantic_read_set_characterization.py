@@ -72,11 +72,11 @@ def _move_lunch_to_historical_file(workspace: Path) -> tuple[Path, Path]:
     """Put the fixture transaction in a replace-only non-current target."""
     sidecar = workspace / "data" / "agent_inc"
     current = sidecar / f"{date.today():%Y-%m}.beancount"
-    history = sidecar / "history.beancount"
+    history = sidecar / "2001-01.beancount"
     history.write_text(current.read_text())
     current.write_text("")
     main = sidecar / "main.beancount"
-    main.write_text(main.read_text() + 'include "history.beancount"\n')
+    main.write_text(main.read_text() + 'include "2001-01.beancount"\n')
     return history, current
 
 
@@ -202,7 +202,7 @@ def test_replace_plan_allows_unrelated_current_month_ledger_change(
     assert "95 CNY" in history.read_text()
     assert "Unrelated bank adjustment" in current.read_text()
     assert publisher.commit_and_push.call_args.args[4] == (
-        "data/agent_inc/history.beancount",
+        "data/agent_inc/2001-01.beancount",
     )
 
 

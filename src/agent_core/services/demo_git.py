@@ -71,23 +71,34 @@ class DemoGitService(GitService):
         self._directory.cleanup()
 
 
-def prepare_example(git: DemoGitService, workspace_id: str) -> dict[str, object]:
+def prepare_example(git: DemoGitService, workspace_id: str, user_id: str) -> dict[str, object]:
     """One real pending action for the preloaded trip conversation, never applied here."""
-    from dataclasses import asdict
-
-    from .ledger import LedgerService
-    from .types import PendingAction
+    from .ledger_tools.binding import bind_hosted_preview, hosted_chat_binding
+    from .ledger_tools.review import chat_preview
+    from .ledger_tools.service import LedgerSession
 
     git.provision(workspace_id)
+    repo_url = "demo:" + workspace_id
     with tempfile.TemporaryDirectory(dir=git.root) as path:
-        git.clone(path, "demo:" + workspace_id)
-        action = LedgerService().prepare_commit(
-            path,
+        git.clone(path, repo_url)
+        ledger = LedgerSession.from_checkout(path, None, None, False)
+        text = (
             '2026-11-30 * "Cover remaining travel advance" #trip\n'
             "  Expenses:Travel             800 CNY\n"
-            "  Assets:Receivable:Travel   -800 CNY",
-            "Settle remaining travel advance",
+            "  Assets:Receivable:Travel   -800 CNY"
         )
-        if not isinstance(action, PendingAction):
+        proposal = ledger.invoke(
+            "prepare_change_set",
+            {
+                "expected_head_sha": ledger.head_sha,
+                "operations": [{"op": "insert", "directive": text}],
+            },
+        )
+        preview = chat_preview(proposal, ledger.head_sha, ledger.config)
+        binding = hosted_chat_binding(path, user_id, repo_url, ledger.config)
+        if not binding or binding["base_head_sha"] != ledger.head_sha:
             raise RepoUnreachableError("Demo preparation failed")
-        return {"type": "approval_required", "pending_action": asdict(action)}
+        return {
+            "type": "approval_required",
+            "pending_action": bind_hosted_preview(preview, binding),
+        }

@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+from agent_core.services.ledger_tools.service import LedgerSession
 from agent_core.services.tool_ports import WorkflowToolDependencies
 from agent_core.services.types import LedgerConfig
 
@@ -15,7 +16,8 @@ class Turn:
     ledger_config: LedgerConfig | None = None
     allowed_tools: frozenset[str] | None = None
     query: str = field(default="", repr=False)
-    adjustment_review_step: int | None = field(default=None, init=False)
+    guide_head: str | None = None
+    ledger: LedgerSession | None = field(default=None, repr=False)
     actions: dict[str, dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
     guide_call: str | None = field(default=None, init=False)
     guide_change: dict[str, str] | None = field(default=None, init=False, repr=False)

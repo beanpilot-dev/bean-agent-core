@@ -312,11 +312,16 @@ class StandaloneGitService(GitService):
                 )
         return "REFRESHED"
 
-    def push(self, workspace: str, repo_url: str, token: str | None = None) -> str:
+    def push(
+        self, workspace: str, repo_url: str, token: str | None = None,
+        expected_parent: str | None = None,
+    ) -> str:
         self._resolve_credentials(repo_url, token)
         # One validated commit over the approved base. An exact lease also
         # rejects a branch deletion or rewind after the fresh comparison.
         base = self._git(workspace, "rev-parse", "--verify", "HEAD^")
+        if expected_parent is not None and base != expected_parent:
+            raise PushRejectedError("Branch changed", failure_code="PUBLICATION_CONFLICT")
         try:
             with self._remote() as remote:
                 self._git(

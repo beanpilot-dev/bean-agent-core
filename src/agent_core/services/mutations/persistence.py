@@ -43,6 +43,7 @@ class SidecarMutationStore(Protocol):
         old_text: str,
         new_text: str,
         config: LedgerConfig | None = None,
+        target_start_line: int | None = None,
     ) -> str: ...
 
     def delete(

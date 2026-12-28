@@ -61,11 +61,6 @@ def test_final_references_prepare_without_changing_the_fixture(scripted_provider
                 assert final["approval"] == "required", case.id
                 final["ledger_policy"] = turns[0]["ledger_policy"]
                 replies.append(proposal(case.final_reference_answer.canonical_preview))
-                if case.id == "T3-04":
-                    replies.append(proposal(
-                        case.final_reference_answer.canonical_preview,
-                        adjustment_request=final["content"],
-                    ))
                 (outcome,) = asyncio.run(
                     run_multi_turn(
                         [final],
@@ -83,4 +78,4 @@ def test_final_references_prepare_without_changing_the_fixture(scripted_provider
                 assert outcome["preview"], case.id
                 assert f'"as_of":"{AS_OF}"' in messages[-1][0]["content"], case.id
                 assert worker.unchanged(), case.id
-    assert len(messages) == len(cases) + 1 and not replies
+    assert len(messages) == len(cases) and not replies

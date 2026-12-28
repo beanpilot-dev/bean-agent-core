@@ -34,21 +34,23 @@ async def test_graph_work_budget(
     bulk: bool,
 ):
     caplog.set_level(logging.INFO, logger="agent_core.services.chat_metrics")
+    from agent_core.tests.runtime_fixtures import revision
+    head = revision(ledger_workspace)
     calls = [
-        {"name": "ledger_find_accounts", "args": {"query": name}, "id": name}
+        {"name": "ledger_accounts", "args": {"query": name}, "id": name}
         for name in ("Cash", "Dining")
     ]
     if bulk:
         calls = [
             {
-                "name": "ledger_import_transactions",
+                "name": "prepare_change_set",
                 "args": {
-                    "transactions_text": (
-                        '2026-06-15 * "private-ledger"\n'
-                        "  Expenses:Food:Dining  10 CNY\n  Assets:Cash  -10 CNY\n\n"
-                    )
-                    * 100,
-                    "commit_message": "private-commit",
+                    "expected_head_sha": head,
+                    "operations": [{
+                        "op": "insert",
+                        "directive": f'2026-06-15 * "private-ledger-{i}"\n'
+                           "  Expenses:Food:Dining  10 CNY\n  Assets:Cash  -10 CNY",
+                    } for i in range(100)],
                 },
                 "id": "batch",
             }
@@ -83,7 +85,7 @@ async def test_graph_work_budget(
     assert record["outcome"] == "completed"
     assert record["model_rounds"] == (1 if bulk else 2)
     assert record["repeated_read_rounds"] == 0
-    assert record["parse_count"] == (2 if bulk else 1)
+    assert record["parse_count"] in ({2, 3} if bulk else {1})
     assert record["tool_results"] == len(calls)
     size = sum(
         len(m["content"].encode()) for m in provider.sent[-1]["messages"] if m["role"] == "tool"

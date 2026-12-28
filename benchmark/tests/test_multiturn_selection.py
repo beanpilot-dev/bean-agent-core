@@ -84,12 +84,10 @@ def test_final_turn_has_evidence_for_one_verified_preview(
         if hints:
             yield {
                 "tool_calls": [
-                    tool_call(i, "ledger_find_accounts", query=hint) for i, hint in enumerate(hints)
+                    tool_call(i, "ledger_accounts", query=hint) for i, hint in enumerate(hints)
                 ]
             }
         yield proposal(preview)
-        if case_id == "T3-04":
-            yield proposal(preview, adjustment_request=turns[-1]["content"])
 
     final = {"content": followup} if paraphrase else None
     outcome, messages = conversation(case_id, script, final=final)
@@ -106,7 +104,7 @@ def test_final_turn_has_evidence_for_one_verified_preview(
         reads = [json.loads(m["content"]) for m in messages[-1] if m["role"] == "tool"]
         assert len(reads) == len(hints)
         for read in reads:
-            assert any(c["account_name"] in outcome["preview"] for c in read["candidates"])
+            assert any(c["account_name"] in outcome["preview"] for c in read["rows"])
 
 
 @pytest.mark.parametrize(
@@ -150,21 +148,16 @@ def test_explain_missing_or_ineligible_preview_with_counts(conversation, choice,
                 "tool_calls": [
                     tool_call(
                         0,
-                        "ledger_prepare_change_set",
+                        "prepare_change_set",
                         operations=[
+                            {"op": "insert", "directive": "2026-06-23 open Income:Active:Stock"},
                             {
-                                "type": "open_account",
-                                "account_name": "Income:Active:Stock",
-                                "open_date": "2026-06-23",
-                            },
-                            {
-                                "type": "commit_transaction",
-                                "transaction_text": preview.replace(
+                                "op": "insert",
+                                "directive": preview.replace(
                                     "Income:Active:Salary", "Income:Active:Stock"
                                 ),
                             },
                         ],
-                        commit_message="fixture",
                     )
                 ]
             }
