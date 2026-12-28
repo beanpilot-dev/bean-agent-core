@@ -137,24 +137,48 @@ def replace(
     ledger_config: LedgerConfig | None = None,
     target_start_line: int | None = None,
 ) -> str:
-    """Splice original bytes, preserving the boundary with the next directive."""
+    return splice(workspace, rel_path, [(target_start_line, old_text, new_text)], ledger_config)
+
+
+def splice(
+    workspace: str,
+    rel_path: str,
+    edits: Sequence[tuple[int | None, str, str]],
+    ledger_config: LedgerConfig | None = None,
+) -> str:
+    """Check all disjoint edits against original bytes and write once.
+
+    Locations come in descending replay order. Visit them forwards so both
+    the line scan and the assembly of the new file stay linear.
+    """
     rel_path = _require_sidecar_path(workspace, rel_path, ledger_config)
     path = Path(_repo_path(workspace, rel_path))
     original = path.read_bytes()
-    old = old_text.encode("utf-8")
-    if target_start_line is None:
-        start = original.find(old)
-    else:
-        lines = original.split(b"\n")
-        if not 1 <= target_start_line <= len(lines):
-            raise ValueError("Mutation precondition failed: target transaction moved")
-        start = sum(len(line) + 1 for line in lines[:target_start_line - 1])
-    if not old or start < 0 or original[start:start + len(old)] != old:
-        raise ValueError("Mutation precondition failed: target transaction changed")
-    new = new_text.rstrip("\r\n").encode("utf-8")
-    if new and old.endswith(b"\n"):
-        new += b"\r\n" if old.endswith(b"\r\n") else b"\n"
-    path.write_bytes(original[:start] + new + original[start + len(old):])
+    line, position, cursor = 1, 0, 0
+    pieces: list[bytes] = []
+    for requested, before, after in reversed(edits):
+        old = before.encode("utf-8")
+        if requested is None:
+            start = original.find(old)
+        else:
+            if requested < line:
+                raise ValueError("Mutation precondition failed: target transaction moved")
+            while line < requested:
+                end = original.find(b"\n", position)
+                if end < 0:
+                    raise ValueError("Mutation precondition failed: target transaction moved")
+                line += 1
+                position = end + 1
+            start = position
+        if not old or start < cursor or not original.startswith(old, start):
+            raise ValueError("Mutation precondition failed: target transaction changed")
+        new = after.rstrip("\r\n").encode("utf-8")
+        if new and old.endswith(b"\n"):
+            new += b"\r\n" if old.endswith(b"\r\n") else b"\n"
+        pieces.extend((original[cursor:start], new))
+        cursor = start + len(old)
+    pieces.append(original[cursor:])
+    path.write_bytes(b"".join(pieces))
     Beancount.invalidate_cache(workspace, ledger_config)
     return rel_path
 
@@ -248,6 +272,15 @@ class FilesystemSidecarMutationStore:
         _require_sidecar_path(workspace, config.sidecar_main_path, config)
         _require_sidecar_path(workspace, sidecar_target_file(config), config)
         return open_directive(workspace, account_name, directive_text, config)
+
+    def splice(
+        self,
+        workspace: str,
+        rel_path: str,
+        edits: Sequence[tuple[int | None, str, str]],
+        config: LedgerConfig | None = None,
+    ) -> str:
+        return splice(workspace, rel_path, edits, config)
 
     def replace(
         self,

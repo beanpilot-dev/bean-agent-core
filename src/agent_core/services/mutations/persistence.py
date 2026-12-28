@@ -36,6 +36,14 @@ class SidecarMutationStore(Protocol):
         config: LedgerConfig | None = None,
     ) -> str: ...
 
+    def splice(
+        self,
+        workspace: str,
+        rel_path: str,
+        edits: Sequence[tuple[int | None, str, str]],
+        config: LedgerConfig | None = None,
+    ) -> str: ...
+
     def replace(
         self,
         workspace: str,
