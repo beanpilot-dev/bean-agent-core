@@ -8,7 +8,6 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from datetime import date
 from decimal import localcontext
 from pathlib import Path
@@ -258,12 +257,26 @@ def test_include_enumeration_is_part_of_booking_identity(
 
     scandir = os.scandir
 
+    # Python 3.13's os.walk calls next() on the scan itself inside the with block.
+    class OrderedScan(Iterator[os.DirEntry[str]]):
+        def __init__(self, entries: list[os.DirEntry[str]]) -> None:
+            self.entries = iter(entries)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info) -> None:
+            pass  # The real scandir stream is already closed.
+
+        def __next__(self) -> os.DirEntry[str]:
+            return next(self.entries)
+
     def ordered(root):
         if not isinstance(root, (str, Path)) or Path(root).name != "data":
             return scandir(root)
         reverse = Path(root).parent != copies[0]
         with scandir(root) as stream:
-            return nullcontext(iter(sorted(stream, key=lambda x: x.name, reverse=reverse)))
+            return OrderedScan(sorted(stream, key=lambda x: x.name, reverse=reverse))
 
     monkeypatch.setattr(os, "scandir", ordered)
     clean = _read(versions, copies[0])
