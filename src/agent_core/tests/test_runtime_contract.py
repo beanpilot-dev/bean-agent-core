@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import secrets
+from copy import deepcopy
 from datetime import date, datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -184,7 +185,14 @@ async def test_wire_contract(ledger_workspace, monkeypatch, repair):
         "market_fetch_price",
     }
     for name in catalog.LEDGER_TOOLS:
-        assert exposed[name]["parameters"] == catalog.manifest()[name]["inputSchema"]
+        schema = deepcopy(exposed[name]["parameters"])
+        if name == "prepare_change_set":
+            fields = schema["properties"]
+            state = fields.pop("after_publication")
+            assert state["enum"] == ["finished_on_publication", "remaining_work"]
+            assert state["default"] == "finished_on_publication"
+            assert fields.pop("assistant_answer")["type"] == "string"
+        assert schema == catalog.manifest()[name]["inputSchema"]
         assert exposed[name]["description"] == catalog.manifest()[name]["description"]
     assert ("unreconciled" in body["messages"][0]["content"]) == repair
 

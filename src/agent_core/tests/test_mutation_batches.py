@@ -2,6 +2,7 @@
 
 import subprocess
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
@@ -12,21 +13,30 @@ import pytest
 from agent_core.main import app
 from agent_core.services.approvals.contracts import PendingActionService
 from agent_core.services.ledger import LedgerService
+from agent_core.services.ledger_tools.binding import bind_hosted_preview, hosted_chat_binding
+from agent_core.services.mutations.application import PendingActionApplicationService
 from agent_core.services.mutations.batches import (
     IncompatibleChangeSetError,
     check_independent_batch,
     coordinate_prepared_actions,
 )
+from agent_core.services.mutations.coordinator import MutationCoordinator
+from agent_core.services.mutations.planners import MutationPlanner
 from agent_core.services.operations.lifecycle import PreparedWorkspace
 from agent_core.services.operations.pending_actions import PendingActionOperationHandler
+from agent_core.services.transaction_index import TransactionIndex
 from agent_core.services.types import (
     ApplyReceipt,
     IntegrityFailed,
     InvariantViolation,
+    LedgerConfig,
     PendingAction,
     PreflightResult,
 )
 from agent_core.services.workspace import LocalGitService
+
+from .conftest import MANAGED_LEDGER
+from .runtime_fixtures import owner_proof, revision
 
 
 def opens(workspace: str) -> list[dict]:
@@ -241,8 +251,6 @@ def test_account_closes_preserve_elevated_review(ledger_workspace: Path) -> None
 
 @pytest.mark.asyncio
 async def test_batch_guard_checks_without_publishing(ledger_workspace: Path) -> None:
-    from .conftest import MANAGED_LEDGER
-
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -260,6 +268,110 @@ async def test_batch_guard_checks_without_publishing(ledger_workspace: Path) -> 
             json={"ledger": MANAGED_LEDGER, "pending_actions": composite}
         )
         assert response.json()["status"] == "ok"
+
+
+def _disjoint_edits(workspace: str, config: LedgerConfig, **revision_fields) -> list[dict]:
+    """Recreate legacy file-scoped plans using two real, distinct sidecar sources."""
+    coordinator = MutationCoordinator()
+    actions = []
+    for txn in TransactionIndex.build(workspace, config).transactions:
+        updated = txn.directive.replace(' * "', ' * "Reviewed ', 1)
+        plan = MutationPlanner.transaction_update(
+            txn.relative_path, txn.directive, updated, "Review narration"
+        )
+        checked = coordinator.validate(workspace, plan, config)
+        assert not checked.failure
+        sealed = coordinator.seal(workspace, plan, config)
+        actions.append(asdict(PendingActionService.create_pending_action(
+            action_type="update_transaction",
+            execution_spec={"mutation_plan": sealed.to_spec(), **revision_fields},
+            display={"old_directive": txn.directive, "new_directive": updated},
+            validation=asdict(checked.validation),
+        )))
+    first, second = [a["execution_spec"]["mutation_plan"] for a in actions]
+    assert not first["semantic_facts"] and not second["semantic_facts"]
+    assert {p["path"] for p in first["preconditions"]}.isdisjoint(
+        p["path"] for p in second["preconditions"]
+    )
+    return actions
+
+
+async def test_batch_guard_rejects_checkout_dependencies_before_publish(bare_ledger_repo, tmp_path):
+    workspace = tmp_path / "bound"
+    LocalGitService(str(bare_ledger_repo)).clone(str(workspace), "local")
+    path = str(workspace)
+    config = LedgerConfig(**MANAGED_LEDGER)
+    binding = hosted_chat_binding(path, "owner", "local", config)
+    assert binding
+    head = binding["base_head_sha"]
+    legacy = _disjoint_edits(path, config)
+    bound = [bind_hosted_preview(action, binding) for action in legacy]
+    base_only = _disjoint_edits(path, config, base_head_sha=head)
+    hosted = [bind_hosted_preview(action, binding) for action in base_only]
+    [combined] = coordinate_prepared_actions(path, opens(path), config)
+    single = bind_hosted_preview(combined, binding)
+    assert len(single["execution_spec"]["mutation_plan"]["operations"]) == 2
+    assert all(not PendingActionService.verify_pending_action(a) for a in [*bound, *hosted])
+    original = deepcopy(hosted)
+    assert check_independent_batch(hosted, config) == "BATCH_REPREPARE_REQUIRED"
+    assert hosted == original
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        async def check(actions):
+            response = await client.post("/agent/actions/check-batch", json={
+                "ledger": MANAGED_LEDGER, "pending_actions": actions,
+            })
+            assert response.status_code == 200
+            result = response.json()
+            assert result["publication_outcome"] == "not_published"
+            return result.get("error", {}).get("code")
+
+        assert await check(legacy) is None
+        assert await check([single]) is None
+        for group in (hosted, bound, base_only, [bound[0], legacy[1]], [legacy[0], bound[1]]):
+            assert await check(group) == "BATCH_REPREPARE_REQUIRED"
+        assert await check([bound[0], {**bound[1], "signature": "bad"}]) == "INTEGRITY_FAILED"
+    assert revision(workspace) == head
+    assert subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=bare_ledger_repo, text=True
+    ).strip() == head
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_only_unbound_disjoint_plans_survive_a_sibling_commit(
+    bare_ledger_repo, tmp_path, bound
+):
+    workspace = tmp_path / "edits"
+    git = LocalGitService(str(bare_ledger_repo))
+    git.clone(str(workspace), "local")
+    path = str(workspace)
+    config = LedgerConfig(**MANAGED_LEDGER)
+    actions = _disjoint_edits(path, config)
+    if bound:
+        binding = hosted_chat_binding(path, "owner", "local", config)
+        assert binding
+        actions = [bind_hosted_preview(action, binding) for action in actions]
+
+    # Bypass the batch guard in this disposable repo to exercise the exact
+    # apply-time failure which the preflight above must prevent.
+    def apply(action):
+        return PendingActionApplicationService().apply_pending_action(
+            path, action, "local", git, ledger_config=config,
+            approval_proof=owner_proof(action, "owner"), owner="owner",
+        )
+
+    first = apply(actions[0])
+    assert isinstance(first, ApplyReceipt)
+    second = apply(actions[1])
+    if bound:
+        assert isinstance(second, InvariantViolation)
+        assert second.invariant == "MUTATION_PRECONDITION_FAILED"
+        assert revision(workspace) == first.receipt["commit_sha"]
+    else:
+        assert isinstance(second, ApplyReceipt)
+        assert revision(workspace) == second.receipt["commit_sha"] != first.receipt["commit_sha"]
 
 
 @pytest.mark.asyncio

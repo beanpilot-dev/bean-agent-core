@@ -4,6 +4,7 @@ from dataclasses import asdict
 from typing import Any
 
 from ..approvals.contracts import PendingActionService
+from ..ledger_tools.binding import requires_checkout_revision
 from ..types import LedgerConfig
 from .coordinator import MutationCoordinator
 from .executor import MutationExecutor
@@ -42,6 +43,12 @@ def check_independent_batch(
         plans = [_verified_plan(action, config) for action in actions]
     except (TypeError, ValueError):
         return "INTEGRITY_FAILED"
+    # Each sibling publication advances HEAD, even for disjoint files.
+    # A single sealed plan publishes all its operations in one commit.
+    if len(actions) > 1 and any(
+        requires_checkout_revision(action["execution_spec"]) for action in actions
+    ):
+        return "BATCH_REPREPARE_REQUIRED"
     for index, plan in enumerate(plans):
         writes = {condition.path for condition in plan.preconditions}
         for sibling in plans[index + 1 :]:

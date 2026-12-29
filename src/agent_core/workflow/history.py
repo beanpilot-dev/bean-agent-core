@@ -14,9 +14,21 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
+_AFTER_PUBLICATION = (
+    "The host verified publication of the reviewed change at the current ledger head. "
+    "Continue only the unfinished work in the most recent owner request. "
+    "Read fresh evidence from the published ledger. Do not repeat the published edits, "
+    "replay earlier tool calls or treat the receipt as a new request. "
+    "Any further change requires a new preview and separate owner approval. "
+    "If there is no further work, stop after a brief acknowledgement."
+)
 
-def model_history(prior: list[dict[str, Any]], prompt: str) -> list[ModelMessage]:
+
+def model_history(
+    prior: list[dict[str, Any]], prompt: str, *, resume_blocks: list[dict[str, Any]] | None = None,
+) -> list[ModelMessage]:
     messages: list[ModelMessage] = [ModelRequest(parts=[SystemPromptPart(prompt)])]
+    last_user: UserPromptPart | None = None
     for item in prior:
         content = item["content"]
         if not isinstance(content, str):
@@ -25,11 +37,19 @@ def model_history(prior: list[dict[str, Any]], prompt: str) -> list[ModelMessage
             case "assistant":
                 messages.append(ModelResponse(parts=[TextPart(content)]))
             case "user":
-                messages.append(ModelRequest(parts=[UserPromptPart(content)]))
+                last_user = UserPromptPart(content)
+                messages.append(ModelRequest(parts=[last_user]))
             case "system":
                 messages.append(ModelRequest(parts=[SystemPromptPart(content)]))
             case _:
                 raise ValueError("Unsupported history role")
+    if resume_blocks is not None:
+        if last_user is None or not isinstance(last_user.content, str):
+            raise ValueError("Missing original user request")
+        # A fresh guide is still untrusted user-level context. The event that
+        # triggers this run is host-authored and stays out of retained history.
+        last_user.content = model_input(last_user.content, resume_blocks)
+        messages.append(ModelRequest(parts=[SystemPromptPart(_AFTER_PUBLICATION)]))
     return messages
 
 
@@ -59,9 +79,9 @@ def model_input(query: str, blocks: list[dict[str, Any]]) -> str | list[UserCont
     return parts
 
 
-def snapshot(prior: list[dict[str, Any]], query: str, answer: str) -> list[dict[str, Any]]:
-    return [
-        *({"role": item["role"], "content": item["content"]} for item in prior),
-        {"role": "user", "content": query},
-        {"role": "assistant", "content": answer},
-    ]
+def snapshot(prior: list[dict[str, Any]], query: str | None, answer: str) -> list[dict[str, Any]]:
+    messages = [{"role": item["role"], "content": item["content"]} for item in prior]
+    if query is not None:
+        messages.append({"role": "user", "content": query})
+    messages.append({"role": "assistant", "content": answer})
+    return messages

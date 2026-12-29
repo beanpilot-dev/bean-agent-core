@@ -9,7 +9,7 @@ from typing import Any, AsyncGenerator
 
 from ..activity import ActivityEmitter
 from ..ledger_calendar import context_day
-from ..ledger_tools.binding import bind_hosted_preview, hosted_chat_binding
+from ..ledger_tools.binding import bind_hosted_preview, checkout_revision, hosted_chat_binding
 from ..types import LedgerConfig
 from .blocking import run_blocking
 from .lifecycle import (
@@ -93,6 +93,9 @@ class ChatOperationHandler:
         start_time = time.monotonic()
         day = as_of or context_day()
         checkout_branch = self._branch or branch
+        conversation_meta = conversation_meta or {}
+        published = conversation_meta.get("published_revision")
+        fresh = bool(published or conversation_meta.get("guide_context"))
         run_id = agent_run_id or request_id or "agent-run"
         emitter = ActivityEmitter(run_id=run_id)
 
@@ -130,15 +133,23 @@ class ChatOperationHandler:
                 prefix="bean_workspace_",
                 branch=checkout_branch,
                 github_repository_id=github_repository_id,
-                fresh_default=checkout_branch is None
-                and bool((conversation_meta or {}).get("guide_context")),
-                read_recent=self._branch is None
-                and not (conversation_meta or {}).get("guide_context"),
+                fresh_default=checkout_branch is None and fresh,
+                read_recent=self._branch is None and not fresh,
                 preflight_mode=PreflightMode.NONE,
                 reuse_read=True,
                 ledger_config=ledger_config,
                 workspace_path=workspace_path,
             ) as prepared:
+                # The host observed publication, but a second push may already
+                # have replaced the snapshot. Never continue on a different one.
+                if published:
+                    head, current_branch = await run_blocking(checkout_revision, prepared.path)
+                    if head != published or (checkout_branch and checkout_branch != current_branch):
+                        yield {
+                            "type": "fatal", "code": "CONCURRENT_REVISION",
+                            "message": "Published revision is no longer current.",
+                        }
+                        return
                 yield emitter.emit(
                     category="git",
                     state="completed",
@@ -181,7 +192,6 @@ class ChatOperationHandler:
                 else:
                     yield _validation(emitter, "completed", "Ledger setup passed validation")
 
-                conversation_meta = conversation_meta or {}
                 runtime_binding = None
                 if guide := conversation_meta.get("guide_context"):
                     from ...workflow.guide import resolve_guide

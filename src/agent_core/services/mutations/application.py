@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 from ..approvals.contracts import PendingActionService, verify_approval_proof
 from ..beancount import LedgerServiceError
-from ..ledger_tools.binding import hosted_chat_binding
+from ..ledger_tools.binding import hosted_chat_binding, requires_checkout_revision
 from ..timing import stage_timer
 from ..types import (
     ApplyReceipt,
@@ -79,7 +79,7 @@ class PendingActionApplicationService:
                 pending_action_id=pending_action_id,
                 error="The preview is outdated. Prepare and review a new action.",
             )
-        if "base_head_sha" in spec or "runtime_binding" in spec:
+        if requires_checkout_revision(spec):
             current = hosted_chat_binding(workspace, owner, repo_url, ledger_config)
             if (
                 not current

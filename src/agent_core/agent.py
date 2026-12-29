@@ -24,6 +24,8 @@ from agent_core.services.tool_ports import (
 )
 from agent_core.services.types import LedgerConfig, PreflightResult
 from agent_core.tracing import AgentTrace, get_tracing_manager
+from agent_core.workflow.approvals import REVIEW_REPLY, combine_prose
+from agent_core.workflow.attachments import ATTACHMENT_TOOLS
 from agent_core.workflow.guide import GUIDE_CONTEXT, GUIDE_TOOL, INSTRUCTIONS
 from agent_core.workflow.history import model_history, model_input, snapshot
 from agent_core.workflow.language import detect_preferred_language
@@ -87,10 +89,13 @@ class PersonalFinanceAgent:
         emitter = activity_emitter
         try:
             repair = bool(ledger_context and ledger_context.balance_errors_only)
+            resumed = meta.get("published_revision") is not None
             readonly = ledger_config is not None and not ledger_config.managed
             tools = [tool for tool in self.model_tools if not readonly or tool.name not in {
                 "ledger_simulate", "prepare_change_set", "prepare_guide_change",
             }]
+            if resumed:
+                tools = [tool for tool in tools if tool not in ATTACHMENT_TOOLS]
             guide = None if whitelist or self._model_factory.demo else meta.get("guide_context")
             # A revision without a verified digest cannot authorize a second
             # read through ledger_status. Only a verified absent document
@@ -104,7 +109,8 @@ class PersonalFinanceAgent:
             ):
                 guide = None
             blocks = list(meta.get("attachment_blocks", []))
-            if guide and not readonly and not repair and meta.get("guide_editable") and not blocks:
+            if (guide and not resumed and not readonly and not repair
+                    and meta.get("guide_editable") and not blocks):
                 tools.append(GUIDE_TOOL)
             ports = self._tool_dependencies_factory()
             if meta.get("attachment_store") is not None:
@@ -120,6 +126,9 @@ class PersonalFinanceAgent:
             )
             language = detect_preferred_language(query)
             prompt = build_prompt(conversation_context(meta, repair), ledger_context, language)
+            chat_reply = not self._model_factory.demo and not readonly
+            if chat_reply:
+                prompt += REVIEW_REPLY
             if readonly:
                 guide = None
                 prompt += (
@@ -147,8 +156,8 @@ class PersonalFinanceAgent:
                     "\nResolve names with ledger_accounts and use only accounts "
                     "within_conversation_scope. Stay within the allowed account trees.\n"
                 )
-            history = model_history(prior, prompt)
-            user = model_input(query, blocks)
+            history = model_history(prior, prompt, resume_blocks=blocks if resumed else None)
+            user = None if resumed else model_input(query, blocks)
             if emitter:
                 yield emitter.emit(
                     category="workflow",
@@ -169,7 +178,7 @@ class PersonalFinanceAgent:
                 )
             )
             with trace_context as trace:
-                policy = TurnPolicy(trace, model)
+                policy = TurnPolicy(trace, model, chat_reply=chat_reply)
                 async with self._model_factory.open(model, api_key) as llm:
                     agent = Agent(
                         llm,
@@ -187,6 +196,7 @@ class PersonalFinanceAgent:
                         tool_calls_limit=32 if self._model_factory.demo else None,
                     )
                     visible = False
+                    streamed: list[str] = []
                     if emitter:
                         yield emitter.node("agent", "started")
                     try:
@@ -204,6 +214,7 @@ class PersonalFinanceAgent:
                                     # the turn is resolved, only stream progress. The
                                     # terminal event below carries the complete answer.
                                     if GUIDE_TOOL not in tools:
+                                        streamed.append(delta)
                                         yield _text(delta)
                                 elif emitter and isinstance(event, messages.FunctionToolCallEvent):
                                     state = "started" if event.args_valid else "failed"
@@ -232,6 +243,11 @@ class PersonalFinanceAgent:
                     raise ValueError("Missing terminal result")
                 actions = policy.verified_group(turn, result.output)
                 answer = result.output if isinstance(result.output, str) else policy.text
+                if actions and policy.reply:
+                    # Preserve prose already shown in earlier rounds without
+                    # reviving provisional text withheld during guide editing.
+                    answer = combine_prose("".join(streamed), answer)
+                    answer = combine_prose(answer, policy.reply.assistant_answer)
                 draft = None
                 if turn.guide_change:
                     # Check all attempted calls, including rejected calls in earlier rounds.
@@ -276,14 +292,16 @@ class PersonalFinanceAgent:
             for action in actions:
                 yield {
                     "type": "approval_required",
-                    "is_task_complete": True,
+                    "is_task_complete": False,
                     "require_user_input": True,
                     "pending_action": action,
+                    **({"after_publication": policy.reply.after_publication}
+                       if policy.reply else {}),
                     "content": action.get("message", ""),
                 }
             yield {
                 "type": "history_snapshot",
-                "messages": snapshot(prior, query, answer),
+                "messages": snapshot(prior, None if resumed else query, answer),
                 "trace_id": trace.trace_id,
                 "trace_url": trace.trace_url,
                 "usage": {

@@ -138,6 +138,24 @@ Run the service behind a trusted application or on loopback. The host authentica
 
 A successful stream ends in a `history_snapshot` containing the run ID, conversation messages and usage, followed by `data: [DONE]`. The host retains the sealed pending action from each `approval_required` event. A proposal can have an empty final assistant message. Use the snapshot for the final reply and treat earlier text as provisional. A `fatal` event terminates a failed turn. Never infer success from EOF or an older answer.
 
+### Continuing private chat after publication
+
+The assistant can answer and propose a change in the same turn. On
+`approval_required`, the optional chat field `after_publication` defaults to
+`finished_on_publication`. Only `remaining_work` signals a requested outcome
+that depends on publication or a genuinely separate batch. This hint sits
+alongside `pending_action` and grants no authority. The shared ledger tools
+and sealed action contain neither this hint nor the assistant's answer.
+
+After verifying publication and binding it to the original request, the
+trusted host may start a fresh run on `/agent/v1/builtin/chat` or
+`/agent/v1/chat`. Supply `query: null`, `resume_after_publication.commit_sha`
+(40 lowercase hex digits), a new `agent_run_id`, the same `conversation.id`,
+and retained `messages` including the original user request and publication
+receipt. Omit uploads. Core checks that the current branch head still matches
+the receipt and resumes without adding a user message. Any further ledger
+change needs its own preview and approval.
+
 ### Chat request
 
 Send JSON to `POST /agent/chat`. Supply the model key at request time.

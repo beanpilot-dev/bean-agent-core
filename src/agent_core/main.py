@@ -462,7 +462,7 @@ class LedgerPayload(BaseModel):
     sidecar_write_dir: str
 
 
-class ChatRequest(BaseModel):
+class _BuiltinChat(BaseModel):
     repo: SelectedRepo
     as_of: CalendarDay | None = None
     user_id: str
@@ -470,21 +470,26 @@ class ChatRequest(BaseModel):
     agent_run_id: str | None = None
     api_key: str
     model: str = os.environ.get("OPENAI_MODEL", "gpt-4o")
-    query: str
     conversation: ChatConversationMeta = ChatConversationMeta()
     messages: list[dict[str, Any]] = []
     ledger: LedgerPayload | None = None
     uploaded_files: list[dict[str, str]] = Field(default_factory=list)
 
 
-class RelayTitleRequest(BaseModel):
-    """A single-use title grant has no repository or history fields."""
+class ChatRequest(_BuiltinChat):
+    """Unversioned chat accepts a user message only."""
+
+    query: str
+    resume_after_publication: None = None
+
+
+class _RelayRequest(BaseModel):
+    """Authenticated recipient for either private operation."""
 
     model_config = ConfigDict(extra="forbid")
     grant: str = Field(pattern=r"^[a-zA-Z0-9._~-]{1,2048}$", repr=False)
     provider: RelayProvider
     model: str
-    query: str
     user_id: str = Field(pattern=r"^[a-zA-Z0-9._:-]{1,200}$")
     request_id: str = Field(pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
     binding: DeploymentBinding | None = None
@@ -498,6 +503,12 @@ class RelayTitleRequest(BaseModel):
         return self
 
 
+class RelayTitleRequest(_RelayRequest):
+    """A single-use title grant has no repository or history fields."""
+
+    query: str
+
+
 class ChatGuide(BaseModel):
     """Only private, recipient-bound chat may request a transient guide."""
 
@@ -507,10 +518,29 @@ class ChatGuide(BaseModel):
     digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
-class RelayChatRequest(RelayTitleRequest):
+class PublishedRevision(BaseModel):
+    """The host checked the receipt. No model-authored instruction is accepted."""
+
+    model_config = ConfigDict(extra="forbid")
+    commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
+class _PrivateTurn(BaseModel):
+    # A null query also prevents an older worker from replaying a user turn.
+    query: str | None
+    resume_after_publication: PublishedRevision | None = None
+    guide_context: ChatGuide | None = None
+
+    @model_validator(mode="after")
+    def one_trigger(self):
+        if (self.query is None) != (self.resume_after_publication is not None):
+            raise ValueError("Expected one trigger")
+        return self
+
+
+class RelayChatRequest(_RelayRequest, _PrivateTurn):
     management_id: ManagementId | None = None
     as_of: CalendarDay | None = None
-    guide_context: ChatGuide | None = None
     agent_run_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
     conversation: ChatConversationMeta
     messages: list[dict[str, Any]] = Field(default_factory=list)
@@ -576,9 +606,8 @@ class ConversationTitleRequest(BaseModel):
     query: str
 
 
-class BoundChatRequest(ChatRequest):
+class BoundChatRequest(_BuiltinChat, _PrivateTurn):
     builtin_domain: str
-    guide_context: ChatGuide | None = None
 
 
 class BoundTitleRequest(ConversationTitleRequest):
@@ -847,7 +876,29 @@ async def agent_chat(req: ChatRequest):
     return _stream_chat(req)
 
 
-def _stream_chat(req: ChatRequest | RelayChatRequest, factory: ModelFactory | None = None):
+def _stream_chat(
+    req: ChatRequest | BoundChatRequest | RelayChatRequest, factory: ModelFactory | None = None
+):
+    publication = req.resume_after_publication
+    query = req.query
+    if publication:
+        # A fresh execution reads only retained conversation messages. An
+        # evicted user turn or a stale attachment must not become a new request.
+        query = next(
+            (m.get("content") for m in reversed(req.messages) if m.get("role") == "user"),
+            None,
+        )
+        if (
+            not req.conversation.id
+            or not req.agent_run_id
+            or req.uploaded_files
+            or not isinstance(query, str)
+            or not query.strip()
+            or req.messages[-1].get("role") not in ("assistant", "system")
+        ):
+            return _error_envelope("INVALID_REQUEST", "Incomplete publication context", 422)
+    if query is None:
+        return _error_envelope("INVALID_REQUEST", "Missing trigger", 422)
     start_time = time.monotonic()
     workspace_path: str | None = f"/tmp/bean_workspace_{uuid.uuid4().hex[:12]}"
     token: str | None
@@ -928,7 +979,7 @@ def _stream_chat(req: ChatRequest | RelayChatRequest, factory: ModelFactory | No
     async def event_stream():
         repo_tok = agent_repo_url.set(repo_url)
         model_tok = agent_model.set(req.model)
-        api_tok = agent_api_key.set(api_key if isinstance(req, ChatRequest) else None)
+        api_tok = agent_api_key.set(api_key if isinstance(req, _BuiltinChat) else None)
         uid_tok = agent_user_id.set(req.user_id)
         rid_tok = agent_request_id.set(req.request_id)
         chunk_count = 0
@@ -951,7 +1002,7 @@ def _stream_chat(req: ChatRequest | RelayChatRequest, factory: ModelFactory | No
                 request_id=req.request_id,
                 api_key=api_key,
                 model=req.model,
-                query=req.query,
+                query=query,
                 conversation_meta={
                     "id": req.conversation.id,
                     "workflow_id": req.conversation.workflow_id,
@@ -960,6 +1011,7 @@ def _stream_chat(req: ChatRequest | RelayChatRequest, factory: ModelFactory | No
                     "account_whitelist": req.conversation.account_whitelist,
                     "attachment_blocks": attachment_store.manifest_blocks(),
                     "attachment_store": attachment_store,
+                    **({"published_revision": publication.commit_sha} if publication else {}),
                     **({"guide_context": req.guide_context.model_dump(exclude_none=True)}
                        if isinstance(req, (BoundChatRequest, RelayChatRequest))
                        and req.guide_context else {}),

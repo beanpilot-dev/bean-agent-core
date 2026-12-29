@@ -16,6 +16,11 @@ from ..types import LedgerConfig
 from .catalog import MAX_ACTION_BYTES, require_bound
 
 
+def requires_checkout_revision(spec: dict[str, Any]) -> bool:
+    """Presence of either field requires an exact checkout at application time."""
+    return "base_head_sha" in spec or "runtime_binding" in spec
+
+
 def checkout_revision(workspace: str) -> tuple[str, str]:
     """Resolve the current local snapshot without discovering an enclosing checkout."""
     try:

@@ -1,17 +1,22 @@
 """Turn invariants at SDK boundaries. No persistence or approval execution."""
 
 import json
+from copy import deepcopy
+from dataclasses import replace
 from hashlib import sha256
 from typing import Any
 
+from pydantic import ValidationError
 from pydantic_ai import ApprovalRequired, DeferredToolRequests, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelRequest, ModelResponse, SystemPromptPart
 from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.tools import ToolDefinition
 
 from agent_core.services.chat_metrics import current_work, model_round
 from agent_core.tracing import AgentTrace
 
+from .approvals import ReviewReply
 from .read_progress import ReadProgress
 from .turn import Turn
 
@@ -26,7 +31,7 @@ def _proposal_key(tool: str, args: dict[str, Any]) -> bytes | None:
 class TurnPolicy(AbstractCapability[Turn]):
     """Keep a record of raw intent *before* SDK tool validation and deferral."""
 
-    def __init__(self, trace: AgentTrace, model: str):
+    def __init__(self, trace: AgentTrace, model: str, *, chat_reply: bool = True):
         self.trace = trace
         self.model = model
         self.prepares: dict[str, str] = {}
@@ -39,7 +44,23 @@ class TurnPolicy(AbstractCapability[Turn]):
         self.executions = 0
         self.rounds = 0
         self.text = ""
+        self.chat_reply = chat_reply
+        self.reply: ReviewReply | None = None
         self.usage_known = True
+
+    async def prepare_tools(
+        self, ctx: RunContext[Turn], tool_defs: list[ToolDefinition],
+    ) -> list[ToolDefinition]:
+        # Only the model sees the private response envelope. Never mutate the
+        # reusable SDK definitions or the catalog exported to other clients.
+        tools = []
+        for tool in tool_defs:
+            if self.chat_reply and tool.name == "prepare_change_set":
+                schema = deepcopy(tool.parameters_json_schema)
+                schema["properties"].update(ReviewReply.model_json_schema()["properties"])
+                tool = replace(tool, parameters_json_schema=schema)
+            tools.append(tool)
+        return tools
 
     async def wrap_model_request(
         self, ctx: RunContext[Turn], *, request_context: ModelRequestContext, handler
@@ -97,6 +118,23 @@ class TurnPolicy(AbstractCapability[Turn]):
             }
         if not isinstance(args, dict):
             raise ValueError("Invalid tool arguments")
+        reply = None
+        if self.chat_reply and call.tool_name == "prepare_change_set":
+            # Neither answer text nor task state is ledger input. Changing just
+            # the reply must not bypass the unchanged-candidate retry guard.
+            args = args.copy()
+            fields = {k: args.pop(k) for k in ReviewReply.model_fields if k in args}
+            try:
+                reply = ReviewReply.model_validate(fields)
+            except ValidationError:
+                self._failed_previews += 1
+                if self._failed_previews > 3:
+                    raise ValueError("Too many invalid previews") from None
+                return {
+                    "status": "repairable_error",
+                    "error": "INVALID_ARGUMENTS",
+                    "remediation": "Check after_publication and assistant_answer.",
+                }
         fingerprint = _proposal_key(call.tool_name, args)
         if fingerprint is not None and fingerprint in self.rejected:
             previous = self.rejected[fingerprint]
@@ -127,6 +165,7 @@ class TurnPolicy(AbstractCapability[Turn]):
                 return result
             except ApprovalRequired as pause:
                 # A successful host preview uses an SDK control exception.
+                self.reply = reply
                 deferred = pause
         raise deferred
 
