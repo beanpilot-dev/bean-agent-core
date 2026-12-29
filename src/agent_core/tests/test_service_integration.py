@@ -601,8 +601,8 @@ async def test_onboarding_confirm_accepts_empty_expected_head_for_clean_repo(
                 "operation": "initialize_ledger",
                 "head_sha": "new-head",
                 "entry_path": "data/main.beancount",
-                "sidecar_main_path": "data/agent_inc/main.beancount",
-                "sidecar_write_dir": "data/agent_inc",
+                "sidecar_main_path": None,
+                "sidecar_write_dir": None,
             }
         ),
     )
@@ -621,8 +621,6 @@ async def test_onboarding_confirm_accepts_empty_expected_head_for_clean_repo(
                 "operation": "initialize_ledger",
                 "approved_digest": "1" * 64,
                 "entry_path": "data/main.beancount",
-                "sidecar_main_path": "data/agent_inc/main.beancount",
-                "sidecar_write_dir": "data/agent_inc",
                 "expected_head_sha": "",
             },
         )

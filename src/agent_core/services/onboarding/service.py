@@ -15,7 +15,6 @@ class OnboardingService:
     DEFAULT_SIDECAR_WRITE_DIR = "data/agent_inc"
     DEFAULT_INCLUDE_LINE = 'include "agent_inc/main.beancount"'
     DEFAULT_LEDGER_TITLE = OnboardingSetupService.DEFAULT_LEDGER_TITLE
-    DEFAULT_OPERATING_CURRENCY = OnboardingSetupService.DEFAULT_OPERATING_CURRENCY
     MAX_DISCOVERY_VALIDATIONS = OnboardingDiscoveryService.MAX_DISCOVERY_VALIDATIONS
     ROOT_NAME_HINTS = OnboardingDiscoveryService.ROOT_NAME_HINTS
 

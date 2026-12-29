@@ -110,9 +110,11 @@ def test_setup_preview_rejects_path_traversal(ledger_workspace: Path) -> None:
 
 
 def test_setup_preview_rejects_entry_sidecar_alias(tmp_path: Path) -> None:
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data/main.beancount").touch()
     result = OnboardingService.preview_setup(
         str(tmp_path),
-        operation="initialize_ledger",
+        operation="install_sidecar",
         entry_path="data/main.beancount",
         sidecar_main_path="data/main.beancount",
     )
@@ -178,21 +180,68 @@ def init_repo(path: Path) -> None:
     )
 
 
-def test_confirm_initialize_ledger_clean_repo(tmp_path: Path) -> None:
+@pytest.mark.parametrize("currency", [None, "  "])
+def test_confirm_initialize_ledger_clean_repo(tmp_path: Path, currency: str | None) -> None:
     init_repo(tmp_path)
+
+    preview = OnboardingService.preview_setup(
+        str(tmp_path), operation="initialize_ledger", operating_currency=currency
+    )
+    entry = "data/main.beancount"
+    assert preview["changes"] == [{"action": "create", "path": entry}]
+    assert preview["initial_files"] == {entry: 'option "title" "Personal Ledger"\n'}
+    assert preview["operating_currency"] is None
+    assert preview["include_line"] is None
+    assert preview["sidecar_main_path"] is None
+    assert preview["sidecar_write_dir"] is None
+    assert not (tmp_path / "data").exists()
 
     result = OnboardingService.confirm_setup(
         str(tmp_path),
         operation="initialize_ledger",
         expected_head_sha="",
+        approved_digest=preview["digest"],
         repo_url="ignored",
         git_service=FakeGit(),
         token=None,
     )
 
     assert result["status"] == "success"
-    assert (tmp_path / "data" / "main.beancount").exists()
-    assert (tmp_path / "data" / "agent_inc" / "main.beancount").exists()
+    assert (tmp_path / entry).read_text() == preview["initial_files"][entry]
+    assert not (tmp_path / "data/agent_inc").exists()
+    assert result["sidecar_main_path"] is None
+    assert result["sidecar_write_dir"] is None
+
+
+def test_initialize_rejects_sidecar_or_invalid_currency(tmp_path: Path) -> None:
+    for fields, code in (
+        ({"sidecar_main_path": "data/agent_inc/main.beancount"}, "INVALID_REQUEST"),
+        ({"sidecar_write_dir": "data/agent_inc"}, "INVALID_REQUEST"),
+        ({"operating_currency": "invalid value"}, "INVALID_OPERATING_CURRENCY"),
+    ):
+        preview = OnboardingService.preview_setup(
+            str(tmp_path), operation="initialize_ledger", **fields
+        )
+        assert preview["code"] == code
+        assert preview["changes"] == []
+
+
+def test_initialize_rejects_changed_approval(tmp_path: Path) -> None:
+    init_repo(tmp_path)
+    preview = OnboardingService.preview_setup(
+        str(tmp_path), operation="initialize_ledger", operating_currency="EUR"
+    )
+    result = OnboardingService.confirm_setup(
+        str(tmp_path),
+        operation="initialize_ledger",
+        expected_head_sha="",
+        approved_digest=preview["digest"],
+        repo_url="ignored",
+        git_service=FakeGit(),
+        token=None,
+    )
+    assert result["code"] == "STALE_REPOSITORY"
+    assert not (tmp_path / "data").exists()
 
 
 def test_setup_service_confirms_initialize_ledger_directly(tmp_path: Path) -> None:
@@ -303,8 +352,8 @@ def test_documentation_only_setup_preserves_committed_files(tmp_path: Path, name
     changed = subprocess.check_output(
         ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"], cwd=tmp_path, text=True
     ).splitlines()
-    assert set(changed) == {"data/main.beancount", "data/agent_inc/main.beancount"}
-    assert OnboardingService.discover(str(tmp_path))["sidecar"]["status"] == "configured"
+    assert changed == ["data/main.beancount"]
+    assert OnboardingService.discover(str(tmp_path))["sidecar"]["status"] == "missing"
 
 
 @pytest.mark.parametrize(
@@ -368,6 +417,7 @@ def test_confirm_install_sidecar_existing_repo(tmp_path: Path) -> None:
     entry.write_text(
         'option "title" "Test"\n'
         'option "operating_currency" "USD"\n'
+        'option "operating_currency" "EUR"\n'
         "2020-01-01 open Assets:Cash USD\n",
     )
     subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
@@ -386,6 +436,9 @@ def test_confirm_install_sidecar_existing_repo(tmp_path: Path) -> None:
 
     assert result["status"] == "success"
     assert 'include "agent_inc/main.beancount"' in entry.read_text()
+    assert entry.read_text().count('option "operating_currency"') == 2
+    assert 'option "operating_currency" "USD"' in entry.read_text()
+    assert 'option "operating_currency" "EUR"' in entry.read_text()
 
 
 def test_confirm_rolls_back_on_bean_check_failure(tmp_path: Path, monkeypatch) -> None:
@@ -447,7 +500,6 @@ def test_onboarding_package_entry_points_preserve_facade_behavior(tmp_path: Path
     assert preview == OnboardingService.preview_setup(str(tmp_path), operation="initialize_ledger")
     assert preview["changes"] == [
         {"action": "create", "path": "data/main.beancount"},
-        {"action": "create", "path": "data/agent_inc/main.beancount"},
     ]
 
 
@@ -534,3 +586,7 @@ def test_confirm_initialize_ledger_pushes_unborn_zero_commit_repo(tmp_path: Path
         text=True,
     ).splitlines()
     assert result["head_sha"] in remote_refs
+    published = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", result["head_sha"]], cwd=bare, text=True
+    ).splitlines()
+    assert published == ["data/main.beancount"]

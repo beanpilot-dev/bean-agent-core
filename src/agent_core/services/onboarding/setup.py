@@ -20,10 +20,9 @@ SetupOperation = Literal["initialize_ledger", "install_sidecar"]
 
 
 class OnboardingSetupService:
-    """Create or install the sidecar after an explicit setup confirmation."""
+    """Create an entry or install a sidecar, each under a separate confirmation."""
 
     DEFAULT_LEDGER_TITLE = "Personal Ledger"
-    DEFAULT_OPERATING_CURRENCY = "USD"
 
     @classmethod
     def preview_setup(
@@ -45,9 +44,18 @@ class OnboardingSetupService:
         )
         if "error" in paths:
             return {"status": "error", "code": paths["error"], "head_sha": head_sha, "changes": []}
+        currency = None
         if operation == "initialize_ledger":
+            if operating_currency and operating_currency.strip():
+                currency = cls.starter_operating_currency(operating_currency)
+                if currency is None:
+                    return {
+                        "status": "error",
+                        "code": "INVALID_OPERATING_CURRENCY",
+                        "head_sha": head_sha,
+                        "changes": [],
+                    }
             entry_exists = Path(workspace, paths["entry_path"]).exists()
-            sidecar_exists = Path(workspace, paths["sidecar_main_path"]).exists()
             clean = (repo_appears_clean or OnboardingDiscoveryService.repo_appears_clean)(workspace)
             if not clean:
                 return {
@@ -56,7 +64,7 @@ class OnboardingSetupService:
                     "head_sha": head_sha,
                     "changes": [],
                 }
-            if entry_exists or sidecar_exists:
+            if entry_exists:
                 return {
                     "status": "error",
                     "code": "TARGET_ALREADY_EXISTS",
@@ -68,15 +76,13 @@ class OnboardingSetupService:
             "operation": operation,
             "head_sha": head_sha,
             "entry_path": paths["entry_path"],
-            "sidecar_main_path": paths["sidecar_main_path"],
-            "sidecar_write_dir": paths["sidecar_write_dir"],
-            "include_line": paths["include_line"],
+            "sidecar_main_path": paths.get("sidecar_main_path"),
+            "sidecar_write_dir": paths.get("sidecar_write_dir"),
+            "include_line": paths.get("include_line"),
             "ledger_title": cls.starter_ledger_title(ledger_title)
             if operation == "initialize_ledger"
             else None,
-            "operating_currency": cls.starter_operating_currency(operating_currency)
-            if operation == "initialize_ledger"
-            else None,
+            "operating_currency": currency,
             "changes": cls.planned_changes(workspace, operation, paths),
             "events": [{"code": f"{operation}_previewed", "severity": "info"}],
         }
@@ -233,10 +239,7 @@ class OnboardingSetupService:
         workspace: str, operation: SetupOperation, paths: dict[str, str]
     ) -> list[dict[str, str]]:
         if operation == "initialize_ledger":
-            return [
-                {"action": "create", "path": paths["entry_path"]},
-                {"action": "create", "path": paths["sidecar_main_path"]},
-            ]
+            return [{"action": "create", "path": paths["entry_path"]}]
         changes = [{"action": "modify", "path": paths["entry_path"]}]
         if not Path(workspace, paths["sidecar_main_path"]).exists():
             changes.append({"action": "create", "path": paths["sidecar_main_path"]})
@@ -245,18 +248,13 @@ class OnboardingSetupService:
     @classmethod
     def apply_initialize(cls, workspace: str, paths: dict[str, str | None]) -> None:
         entry = Path(workspace, str(paths["entry_path"]))
-        sidecar = Path(workspace, str(paths["sidecar_main_path"]))
         entry.parent.mkdir(parents=True, exist_ok=True)
-        sidecar.parent.mkdir(parents=True, exist_ok=True)
         title = cls.escape_beancount_string(paths.get("ledger_title"))
         currency = cls.starter_operating_currency(paths.get("operating_currency"))
-        entry.write_text(
-            f'option "title" "{title}"\n'
-            f'option "operating_currency" "{currency}"\n\n'
-            f"{paths['include_line']}\n",
-            encoding="utf-8",
-        )
-        sidecar.write_text(SIDECAR_HEADER + "\n", encoding="utf-8")
+        content = f'option "title" "{title}"\n'
+        if currency:
+            content += f'option "operating_currency" "{currency}"\n'
+        entry.write_text(content, encoding="utf-8")
 
     @staticmethod
     def apply_install_sidecar(workspace: str, paths: dict[str, str | None]) -> None:
@@ -295,16 +293,17 @@ class OnboardingSetupService:
         title = " ".join((value or cls.DEFAULT_LEDGER_TITLE).splitlines()).strip()
         return title[:80] or cls.DEFAULT_LEDGER_TITLE
 
-    @classmethod
-    def starter_operating_currency(cls, value: str | None) -> str:
-        currency = (value or cls.DEFAULT_OPERATING_CURRENCY).strip().upper()
+    @staticmethod
+    def starter_operating_currency(value: str | None) -> str | None:
+        currency = (value or "").strip().upper()
         if (
             len(currency) < 2
             or len(currency) > 12
+            or not currency.isascii()
             or not currency[0].isalpha()
             or any(not char.isalnum() and char not in "._-" for char in currency)
         ):
-            return cls.DEFAULT_OPERATING_CURRENCY
+            return None
         return currency
 
     @classmethod

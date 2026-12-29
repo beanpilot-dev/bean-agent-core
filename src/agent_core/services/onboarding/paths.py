@@ -69,11 +69,11 @@ class SafePathService:
         if not entry_validation.ok or not entry_validation.path:
             return {"error": entry_validation.error_code or "INVALID_ENTRY_PATH"}
         entry = entry_validation.path
-        sidecar_main = sidecar_main_path or (
-            cls.DEFAULT_SIDECAR_MAIN_PATH
-            if operation == "initialize_ledger"
-            else str(Path(entry).parent / "agent_inc" / "main.beancount")
-        )
+        if operation == "initialize_ledger":
+            if sidecar_main_path is not None or sidecar_write_dir is not None:
+                return {"error": "INVALID_REQUEST"}
+            return {"entry_path": entry}
+        sidecar_main = sidecar_main_path or str(Path(entry).parent / "agent_inc" / "main.beancount")
         sidecar_dir = sidecar_write_dir or str(Path(sidecar_main).parent)
         main_validation = cls.validate_repo_path(workspace, sidecar_main, must_exist=False)
         directory_validation = cls.validate_repo_path(workspace, sidecar_dir, must_exist=False)
