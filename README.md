@@ -105,7 +105,9 @@ flowchart TD
 3. Use a single `prepare_change_set` call with the original revision and all native insertions, replacements or deletions. The host checks the deferred call against its own pending action. A partial batch never receives approval.
 4. The caller owns conversation history and pending actions. Only a separate apply request after explicit approval can publish a chat proposal. Apply runs deterministic validation, formatting and Git operations without resuming the model.
 
-See [BeanBench](benchmark/README.md) for synthetic ledger checks and paired runtime comparisons.
+See [Core performance checks](benchmark/README.md) for local measurements.
+[BeanBench](https://github.com/beanpilot-dev/beanbench) maintains the synthetic
+ledger suites and paired runtime comparisons in a separate repository.
 
 ---
 
