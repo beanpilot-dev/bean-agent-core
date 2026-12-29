@@ -12,7 +12,7 @@ import httpx2 as sdk
 import pytest
 
 from agent_core.agent import PersonalFinanceAgent
-from agent_core.provider import RELAY_MODELS, ModelFactory, relay_url
+from agent_core.provider import ModelFactory, relay_url
 from agent_core.tests import test_standalone_runtime as local
 from agent_core.tests import test_standalone_ssh as ssh
 from agent_core.tests.conftest import MANAGED_LEDGER
@@ -29,6 +29,11 @@ origin = local.origin
 peer = ssh.peer
 
 RELAY = "http://srv:9011/v1"
+RELAY_MODELS = {
+    "openai": "gpt-4o-mini",
+    "deepseek": "deepseek-flash",
+    "compatible": "acme/model-fp8:123",
+}
 AUTH = {"x-agent-core-secret": "synthetic-service"}
 TURN = {
     "user_id": BASE["user_id"],
@@ -88,7 +93,9 @@ async def test_bound_chat_requires_opt_in_and_matching_binding(origin, monkeypat
     async with deployment(monkeypatch) as client:
         assert (await client.get("/agent/v1/capabilities")).status_code == 401
         capabilities = await client.get("/agent/v1/capabilities", headers=AUTH)
-        assert capabilities.json() == {"version": 1, "standalone": True, "ledger_guide": 1}
+        assert capabilities.json() == {
+            "version": 1, "standalone": True, "ledger_guide": 1, "model_catalog": 1,
+        }
         assert (await client.post("/agent/chat", json=TURN)).status_code == 404
         binding = (
             await client.post(PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"})
@@ -102,7 +109,12 @@ async def test_bound_chat_requires_opt_in_and_matching_binding(origin, monkeypat
             {"branch": BRANCH},
             {"api_key": "private"},
             {"base_url": "https://unwanted.invalid"},
-            {"model": "unsupported"},
+            {"model": "https://unwanted.invalid"},
+            {"model": "a/../b"},
+            {"model": "a b"},
+            {"model": "a" * 129},
+            {"model": "a.env"},
+            {"provider": "unregistered"},
             {"uploaded_files": [{"filename": "private"}]},
             {"binding": {**binding, "branch": "other"}},
             {"binding": {**binding, "source_id": "sha256:" + "f" * 64}},
@@ -121,16 +133,28 @@ async def test_bound_chat_requires_opt_in_and_matching_binding(origin, monkeypat
             assert TURN["grant"] not in stale.text
 
 
-@pytest.mark.parametrize("transport", ["local", "ssh"])
+@pytest.mark.parametrize(
+    "transport,profile,model_id",
+    [
+        ("local", "openai", "gpt-4o-mini"),
+        ("ssh", "openai", "gpt-5.4-mini"),
+        ("local", "compatible", "ministral-8b-latest"),
+        ("local", "compatible", "org/name:123"),
+        ("local", "deepseek", "deepseek-v4-pro"),
+    ],
+)
 async def test_private_grants_follow_tools_and_title_and_require_approval(
     origin,
     monkeypatch,
     caplog,
     request,
     transport,
+    profile,
+    model_id,
 ):
     if transport == "ssh":
         request.getfixturevalue("peer")
+    caplog.set_level("INFO", logger="<run_path>")
     intercept = Mock(side_effect=AssertionError("Relay reached the tracing manager"))
     monkeypatch.setattr("agent_core.agent.get_tracing_manager", intercept)
     answers = [
@@ -154,7 +178,8 @@ async def test_private_grants_follow_tools_and_title_and_require_approval(
             await client.post(PRIVATE, headers=AUTH, json={**BASE, "operation": "identify_binding"})
         ).json()["binding"]
         base = _git(origin, "rev-parse", BRANCH)
-        chat = {**TURN, "conversation": {"id": "test-chat"}, "binding": binding,
+        targeted = {**TURN, "provider": profile, "model": model_id}
+        chat = {**targeted, "conversation": {"id": "test-chat"}, "binding": binding,
                 "management_id": "a" * 32}
         response = await client.post("/agent/v1/chat", headers=AUTH, json=chat)
         result = events(response)
@@ -172,7 +197,7 @@ async def test_private_grants_follow_tools_and_title_and_require_approval(
             "/agent/v1/conversation-title",
             headers=AUTH,
             json={
-                **TURN,
+                **targeted,
                 "grant": "title-grant",
                 "request_id": "title",
                 "binding": binding,
@@ -183,6 +208,11 @@ async def test_private_grants_follow_tools_and_title_and_require_approval(
             ("Bearer title-grant", "title")
         ]
         assert "tools" not in sent[-1]
+        assert all(body["model"] == model_id for body in sent)
+        assert f"model=relay/{profile}" in caplog.text
+        assert model_id not in caplog.text
+        if profile == "compatible":
+            assert all("stream_options" not in body and "thinking" not in body for body in sent)
         assert "Expenses:Review" not in json.dumps(sent[-1])
         intercept.assert_not_called()
         approved = _approved(binding, {"action": action, "base_head_sha": base})
@@ -216,6 +246,7 @@ async def test_hosted_relay_uses_explicit_target(monkeypatch, bare_ledger_repo, 
         info = await client.get("/agent/v1/capabilities", headers=AUTH)
         assert info.json() == {
             "version": 1,
+            "model_catalog": 1,
             "standalone": False,
             "builtin_domain": "unwanted.invalid",
             "ledger_guide": 1,

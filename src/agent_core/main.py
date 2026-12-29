@@ -57,13 +57,13 @@ from agent_core.context import (
     agent_user_id,
 )
 from agent_core.provider import (
-    RELAY_MODELS,
     ModelFactory,
     RelayProvider,
     configure_provider_logging,
     generate_conversation_title,
     relay_url,
     validate_model_name,
+    validate_relay_model,
 )
 from agent_core.services.demo_git import DemoGitService, prepare_example
 from agent_core.services.onboarding.management import manage_ledger
@@ -496,8 +496,7 @@ class _RelayRequest(BaseModel):
 
     @model_validator(mode="after")
     def supported_model(self):
-        if self.model != RELAY_MODELS[self.provider]:
-            raise ValueError("Unsupported model")
+        validate_relay_model(self.model)
         if not _standalone and "binding" in self.model_fields_set:
             raise ValueError("Hosted requests do not accept a standalone binding")
         return self
@@ -807,6 +806,8 @@ if _relay or (not _standalone and not _demo):
         result: dict[str, Any] = {
             "version": int(bool(_relay)), "standalone": _standalone, "ledger_guide": 1,
         }
+        if _relay:
+            result["model_catalog"] = 1
         if not _standalone:
             result["builtin_domain"] = _builtin_domain(ModelFactory.from_environment())
         return result
@@ -973,7 +974,8 @@ def _stream_chat(
         len(req.messages),
         bool(req.conversation.tag),
         len(req.conversation.account_whitelist or []),
-        req.model,
+        # A private model ID may include the owner's organization or project.
+        f"relay/{req.provider}" if isinstance(req, RelayChatRequest) else req.model,
     )
 
     async def event_stream():

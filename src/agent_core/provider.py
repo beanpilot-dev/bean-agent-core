@@ -39,8 +39,18 @@ class ModelTimeoutError(TimeoutError):
     """The provider timed out while opening or reading a chat response."""
 
 
-RelayProvider = Literal["openai", "deepseek"]
-RELAY_MODELS = {"openai": "gpt-4o-mini", "deepseek": "deepseek-flash"}
+# These are wire profiles. Only the private relay knows the recipient and
+# authorizes an exact model for each grant. Core never receives an endpoint.
+RelayProvider = Literal["openai", "deepseek", "compatible"]
+
+
+def validate_relay_model(model: str) -> None:
+    if (
+        len(model) > 128
+        or model.endswith(".env")
+        or not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:+-]*", s) for s in model.split("/"))
+    ):
+        raise ValueError("Invalid relay model")
 
 
 class ModelRelayError(RuntimeError):
@@ -463,8 +473,9 @@ class ModelFactory:
         if not key or not key.strip():
             raise ValueError("Missing model credentials")
         if self.relay_provider:
-            if not self.base_url or model != RELAY_MODELS[self.relay_provider]:
-                raise ValueError("Invalid relay model")
+            validate_relay_model(model)
+            if not self.base_url:
+                raise ValueError("Missing relay endpoint")
             endpoint = self.base_url
         else:
             endpoint = self.base_url or "https://api.openai.com/v1"
@@ -481,7 +492,7 @@ class ModelFactory:
         settings = ModelSettings()
         if self.relay_provider == "deepseek":
             settings["extra_body"] = {"thinking": {"type": "disabled"}}
-        if title:
+        if title and not self.relay_provider:
             settings["temperature"] = 0
         if self.demo:
             settings.update(max_tokens=96 if title else 2048, timeout=12 if title else 35)

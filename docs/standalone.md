@@ -140,6 +140,7 @@ The host authenticates the following calls with `X-Agent-Core-Secret`.
 
 - `GET /agent/v1/capabilities` returns version 1 and the standalone flag.
   A hosted instance also reports the built-in provider hostname.
+  `model_catalog: 1` indicates support for host-selected model IDs.
 - `POST /agent/v1/chat` uses the ordinary chat event stream. Send `request_id`,
   `user_id`, `query`, `conversation`, `messages`, `provider`, `model` and an
   expiring `grant` for the turn. Supply only the pinned `binding` on a standalone
@@ -150,8 +151,14 @@ The host authenticates the following calls with `X-Agent-Core-Secret`.
   Standalone deployments must also supply the pinned `binding`. Check the
   binding with `preflight` before dispatching either chat or title generation.
 
-The host selects an allowed model and holds the personal credential. It can
-read the request and response. Core sends the grant only to the configured
+The host selects an allowed model and holds the personal credential. Both
+operations accept `openai`, `deepseek` and `compatible` as wire profiles in
+`provider`. A profile cannot change the network destination. The host must
+match the exact model ID to the original grant on every call, including tool
+turns. Model IDs may contain slash-separated namespaces and at most 128
+ASCII characters. Older runtimes without this capability still require the
+original fixed model pairs. The host can read the request and response.
+Core sends the grant only to the configured
 relay and disables automatic retries, redirects and turn tracing. There is no
 fallback to the built-in service. An unavailable title can be left blank.
 
