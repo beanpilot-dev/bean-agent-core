@@ -120,5 +120,6 @@ jobs:
             alias_digest=$(manifest_digest "$version_image")
             [[ "$alias_digest" == "$digest" ]]
           fi
+          # Keep the verified release row available to CLI operators as well as the web UI.
           printf 'Verified image %s@%s\n\n    %s %s %s\n' \
-            "$IMAGE" "$digest" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$digest" >> "$GITHUB_STEP_SUMMARY"
+            "$IMAGE" "$digest" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
