@@ -1,6 +1,7 @@
 """A scripted localhost provider exercises the SDK's actual SSE decoder and sockets."""
 
 import asyncio
+import gc
 import gzip
 import json
 import logging
@@ -13,6 +14,13 @@ from agent_core import provider
 from agent_core.agent import PersonalFinanceAgent
 from agent_core.tests.test_agent_failure import chunk
 from agent_core.tests.test_runtime_contract import Provider, calls
+
+
+@pytest.fixture(scope="module", autouse=True)
+def collect_before_stream_timing() -> None:
+    # The mock server and client share an event loop. Collect cycles left by
+    # earlier tests before a full collection can stall both past the 180 ms limit.
+    _ = gc.collect()
 
 
 def frame(delta, reason=None):

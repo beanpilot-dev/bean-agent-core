@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import localcontext
 from pathlib import Path
+from typing import Self
 from unittest.mock import Mock, patch
 
 import pytest
@@ -258,20 +259,23 @@ def test_include_enumeration_is_part_of_booking_identity(
     scandir = os.scandir
 
     # Python 3.13's os.walk calls next() on the scan itself inside the with block.
-    class OrderedScan(Iterator[os.DirEntry[str]]):
+    class OrderedScan:
         def __init__(self, entries: list[os.DirEntry[str]]) -> None:
-            self.entries = iter(entries)
+            self.entries: Iterator[os.DirEntry[str]] = iter(entries)
 
-        def __enter__(self):
+        def __enter__(self) -> Self:
             return self
 
-        def __exit__(self, *exc_info) -> None:
+        def __exit__(self, *exc_info: object) -> None:
             pass  # The real scandir stream is already closed.
+
+        def __iter__(self) -> Self:
+            return self
 
         def __next__(self) -> os.DirEntry[str]:
             return next(self.entries)
 
-    def ordered(root):
+    def ordered(root: str | Path | bytes | int):
         if not isinstance(root, (str, Path)) or Path(root).name != "data":
             return scandir(root)
         reverse = Path(root).parent != copies[0]
