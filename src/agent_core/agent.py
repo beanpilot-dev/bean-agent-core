@@ -31,6 +31,7 @@ from agent_core.workflow.history import model_history, model_input, snapshot
 from agent_core.workflow.language import detect_preferred_language
 from agent_core.workflow.policy import TurnPolicy
 from agent_core.workflow.prompt import build_prompt, conversation_context
+from agent_core.workflow.tool_details import ToolDetails
 from agent_core.workflow.tools import MODEL_TOOLS
 from agent_core.workflow.turn import Turn
 
@@ -87,6 +88,11 @@ class PersonalFinanceAgent:
         start = time.monotonic()
         meta = conversation_meta or {}
         emitter = activity_emitter
+        details = (
+            ToolDetails(emitter)
+            if emitter and meta.get("tool_details") is True and not self._model_factory.demo
+            else None
+        )
         try:
             repair = bool(ledger_context and ledger_context.balance_errors_only)
             resumed = meta.get("published_revision") is not None
@@ -217,12 +223,22 @@ class PersonalFinanceAgent:
                                         streamed.append(delta)
                                         yield _text(delta)
                                 elif emitter and isinstance(event, messages.FunctionToolCallEvent):
-                                    state = "started" if event.args_valid else "failed"
-                                    yield emitter.tool(event.part.tool_name, state)
+                                    if details:
+                                        for chunk in details.started(
+                                            event.part, event.args_valid is True,
+                                        ):
+                                            yield chunk
+                                    else:
+                                        state = "started" if event.args_valid else "failed"
+                                        yield emitter.tool(event.part.tool_name, state)
                                 elif emitter and isinstance(
                                     event, messages.FunctionToolResultEvent
                                 ):
-                                    yield emitter.tool(event.part.tool_name, "completed")
+                                    if details:
+                                        for chunk in details.returned(event.part):
+                                            yield chunk
+                                    else:
+                                        yield emitter.tool(event.part.tool_name, "completed")
                             result = stream.result
                     except ModelEmptyResponseError:
                         if self._model_factory.relay_provider:
@@ -237,6 +253,9 @@ class PersonalFinanceAgent:
                             deps=turn,
                             usage_limits=limits,
                         )
+                        if details:
+                            for chunk in details.nonstreaming(result.new_messages()):
+                                yield chunk
                     if isinstance(llm, ChatModel) and llm.missed_usage:
                         policy.usage_known = False
                 if result is None:
@@ -284,6 +303,9 @@ class PersonalFinanceAgent:
                     "draft_version": 1,
                     "change": {**draft, "expected_head_sha": guide["head_sha"]},
                 }
+                if details and turn.guide_call:
+                    for chunk in details.proposed(turn.guide_call):
+                        yield chunk
             yield {
                 "is_task_complete": not actions,
                 "require_user_input": bool(actions),
@@ -299,6 +321,14 @@ class PersonalFinanceAgent:
                        if policy.reply else {}),
                     "content": action.get("message", ""),
                 }
+                if details:
+                    for key, candidate in turn.actions.items():
+                        if candidate is action:
+                            for chunk in details.proposed(key, action):
+                                yield chunk
+            if details:
+                for chunk in details.unresolved():
+                    yield chunk
             yield {
                 "type": "history_snapshot",
                 "messages": snapshot(prior, None if resumed else query, answer),
@@ -319,6 +349,9 @@ class PersonalFinanceAgent:
             else:
                 code, message = "INTERNAL_ERROR", "Agent request failed."
             logger.error("Agent turn failed error_type=%s", type(error).__name__)
+            if details:
+                for chunk in details.unresolved():
+                    yield chunk
             if emitter:
                 yield emitter.node("agent", "failed")
             yield {

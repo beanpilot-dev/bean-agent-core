@@ -17,6 +17,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -823,7 +824,7 @@ if not _standalone and not _demo:
         factory = ModelFactory.from_environment()
         if req.builtin_domain != _builtin_domain(factory):
             return _error_envelope("MODEL_UNAVAILABLE", "Model recipient changed", 409)
-        return _stream_chat(req, factory)
+        return _stream_chat(req, factory, private_request=request)
 
     @app.post("/agent/v1/builtin/conversation-title")
     async def bound_title(req: BoundTitleRequest, request: Request):
@@ -840,7 +841,7 @@ if _relay:
     async def private_chat(req: RelayChatRequest, request: Request):
         if error := _private_auth(request):
             return error
-        return _stream_chat(req)
+        return _stream_chat(req, private_request=request)
 
     @app.post("/agent/v1/conversation-title")
     async def private_title(req: RelayTitleRequest, request: Request):
@@ -878,8 +879,16 @@ async def agent_chat(req: ChatRequest):
 
 
 def _stream_chat(
-    req: ChatRequest | BoundChatRequest | RelayChatRequest, factory: ModelFactory | None = None
+    req: ChatRequest | BoundChatRequest | RelayChatRequest, factory: ModelFactory | None = None,
+    *, private_request: Request | None = None,
 ):
+    # Only the two authenticated chat routes can opt in. Older workers
+    # ignore this header, including the relay's strict request body parser.
+    tool_details = bool(
+        private_request is not None and not _demo and req.conversation.id
+        and re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", req.agent_run_id or "")
+        and private_request.headers.getlist("x-beanpilot-tool-detail") == ["1"]
+    )
     publication = req.resume_after_publication
     query = req.query
     if publication:
@@ -1013,6 +1022,7 @@ def _stream_chat(
                     "account_whitelist": req.conversation.account_whitelist,
                     "attachment_blocks": attachment_store.manifest_blocks(),
                     "attachment_store": attachment_store,
+                    **({"tool_details": True} if tool_details else {}),
                     **({"published_revision": publication.commit_sha} if publication else {}),
                     **({"guide_context": req.guide_context.model_dump(exclude_none=True)}
                        if isinstance(req, (BoundChatRequest, RelayChatRequest))
@@ -1031,6 +1041,10 @@ def _stream_chat(
                         terminal_code = str(chunk.get("code") or "INTERNAL_ERROR")
                     if chunk.get("type") == "history_snapshot":
                         yield f"data: {json.dumps(chunk, default=str)}\n\n"
+                    elif chunk.get("type") == "tool_detail":
+                        if tool_details:
+                            data = json.dumps(chunk, ensure_ascii=False, separators=(",", ":"))
+                            yield f"data: {data}\n\n"
                     else:
                         yield f"data: {json.dumps(chunk)}\n\n"
             if terminal_status != "failed":
@@ -1073,7 +1087,7 @@ def _stream_chat(
     return ChatStreamResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache"},
+        headers={"Cache-Control": "no-store" if tool_details else "no-cache"},
     )
 
 
